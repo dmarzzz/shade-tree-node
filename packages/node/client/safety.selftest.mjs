@@ -16,7 +16,6 @@ import {
   retryableGatewayRefusal,
 } from "./shade-tree-client.mjs";
 import { proxyFailureLabel } from "./shim.mjs";
-import { readEnvelope } from "../gateway/gateway.mjs";
 
 let failures = 0;
 const slotWork = mkdtempSync(join(tmpdir(), "shade-tree-safety-slots-"));
@@ -334,17 +333,17 @@ console.log("\nenvelope-timeout refusal fails over (exact string only):");
 
 const ENVELOPE_TIMEOUT = "refuse:" + GATEWAY_ENVELOPE_TIMEOUT_REFUSAL;
 
-await test("the client constant matches the gateway reader's deadline error and the hardening selftest's pinned reply", async () => {
+await test("the client constant matches the node's envelope-deadline reply", async () => {
   assert.equal(GATEWAY_ENVELOPE_TIMEOUT_REFUSAL, "bad-envelope:envelope timeout");
-  // Drive the real gateway reader into its deadline and prepend `bad-envelope:` here. This pins the
-  // reader error and the client constant; the complete wire reply from the handler is pinned by the
-  // gateway hardening integration tests (checked below to carry the same text).
-  const silent = new EventEmitter();
-  let wireErr = null;
-  try { await readEnvelope(silent, { timeoutMs: 5 }); } catch (error) { wireErr = "bad-envelope:" + error.message; }
-  assert.equal(wireErr, GATEWAY_ENVELOPE_TIMEOUT_REFUSAL);
-  const hardening = readFileSync(new URL("../gateway/hardening.selftest.mjs", import.meta.url), "utf8");
-  assert.ok(hardening.includes(`"${GATEWAY_ENVELOPE_TIMEOUT_REFUSAL}"`), "the gateway hardening selftest pins the same wire text");
+  // The node builds the reply as `bad-envelope:` + the reader error (node.rs) and the reader's
+  // deadline error displays as `envelope timeout` (envelope.rs). The Rust node's integration test
+  // (refusals.rs, the_envelope_deadline_is_enforced) pins the complete wire line; check that it
+  // carries the same text, so a change on either side fails here.
+  const read = (path) => readFileSync(new URL("../../../crates/shadenet-node/" + path, import.meta.url), "utf8");
+  assert.ok(read("src/node.rs").includes('format!("bad-envelope:{e}")'), "the node prefixes reader errors with bad-envelope:");
+  assert.match(read("src/envelope.rs"), /Self::Timeout => f\.write_str\("envelope timeout"\)/, "the reader's deadline error text");
+  const pinned = JSON.stringify(JSON.stringify({ ok: false, err: GATEWAY_ENVELOPE_TIMEOUT_REFUSAL }) + "\n").slice(1, -1);
+  assert.ok(read("tests/refusals.rs").includes(pinned), "the node's refusals test pins the same wire line");
 });
 
 await test("the existing retryable set is unchanged and a proof refusal stays terminal", () => {

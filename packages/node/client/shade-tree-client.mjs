@@ -501,8 +501,8 @@ async function exchangeGatewayAck(socket, wire, options) {
   }
 }
 
-// The gateway's envelope-deadline reply (`readEnvelope` timer in gateway.mjs plus the
-// `bad-envelope:` reply prefix). The gateway writes it when the envelope reader's deadline fires,
+// The node's envelope-deadline reply (`bad-envelope:` plus the reader's `envelope timeout` error,
+// pinned by crates/shadenet-node/tests/refusals.rs). The node writes it when the envelope deadline fires,
 // before a complete newline-terminated envelope was read and before any parsing, verification or
 // admission. Partial bytes may have arrived; they are discarded. Nothing was admitted or spent
 // there, so the identical wire is safe at the next candidate. Matched exactly. The other
