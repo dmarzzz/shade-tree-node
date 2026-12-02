@@ -7,8 +7,8 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 ### JS client: an envelope-deadline refusal fails over to the next node
 
 - `retryableGatewayRefusal` now also matches the exact reply `bad-envelope:envelope timeout`
-  (exported as `GATEWAY_ENVELOPE_TIMEOUT_REFUSAL`). A node writes it from the `readEnvelope`
-  deadline, before a complete envelope was read and before it parses, verifies or admits one, so
+  (exported as `GATEWAY_ENVELOPE_TIMEOUT_REFUSAL`). A node writes it when its envelope deadline
+  fires, before a complete envelope was read and before it parses, verifies or admits one, so
   nothing was spent there. The client reports a failed attempt to the existing selection-health
   mechanism and advances to the next candidate with the identical envelope, the same proof and
   slot, as it already does for `upstream:*` (two consecutive failures mark a node down). Clients
