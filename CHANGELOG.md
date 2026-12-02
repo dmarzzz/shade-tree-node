@@ -4,6 +4,22 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### Dependencies: RUSTSEC-2026-0620, GHSA-37g9-w4hg-h9qr
+
+- `curve25519-dalek` 5.0.0 -> 5.1.0 (RUSTSEC-2026-0620, wrong results from the AVX-512 backend on an
+  attacker-chosen point), lock only. This is the copy ShadeNet signs with (`shadenet-proto` ->
+  `ed25519-dalek` 3).
+- The 4.1.3 copy arrives through arti (`tor-llcrypto` 0.46 -> `ed25519-dalek` 2 / `x25519-dalek` 2) and
+  has no patched 4.x release; `tor-llcrypto` moves to ^5.0 at 0.48. On 4.x the AVX-512 backend is only
+  selected when the crate is built with a nightly rustc, and every build here is on stable 1.98.0, so
+  `deny.toml` and `.cargo/audit.toml` ignore it with the reason until an arti bump to 0.48 or later
+  (#410 targets 0.47).
+- `ws` override 8.21.3 -> 8.23.1 (GHSA-37g9-w4hg-h9qr, high, memory exhaustion through unbounded
+  automatic pong replies). It arrives through `ethers` 6 under `rlnjs`; `npm audit fix` proposed
+  ethers 5, which is a breaking downgrade. `npm audit --omit=dev --audit-level=high` is clean.
+- Both advisories turned the scheduled supply-chain audit on main red (cargo from 2026-11-30, npm
+  from 2026-12-02).
+
 ### `shadenet init --dir <relative path>` writes a config that loads (#436)
 
 - `init` wrote the `--dir` value into `config.toml` as given, while the loader resolves relative
