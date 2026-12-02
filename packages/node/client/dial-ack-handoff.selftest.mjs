@@ -4,7 +4,7 @@
 // The real `socks` library pauses the socket when the proxy's connect reply arrives and, one
 // event-loop turn later (setImmediate), re-emits any bytes that came with that reply and resumes
 // the socket. A node can answer before it reads an envelope and close right after: the
-// envelope-deadline reply (`bad-envelope:envelope timeout`, from the gateway's readEnvelope timer)
+// envelope-deadline reply (`bad-envelope:envelope timeout`, from the node's envelope deadline)
 // and `too-many-connections` are both written and then the socket is closed. If anything held the
 // socket past that turn before attaching a `data` listener, the resumed socket would drop the line
 // and the attempt would fail as an acknowledgement transport error instead of with the node's
@@ -15,7 +15,8 @@
 // This suite drives the real ShadeTreeClient and the real `socks` library against a loopback
 // fake SOCKS5 proxy that turns into a fake node after the connect reply. For connect():
 //   - a refusal in the same TCP write as the connect reply, then a close (both refusals)
-//   - the gateway's own readEnvelope deadline error written after the reply, then a close
+//   - the node's envelope deadline (40 ms from the connect reply) firing after the client wrote its
+//     envelope, then a close
 //   - a refusal written a little after the reply, then a close
 //   - an ok acknowledgement plus tunnel bytes in the same write as the connect reply
 // For session init and session ticket spend: an envelope-deadline refusal in the same TCP write
@@ -28,13 +29,11 @@
 
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SESSION_CLASSES } from "../lib/session-tickets.mjs";
-import { readEnvelope } from "../gateway/gateway.mjs";
 import { ShadeTreeClient } from "./shade-tree-client.mjs";
 
 let failures = 0;
@@ -80,15 +79,14 @@ const NODE = {
     sock.write(reply);
     setTimeout(() => sock.end(line({ ok: false, err })), delayMs);
   },
-  // The gateway's own envelope reader, driven into its deadline on a stream that never delivers
-  // the envelope (standing in for an envelope still in transit), then the handler's reply text
-  // (`bad-envelope:` + reader error) and a close.
-  readerDeadline: (timeoutMs) => ({ sock, reply }) => {
+  // The node's envelope deadline: a timer that starts at the connect reply (the node's deadline
+  // runs from accept), fires while no complete envelope line has been read (the client's bytes
+  // stand in for an envelope still in transit), then the deadline reply and a close. The reply
+  // text is the node's: crates/shadenet-node/tests/refusals.rs (the_envelope_deadline_is_enforced)
+  // pins the same line on the Rust node.
+  envelopeDeadline: (timeoutMs) => ({ sock, reply }) => {
     sock.write(reply);
-    readEnvelope(new EventEmitter(), { timeoutMs }).then(
-      () => sock.destroy(),
-      (error) => sock.end(line({ ok: false, err: "bad-envelope:" + error.message })),
-    );
+    setTimeout(() => sock.end(line({ ok: false, err: ENVELOPE_TIMEOUT })), timeoutMs);
   },
   coalescedOk: (tail) => ({ sock, reply }) => sock.write(Buffer.concat([reply, line({ ok: true }), tail])),
 };
@@ -230,8 +228,8 @@ for (const err of [ENVELOPE_TIMEOUT, TOO_MANY]) {
   });
 }
 
-await test("the gateway's own readEnvelope deadline reply, written after the connect reply, surfaces as the refusal", async () => {
-  const node = await fakeTorNode(NODE.readerDeadline(40));
+await test("the node's envelope deadline firing after the client wrote its envelope surfaces as the refusal", async () => {
+  const node = await fakeTorNode(NODE.envelopeDeadline(40));
   try {
     const h = makeClient(node.port);
     const { error } = await outcome(h.connect());
