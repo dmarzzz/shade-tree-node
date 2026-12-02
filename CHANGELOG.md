@@ -4,6 +4,17 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### The Rust prover keeps its keys loaded between proofs
+
+- `build_envelope` (the live client's prover) parsed `rln_final.zkey`, compiled `rln.wasm` and
+  parsed `verification_key.json` on every proof, and the load cost more than the proof. It now
+  keeps them resident after the first proof. Warm proof, release profile, group of 20: x86 server
+  core 3.64 s to 0.73 s at 1 thread and 2.07 s to 0.29 s at 4; Pixel 10 Pro XL 3.89 s to 1.75 s
+  and 2.28 s to 0.60 s. Peak RSS also falls (Pixel, 4 threads: 343 to 121 MiB).
+- A `circuits_dir` set is keyed by the sha256 of its files, so changed files are loaded again,
+  never served stale. `release_resident_artifacts()` drops the set. Method and limits:
+  `crates/shadenet-rln/README.md`, "Cost per proof"; bench: `examples/prove_bench.rs`.
+
 ### `shadenet init --dir <relative path>` writes a config that loads (#436)
 
 - `init` wrote the `--dir` value into `config.toml` as given, while the loader resolves relative
