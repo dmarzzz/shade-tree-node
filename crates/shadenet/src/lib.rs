@@ -73,7 +73,9 @@ pub use profile::{Network, PublicProfile};
 pub use scheduler::{Budget, Plan};
 
 #[cfg(feature = "live")]
-pub use client::{CanopyStatus, Client, Metrics, NodeStatus, Problem, QueueStatus, Status, Tunnel};
+pub use client::{
+    CanopyStatus, Client, IsolatedClient, Metrics, NodeStatus, Problem, QueueStatus, Status, Tunnel,
+};
 #[cfg(feature = "live")]
 pub use fetch::{Block, FetchRequest, FetchResponse};
 #[cfg(feature = "live")]

@@ -4,6 +4,16 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### Rust SDK: conversation-scoped session books (#441 Track A)
+
+- `Arc<Client>::isolated()` creates a conversation handle whose book and Tor isolation
+  groups are never shared with another handle or the default client context. Clones
+  retain the same context. The prover, transport and durable member proof budget remain
+  shared; a new conversation cannot spend another conversation's remaining tickets.
+- Connect, budget queueing, retries and preopening use the selected context. Drop the
+  last clone to discard unused ticket secrets. This is an SDK building block for #369
+  M1, not a SOCKS listener, distinct-node selection or zkAPI credit admission.
+
 ### `shadenet init --dir <relative path>` writes a config that loads (#436)
 
 - `init` wrote the `--dir` value into `config.toml` as given, while the loader resolves relative
