@@ -35,6 +35,10 @@ name = "shadenet-rln-probe"
 path = "src/main.rs"
 required-features = ["prove"]
 
+[[example]]
+name = "prove_bench"
+required-features = ["prove"]
+
 [[test]]
 name = "untrusted_input"
 required-features = ["prove"]

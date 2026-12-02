@@ -22,16 +22,18 @@
 //! `default-members` and `shade-tree-client` only pulls it under `--features live`.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::BufReader;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use ark_bn254::{Bn254, Fr, G1Affine, G2Affine};
 use ark_circom::{read_zkey, CircomReduction, WitnessCalculator};
 use ark_ff::{BigInteger, PrimeField};
-use ark_groth16::{Groth16, Proof};
+use ark_groth16::{Groth16, Proof, ProvingKey};
+use ark_relations::r1cs::ConstraintMatrices;
 use ark_std::UniformRand;
 use num_bigint::{BigInt, BigUint, Sign};
-use wasmer::{Module, Store};
+use sha2::{Digest, Sha256};
+use wasmer::{Engine, Module, Store};
 
 use crate::tree::{external_nullifier, fr_to_dec, parse_fr, MerkleTree, TREE_DEPTH};
 
@@ -161,6 +163,13 @@ fn g2_json(p: &G2Affine) -> serde_json::Value {
 /// that does not verify against the repo VK, or public signals that disagree with the
 /// natively-computed root/x/externalNullifier) fail loud rather than shipping a bad envelope.
 pub fn build_envelope(input: &EnvelopeInput) -> Result<BuiltEnvelope, String> {
+    build_envelope_in(&RESIDENT, input)
+}
+
+fn build_envelope_in(
+    cache: &ResidentCache,
+    input: &EnvelopeInput,
+) -> Result<BuiltEnvelope, String> {
     ensure_probestack_linked();
 
     // Artifact source: `Some(dir)` = external files under that dir; `None` = the artifacts
@@ -223,35 +232,18 @@ pub fn build_envelope(input: &EnvelopeInput) -> Result<BuiltEnvelope, String> {
         vec![dec_to_bigint(&ext_null, "external nullifier")?],
     );
 
+    // (4b) the proving key, the compiled circuit and the verifying key, loaded once per process
+    // and reused for every later proof over the same artifact bytes (see `ResidentArtifacts`).
+    let loaded = cache.get(circuits)?;
+
     // wasmer-wasix's virtual-fs needs a Tokio reactor in context to open the wasm.
     let rt = tokio::runtime::Runtime::new().map_err(|e| format!("tokio runtime: {e}"))?;
     let full_assignment: Vec<Fr> = {
         let _guard = rt.enter();
-        let mut store = Store::default();
-        // Compile the circuit wasm from the external file, or from the EMBEDDED bytes.
-        let module = match circuits {
-            Some(dir) => {
-                let wasm_path = format!("{dir}/rln.wasm");
-                Module::from_file(&store, &wasm_path)
-                    .map_err(|e| format!("load {wasm_path}: {e}"))?
-            }
-            None => {
-                #[cfg(feature = "embedded-artifacts")]
-                {
-                    Module::from_binary(&store, embedded::WASM)
-                        .map_err(|e| format!("compile embedded rln.wasm: {e}"))?
-                }
-                #[cfg(not(feature = "embedded-artifacts"))]
-                {
-                    return Err(
-                        "no --circuits dir and this build has no embedded artifacts \
-                                (build shadenet-cli with --features live)"
-                            .into(),
-                    );
-                }
-            }
-        };
-        let mut wtns = WitnessCalculator::from_module(&mut store, module)
+        // A fresh store (and so a fresh wasm instance and memory) per proof, over the cached
+        // compiled module: no witness state is carried from one proof to the next.
+        let mut store = Store::new(loaded.engine.clone());
+        let mut wtns = WitnessCalculator::from_module(&mut store, loaded.module.clone())
             .map_err(|e| format!("witness calculator: {e}"))?;
         wtns.calculate_witness_element::<Fr, _>(&mut store, inputs, false)
             .map_err(|e| format!("calculate witness: {e}"))?
@@ -282,67 +274,27 @@ pub fn build_envelope(input: &EnvelopeInput) -> Result<BuiltEnvelope, String> {
         ));
     }
 
-    // (6) prove with the repo's rln_final.zkey (external file, or the embedded bytes).
-    let (pk, matrices) = match circuits {
-        Some(dir) => {
-            let zkey_path = format!("{dir}/rln_final.zkey");
-            let mut zkey_reader = BufReader::new(
-                File::open(&zkey_path).map_err(|e| format!("open {zkey_path}: {e}"))?,
-            );
-            read_zkey(&mut zkey_reader).map_err(|e| format!("read zkey: {e}"))?
-        }
-        None => {
-            #[cfg(feature = "embedded-artifacts")]
-            {
-                let mut zkey_reader = std::io::Cursor::new(embedded::ZKEY);
-                read_zkey(&mut zkey_reader).map_err(|e| format!("read embedded zkey: {e}"))?
-            }
-            #[cfg(not(feature = "embedded-artifacts"))]
-            {
-                return Err("no embedded rln_final.zkey (build --features live)".into());
-            }
-        }
-    };
+    // (6) prove with the resident proving key (from rln_final.zkey, external or embedded).
+    let (pk, matrices) = (&loaded.proving_key, &loaded.matrices);
     let mut rng = ark_std::rand::thread_rng();
     let r = Fr::rand(&mut rng);
     let s = Fr::rand(&mut rng);
     let proof: Proof<Bn254> =
         Groth16::<Bn254, CircomReduction>::create_proof_with_reduction_and_matrices(
-            &pk,
+            pk,
             r,
             s,
-            &matrices,
+            matrices,
             matrices.num_instance_variables,
             matrices.num_constraints,
             &full_assignment,
         )
         .map_err(|e| format!("create proof: {e}"))?;
 
-    // (7) DECISIVE self-check: verify the Rust proof against the repo verification_key.json
-    // (external file, or the embedded bytes).
-    let vk_json: serde_json::Value = match circuits {
-        Some(dir) => {
-            let vkey_path = format!("{dir}/verification_key.json");
-            serde_json::from_reader(BufReader::new(
-                File::open(&vkey_path).map_err(|e| format!("open {vkey_path}: {e}"))?,
-            ))
-            .map_err(|e| format!("parse vkey: {e}"))?
-        }
-        None => {
-            #[cfg(feature = "embedded-artifacts")]
-            {
-                serde_json::from_slice(embedded::VKEY)
-                    .map_err(|e| format!("parse embedded vkey: {e}"))?
-            }
-            #[cfg(not(feature = "embedded-artifacts"))]
-            {
-                return Err("no embedded verification_key.json (build --features live)".into());
-            }
-        }
-    };
-    let vk = crate::verify::VerifyingKey::parse(&vk_json).map_err(|e| e.to_string())?;
-    let ok =
-        crate::verify::verify(&vk, &proof, public_inputs).map_err(|e| format!("verify: {e}"))?;
+    // (7) DECISIVE self-check: verify the Rust proof against the resident verification key
+    // (parsed from verification_key.json, external or embedded).
+    let ok = crate::verify::verify(&loaded.verifying_key, &proof, public_inputs)
+        .map_err(|e| format!("verify: {e}"))?;
     if !ok {
         return Err("Rust proof did NOT verify against verification_key.json".into());
     }
@@ -370,6 +322,174 @@ pub fn build_envelope(input: &EnvelopeInput) -> Result<BuiltEnvelope, String> {
         external_nullifier: pf_to_dec(&ext_null_sig),
         share_x: pf_to_dec(&x_sig),
         share_y: pf_to_dec(&y),
+    })
+}
+
+// ---------------------------------------------------------------------------------------
+// Resident artifacts.
+//
+// Before this cache, every `build_envelope` call parsed `rln_final.zkey`, compiled `rln.wasm`
+// with Cranelift and parsed `verification_key.json` again, then threw all three away. That load
+// cost more than the proof itself, on every tunnel open of a long-running client (the proxy).
+// Measured before and after on x86 and on an arm64 phone: crates/shadenet-rln/README.md.
+//
+// The cache keeps the parsed proving key, the constraint matrices, the compiled wasm module (with
+// the engine that compiled it) and the parsed verifying key for ONE artifact set, keyed by where
+// the set came from:
+// - the embedded artifacts, which cannot change inside a running binary;
+// - a circuits directory, keyed by the sha256 of the three files' bytes, read on every call. A
+//   file that changes on disk is a different key and is loaded fresh, so a proof is never made
+//   or self-checked with stale bytes. The cost is reading and hashing about 5.8 MB per proof
+//   (milliseconds), only on this path; the released client uses the embedded set.
+// Every proof still gets its own wasmer `Store`, so the witness instance and its linear memory
+// are created fresh per proof; only the compiled code and the read-only keys are shared.
+// The trade is memory: the key and module stay resident between proofs instead of being
+// rebuilt and freed each time. `release_resident_artifacts` drops them.
+// ---------------------------------------------------------------------------------------
+
+/// One loaded artifact set, shared read-only by every proof over the same bytes.
+struct ResidentArtifacts {
+    engine: Engine,
+    module: Module,
+    proving_key: ProvingKey<Bn254>,
+    matrices: ConstraintMatrices<Fr>,
+    verifying_key: crate::verify::VerifyingKey,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum SourceKey {
+    #[cfg(feature = "embedded-artifacts")]
+    Embedded,
+    Files([u8; 32]),
+}
+
+struct ResidentCache {
+    slot: Mutex<Option<(SourceKey, Arc<ResidentArtifacts>)>>,
+    loads: AtomicU64,
+}
+
+static RESIDENT: ResidentCache = ResidentCache::new();
+
+/// How many times this process has loaded an RLN artifact set for `build_envelope` (parsed the
+/// proving key and compiled the circuit). Stays at 1 for a client that proves many times over
+/// one set; a value that grows with every proof means the cache is not being hit.
+pub fn resident_artifact_loads() -> u64 {
+    RESIDENT.loads.load(Ordering::Relaxed)
+}
+
+/// Drop the resident proving key, compiled circuit and verifying key (for example on a memory
+/// pressure signal). The next `build_envelope` loads them again. Proofs already running keep
+/// their own reference and finish normally.
+pub fn release_resident_artifacts() {
+    RESIDENT.clear();
+}
+
+impl ResidentCache {
+    const fn new() -> Self {
+        Self {
+            slot: Mutex::new(None),
+            loads: AtomicU64::new(0),
+        }
+    }
+
+    fn clear(&self) {
+        *self.slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// The loaded set for `circuits` (`None` = embedded), loading it if the cached set is for
+    /// different bytes. The lock is held while loading, so concurrent first proofs load once
+    /// instead of each holding their own copy of the key. A failed load is not cached.
+    fn get(&self, circuits: Option<&str>) -> Result<Arc<ResidentArtifacts>, String> {
+        let source = read_source(circuits)?;
+        let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((key, loaded)) = slot.as_ref() {
+            if *key == source.key {
+                return Ok(Arc::clone(loaded));
+            }
+        }
+        // Drop the old set before loading the new one, so two keys are never held at once.
+        *slot = None;
+        let loaded = Arc::new(load(&source)?);
+        self.loads.fetch_add(1, Ordering::Relaxed);
+        *slot = Some((source.key, Arc::clone(&loaded)));
+        Ok(loaded)
+    }
+}
+
+/// The artifact bytes for one load, and the cache key they map to.
+struct Source {
+    key: SourceKey,
+    wasm: std::borrow::Cow<'static, [u8]>,
+    zkey: std::borrow::Cow<'static, [u8]>,
+    vkey: std::borrow::Cow<'static, [u8]>,
+    /// Prefix for error messages: the directory, or "embedded".
+    label: String,
+}
+
+fn read_source(circuits: Option<&str>) -> Result<Source, String> {
+    match circuits {
+        Some(dir) => {
+            let read = |name: &str| {
+                let path = format!("{dir}/{name}");
+                std::fs::read(&path).map_err(|e| format!("open {path}: {e}"))
+            };
+            let wasm = read("rln.wasm")?;
+            let zkey = read("rln_final.zkey")?;
+            let vkey = read("verification_key.json")?;
+            let mut hasher = Sha256::new();
+            for bytes in [&wasm, &zkey, &vkey] {
+                // Length-prefix each file so moving bytes between files changes the key.
+                hasher.update((bytes.len() as u64).to_be_bytes());
+                hasher.update(bytes);
+            }
+            Ok(Source {
+                key: SourceKey::Files(hasher.finalize().into()),
+                wasm: wasm.into(),
+                zkey: zkey.into(),
+                vkey: vkey.into(),
+                label: dir.to_string(),
+            })
+        }
+        None => {
+            #[cfg(feature = "embedded-artifacts")]
+            {
+                Ok(Source {
+                    key: SourceKey::Embedded,
+                    wasm: embedded::WASM.into(),
+                    zkey: embedded::ZKEY.into(),
+                    vkey: embedded::VKEY.into(),
+                    label: "embedded".into(),
+                })
+            }
+            #[cfg(not(feature = "embedded-artifacts"))]
+            {
+                Err(
+                    "no --circuits dir and this build has no embedded artifacts \
+                     (build shadenet-cli with --features live)"
+                        .into(),
+                )
+            }
+        }
+    }
+}
+
+fn load(source: &Source) -> Result<ResidentArtifacts, String> {
+    let label = &source.label;
+    let engine = Engine::default();
+    let module = Module::new(&engine, &source.wasm[..])
+        .map_err(|e| format!("compile {label} rln.wasm: {e}"))?;
+    let (proving_key, matrices) = read_zkey(&mut std::io::Cursor::new(&source.zkey[..]))
+        .map_err(|e| format!("read {label} rln_final.zkey: {e}"))?;
+    let vk_json: serde_json::Value = serde_json::from_slice(&source.vkey)
+        .map_err(|e| format!("parse {label} verification_key.json: {e}"))?;
+    let verifying_key =
+        crate::verify::VerifyingKey::parse(&vk_json).map_err(|e| format!("{label} vkey: {e}"))?;
+    Ok(ResidentArtifacts {
+        engine,
+        module,
+        proving_key,
+        matrices,
+        verifying_key,
     })
 }
 
@@ -511,3 +631,151 @@ _shade_tree_probestack_link_anchor:
     ",
     options(att_syntax)
 );
+
+#[cfg(all(test, feature = "embedded-artifacts"))]
+mod resident_tests {
+    use super::*;
+    use crate::tree::rate_commitment;
+
+    fn input(message_id: u64, circuits_dir: Option<String>) -> EnvelopeInput {
+        let leaf = fr_to_dec(&rate_commitment(parse_fr("111").unwrap(), 8));
+        EnvelopeInput {
+            identity_secret: "111".into(),
+            member_leaf: leaf.clone(),
+            members: vec![leaf],
+            target: "example.com:443".into(),
+            nonce: format!("{message_id:032x}"),
+            signal: None,
+            epoch: 7,
+            rln_identifier: "1".into(),
+            user_message_limit: 8,
+            message_id,
+            circuits_dir,
+        }
+    }
+
+    /// A private copy of `circuits/rln` the test can rewrite.
+    struct CircuitsCopy(std::path::PathBuf);
+
+    impl CircuitsCopy {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "shadenet-rln-resident-{tag}-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let src = concat!(env!("CARGO_MANIFEST_DIR"), "/../../circuits/rln");
+            for name in [
+                "rln.wasm",
+                "rln_final.zkey",
+                "verification_key.json",
+                "withdraw_verification_key.json",
+            ] {
+                std::fs::copy(format!("{src}/{name}"), dir.join(name)).unwrap();
+            }
+            Self(dir)
+        }
+
+        fn path(&self) -> String {
+            self.0.to_str().unwrap().to_string()
+        }
+    }
+
+    impl Drop for CircuitsCopy {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn embedded_artifacts_load_once_for_many_proofs() {
+        let cache = ResidentCache::new();
+        let first = build_envelope_in(&cache, &input(0, None)).unwrap();
+        let second = build_envelope_in(&cache, &input(1, None)).unwrap();
+        assert_eq!(cache.loads.load(Ordering::Relaxed), 1);
+        // Same epoch, different slot: different nullifiers, same external nullifier. Both proofs
+        // passed the in-process self-check against the verifying key before being returned.
+        assert_ne!(first.nullifier, second.nullifier);
+        assert_eq!(first.external_nullifier, second.external_nullifier);
+        // The witness instance is per proof: a repeat of the first input gives the same signals.
+        let again = build_envelope_in(&cache, &input(0, None)).unwrap();
+        assert_eq!(again.public_signals, first.public_signals);
+        assert_eq!(cache.loads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_changed_circuits_directory_is_loaded_again_never_served_stale() {
+        let cache = ResidentCache::new();
+        let copy = CircuitsCopy::new("changed");
+        build_envelope_in(&cache, &input(0, Some(copy.path()))).unwrap();
+        build_envelope_in(&cache, &input(1, Some(copy.path()))).unwrap();
+        assert_eq!(cache.loads.load(Ordering::Relaxed), 1);
+
+        // Swap in a different (valid) verifying key. A stale cache would keep the old key and
+        // still accept; the new bytes must be loaded and the self-check must refuse the proof.
+        let vk = copy.0.join("verification_key.json");
+        let original = std::fs::read(&vk).unwrap();
+        std::fs::copy(copy.0.join("withdraw_verification_key.json"), &vk).unwrap();
+        let error = build_envelope_in(&cache, &input(2, Some(copy.path())))
+            .err()
+            .expect("a proof checked against another circuit's key must be refused");
+        assert!(!error.is_empty());
+        assert_eq!(cache.loads.load(Ordering::Relaxed), 2);
+
+        std::fs::write(&vk, original).unwrap();
+        build_envelope_in(&cache, &input(3, Some(copy.path()))).unwrap();
+        assert_eq!(cache.loads.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn a_failed_load_is_an_error_and_is_not_cached() {
+        let cache = ResidentCache::new();
+        let copy = CircuitsCopy::new("missing");
+        let zkey = copy.0.join("rln_final.zkey");
+        let bytes = std::fs::read(&zkey).unwrap();
+        std::fs::remove_file(&zkey).unwrap();
+        let error = build_envelope_in(&cache, &input(0, Some(copy.path())))
+            .err()
+            .unwrap();
+        assert!(error.contains("rln_final.zkey"), "{error}");
+        std::fs::write(&zkey, &bytes[..bytes.len() / 2]).unwrap();
+        let error = build_envelope_in(&cache, &input(0, Some(copy.path())))
+            .err()
+            .unwrap();
+        assert!(error.contains("rln_final.zkey"), "{error}");
+        assert_eq!(cache.loads.load(Ordering::Relaxed), 0);
+
+        std::fs::write(&zkey, &bytes).unwrap();
+        build_envelope_in(&cache, &input(0, Some(copy.path()))).unwrap();
+        assert_eq!(cache.loads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn switching_between_embedded_and_a_directory_reloads_and_clear_drops_the_set() {
+        let cache = ResidentCache::new();
+        let copy = CircuitsCopy::new("switch");
+        build_envelope_in(&cache, &input(0, None)).unwrap();
+        build_envelope_in(&cache, &input(1, Some(copy.path()))).unwrap();
+        build_envelope_in(&cache, &input(2, None)).unwrap();
+        assert_eq!(cache.loads.load(Ordering::Relaxed), 3);
+        cache.clear();
+        assert!(cache.slot.lock().unwrap().is_none());
+        build_envelope_in(&cache, &input(3, None)).unwrap();
+        assert_eq!(cache.loads.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn concurrent_first_proofs_share_one_load() {
+        let cache = Arc::new(ResidentCache::new());
+        let handles: Vec<_> = (0..4)
+            .map(|slot| {
+                let cache = Arc::clone(&cache);
+                std::thread::spawn(move || build_envelope_in(&cache, &input(slot, None)))
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+        assert_eq!(cache.loads.load(Ordering::Relaxed), 1);
+    }
+}
