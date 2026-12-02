@@ -60,6 +60,55 @@ last-known-good copy on disk and a rollback floor), reuses the member set for 30
 seconds instead of replaying chain logs per tunnel, remembers node health, and
 shares one embedded Arti bootstrap and one bounded prover across tunnels.
 
+### Conversation isolation (zkAPI transport, #441 Track A)
+
+When session tickets are enabled, ordinary `Client::connect` calls may spend from the
+same book at a node. Use one `IsolatedClient` handle per conversation to keep their
+books and Tor isolation groups separate while sharing the client and its proof budget:
+
+```rust
+// `client` is the Arc<Client> above. Keep these handles for the conversations' lifetimes.
+let conversation_a = client.isolated();
+let conversation_b = client.isolated();
+let a_worker = conversation_a.clone(); // clones share A's books, not B's
+
+let a = a_worker.connect("example.com:443").await?;
+let b = conversation_b.connect("example.com:443").await?;
+// Speak TLS over each tunnel. The same node may serve both, but never in the same book.
+let available = conversation_a.budget_snapshot(); // shared proof slots, only A's tickets
+```
+
+A handle offers `connect`, `preopen_book`, `budget_snapshot` and `session_books`.
+`connect` honors the parent's budget queue and retry policy. Preopening is scoped to
+that handle and retains the same shared last-proof-slot reserve as the ordinary client.
+The parent client's ordinary connect, fetch, proxy and preopen paths stay in a separate
+default context; they do not borrow a conversation's tickets. Parent budget, book and
+plan views describe that default context, not the sum of all contexts. Proof slots,
+queue counters, metrics, member discovery, node health, session-support refusal memory,
+retry failure attribution, the bounded prover and embedded Arti bootstrap are shared.
+Book initialization is serialized client-wide, so one conversation's book opening can delay
+another's. A concurrent transport failure can also influence the node avoided on a retry;
+the retry's budget checks and book pool remain context-scoped. Creating handles cannot
+multiply the member's proof allowance.
+With session tickets off, each connection already has a fresh Tor isolation group;
+`circuit_per_tunnel` also continues to apply inside an isolated handle.
+
+The caller authenticates its users, maps their isolation keys to handles, caps the number
+of retained handles, and drops idle ones. No key string enters the SDK or the wire.
+Dropping the last clone discards its unused ticket secrets; existing streams are not
+closed. A new handle starts fresh. Expired books are pruned on the next spend, as in the
+default pool; there is no background context registry or automatic idle eviction.
+
+This is the Rust SDK prerequisite for the SOCKS username isolation in #369 M1 and #441
+Z1, not completion of those milestones. The proxy does not yet accept isolation keys;
+SOCKS5, background-connection classification, distinct-node preference, an unbound
+preopened pool and zero-byte CONNECT accounting remain separate work. Frontend integration
+also needs context-aware wait-before-setup and cancellation hooks; this handle currently
+exposes only the combined `connect` operation. There is no new timing-analysis defense or
+payment path. Track B's zkAPI credit proofs and vaults
+are not used here; single-party zkAPI development keys are not production-safe, and
+this change does not relax its review or multi-party setup gates.
+
 Every failure is a typed `shadenet::Error` with a stable code, exit code and
 HTTP status:
 

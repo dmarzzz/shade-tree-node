@@ -378,6 +378,47 @@ pub struct Client {
     own_nodes: crate::own_nodes::OwnNodes,
 }
 
+/// One conversation's session books on a shared [`Client`] (#369, #441 Track A).
+///
+/// Obtain a fresh handle with [`Client::isolated`], and clone that handle for requests in the
+/// same conversation. A fresh handle never borrows books or Tor isolation groups from another
+/// handle or from the parent's ordinary `connect` path. The identity, crash-safe proof-slot
+/// cursor, prover, transport, queue counters and node health remain shared.
+///
+/// This is book/circuit isolation, not distinct-node selection or protection against timing
+/// correlation. It is not authentication: a proxy must authorize callers before assigning a
+/// handle. No caller-supplied key is stored, logged or sent on the wire. Drop all clones when
+/// the conversation goes idle to discard its unused ticket secrets.
+#[derive(Clone)]
+pub struct IsolatedClient {
+    client: Arc<Client>,
+    sessions: Arc<crate::session::SessionPool>,
+}
+
+impl IsolatedClient {
+    /// Open a tunnel using only this conversation's books and the parent's shared proof budget.
+    pub async fn connect(&self, target: &str) -> Result<Tunnel, Error> {
+        self.client
+            .connect_with_sessions(target, &self.sessions)
+            .await
+    }
+
+    /// Shared proof slots plus this conversation's usable tickets, never another one's tickets.
+    pub fn budget_snapshot(&self) -> Budget {
+        self.client.budget_for_sessions(&self.sessions)
+    }
+
+    /// Live books in this conversation only, as `(node, tickets left)`.
+    pub fn session_books(&self) -> Vec<(String, usize)> {
+        self.sessions.summary()
+    }
+
+    /// Pre-open a book for this conversation, without spending a ticket.
+    pub async fn preopen_book(&self) -> Result<Option<String>, Error> {
+        self.client.preopen_for_sessions(&self.sessions).await
+    }
+}
+
 #[derive(Default)]
 struct QueueCounters {
     depth: AtomicU64,
@@ -1349,9 +1390,39 @@ impl Client {
     /// With [`Config::queue_max_wait`] set, a spent budget holds the request for the next epoch
     /// (up to that long) instead of failing with `budget_exhausted`; see [`Client::connect_queued`].
     pub async fn connect(&self, target: &str) -> Result<Tunnel, Error> {
+        self.connect_with_sessions(target, &self.sessions).await
+    }
+
+    /// Create an independent conversation context on this client. Reuse or clone the returned
+    /// handle for the same isolation key; call this again for a different key. Ordinary
+    /// [`Client::connect`] and [`Client::preopen_book`] remain in their own default context.
+    /// There is no global map of keys: the caller bounds and expires its handles.
+    pub fn isolated(self: &Arc<Self>) -> IsolatedClient {
+        IsolatedClient {
+            client: Arc::clone(self),
+            sessions: Arc::new(crate::session::SessionPool::new()),
+        }
+    }
+
+    async fn connect_with_sessions(
+        &self,
+        target: &str,
+        sessions: &crate::session::SessionPool,
+    ) -> Result<Tunnel, Error> {
         match self.config.queue_max_wait {
-            Some(max_wait) => self.connect_queued(target, max_wait).await,
-            None => self.connect_once(target, &mut None).await,
+            Some(max_wait) => {
+                let opened = self
+                    .connect_after_wait_in(
+                        target,
+                        max_wait,
+                        Duration::ZERO,
+                        std::future::pending(),
+                        sessions,
+                    )
+                    .await?;
+                Ok(opened.expect("a request that cannot be abandoned was abandoned"))
+            }
+            None => self.connect_once(target, &mut None, sessions).await,
         }
     }
 
@@ -1363,7 +1434,8 @@ impl Client {
     /// hold resources a queued request should not (the proxy's setup permits) wait here first and
     /// connect after.
     pub async fn wait_for_budget(&self, max_wait: Duration) -> Result<Duration, Error> {
-        self.hold_for_budget(max_wait, Duration::ZERO, None).await
+        self.hold_for_budget(max_wait, Duration::ZERO, None, &self.sessions)
+            .await
     }
 
     /// [`Client::wait_for_budget`] for a request that has already been held for `already` of
@@ -1375,11 +1447,12 @@ impl Client {
         max_wait: Duration,
         already: Duration,
         spent_epoch: Option<u64>,
+        sessions: &crate::session::SessionPool,
     ) -> Result<Duration, Error> {
         let started = tokio::time::Instant::now();
         let mut entry: Option<QueueEntry<'_>> = None;
         loop {
-            let budget = self.budget_snapshot();
+            let budget = self.budget_for_sessions(sessions);
             let held = spent_epoch == Some(self.current_epoch());
             if budget.available_now() > 0 && !held {
                 if entry.is_some() {
@@ -1463,6 +1536,18 @@ impl Client {
         already: Duration,
         abandoned: impl std::future::Future<Output = ()>,
     ) -> Result<Option<Tunnel>, Error> {
+        self.connect_after_wait_in(target, max_wait, already, abandoned, &self.sessions)
+            .await
+    }
+
+    async fn connect_after_wait_in(
+        &self,
+        target: &str,
+        max_wait: Duration,
+        already: Duration,
+        abandoned: impl std::future::Future<Output = ()>,
+        sessions: &crate::session::SessionPool,
+    ) -> Result<Option<Tunnel>, Error> {
         let mut abandoned = std::pin::pin!(abandoned);
         let mut waited = already;
         let mut spent_epoch = None;
@@ -1470,11 +1555,14 @@ impl Client {
             waited += tokio::select! {
                 // Biased: budget that is ready wins over a hang-up already buffered beside it.
                 biased;
-                held = self.hold_for_budget(max_wait, waited, spent_epoch) => held?,
+                held = self.hold_for_budget(max_wait, waited, spent_epoch, sessions) => held?,
                 () = &mut abandoned => return Ok(None),
             };
             let mut attempt_epoch = None;
-            match self.connect_once(target, &mut attempt_epoch).await {
+            match self
+                .connect_once(target, &mut attempt_epoch, sessions)
+                .await
+            {
                 Ok(mut tunnel) => {
                     tunnel.waited = waited;
                     if tunnel.waited >= Duration::from_secs(1) {
@@ -1513,9 +1601,12 @@ impl Client {
         &self,
         target: &str,
         attempt_epoch: &mut Option<u64>,
+        sessions: &crate::session::SessionPool,
     ) -> Result<Tunnel, Error> {
         self.last_request_ms.store(now_ms(), Ordering::Relaxed);
-        let mut result = self.connect_inner(target, None, attempt_epoch).await;
+        let mut result = self
+            .connect_inner(target, None, attempt_epoch, sessions)
+            .await;
         let avoid = match &result {
             Err(Error::NodeRefused {
                 gateway, reason, ..
@@ -1535,9 +1626,11 @@ impl Client {
             _ => None,
         };
         if let Some(avoid) = avoid {
-            if self.config.retry_other_node && self.budget_snapshot().available_now() > 0 {
+            if self.config.retry_other_node
+                && self.budget_for_sessions(sessions).available_now() > 0
+            {
                 result = self
-                    .connect_inner(target, Some(&avoid), attempt_epoch)
+                    .connect_inner(target, Some(&avoid), attempt_epoch, sessions)
                     .await;
             }
         }
@@ -1555,6 +1648,7 @@ impl Client {
         target: &str,
         avoid: Option<&str>,
         attempt_epoch: &mut Option<u64>,
+        sessions: &crate::session::SessionPool,
     ) -> Result<Tunnel, Error> {
         let port = target_port(target)?;
         let identity = self
@@ -1578,7 +1672,7 @@ impl Client {
         // Session tickets (ADR 0011): a live book at any candidate spends a ticket before any
         // proof; nothing here touches the slot cursor.
         if self.config.session_tickets {
-            if let Some(tunnel) = self.session_spend(target, &gateways).await? {
+            if let Some(tunnel) = self.session_spend(target, &gateways, sessions).await? {
                 return Ok(tunnel);
             }
         }
@@ -1630,7 +1724,7 @@ impl Client {
             let gate = match &session {
                 Some(_) => {
                     let gate = self.session_init_gate.lock().await;
-                    if let Some(tunnel) = self.session_spend(target, &gateways).await? {
+                    if let Some(tunnel) = self.session_spend(target, &gateways, sessions).await? {
                         return Ok(tunnel);
                     }
                     Some(gate)
@@ -1670,7 +1764,9 @@ impl Client {
                 session: None,
             };
             if let Some((gateway, class)) = session {
-                let outcome = self.session_init(target, gateway, class, request).await;
+                let outcome = self
+                    .session_init(target, gateway, class, request, sessions)
+                    .await;
                 drop(gate);
                 match outcome {
                     Err(Error::NodeRefused {
@@ -1800,9 +1896,10 @@ impl Client {
         &self,
         target: &str,
         gateways: &[Gateway],
+        sessions: &crate::session::SessionPool,
     ) -> Result<Option<Tunnel>, Error> {
         let onions: Vec<String> = gateways.iter().filter_map(Self::onion_of).collect();
-        let Some(ticket) = self.sessions.take(&onions) else {
+        let Some(ticket) = sessions.take(&onions) else {
             return Ok(None);
         };
         let gateway = gateways
@@ -1844,12 +1941,12 @@ impl Client {
                 tracing::debug!(%reason, ticket = ticket.index, "ticket refused");
                 if crate::session::refusal_drops_book(&reason) {
                     // The node no longer holds the book: a fresh proof opens a new one.
-                    self.sessions.forget(&ticket.onion);
+                    sessions.forget(&ticket.onion);
                     return Ok(None);
                 }
                 if crate::session::refusal_refunds_ticket(&reason) {
                     // The node refunded the ticket; the target itself is the problem.
-                    self.sessions.refund(&ticket);
+                    sessions.refund(&ticket);
                     return Err(Error::NodeRefused {
                         gateway: gateway.label(),
                         reason,
@@ -1862,7 +1959,7 @@ impl Client {
             Err(transport::Error::AllCandidatesFailed { attempts }) => {
                 self.report_health(&attempts);
                 // The node was unreachable: the ticket is still unused on it.
-                self.sessions.refund(&ticket);
+                sessions.refund(&ticket);
                 Err(self
                     .map_transport_error(transport::Error::AllCandidatesFailed { attempts })
                     .await)
@@ -1879,10 +1976,12 @@ impl Client {
         gateway: Gateway,
         class: &'static shadenet_proto::session::ClassPolicy,
         request: transport::ConnectRequest,
+        sessions: &crate::session::SessionPool,
     ) -> Result<Tunnel, Error> {
-        self.session_open(&gateway, class, request).await?;
+        self.session_open(&gateway, class, request, sessions)
+            .await?;
         match self
-            .session_spend(target, std::slice::from_ref(&gateway))
+            .session_spend(target, std::slice::from_ref(&gateway), sessions)
             .await?
         {
             Some(tunnel) => Ok(tunnel),
@@ -1902,6 +2001,7 @@ impl Client {
         gateway: &Gateway,
         class: &'static shadenet_proto::session::ClassPolicy,
         mut request: transport::ConnectRequest,
+        sessions: &crate::session::SessionPool,
     ) -> Result<(), Error> {
         let onion = Self::onion_of(gateway)
             .ok_or_else(|| Error::Internal("session node without an onion".into()))?;
@@ -1944,7 +2044,7 @@ impl Client {
                     });
                 }
                 tracing::info!(gateway = %gateway.label(), class = class.class, tickets = class.tickets, "session book opened");
-                self.sessions.install(pending);
+                sessions.install(pending);
                 drop(connected.stream);
                 Ok(())
             }
@@ -1972,11 +2072,18 @@ impl Client {
     /// nothing: session tickets are off, a live book still has tickets, fewer than two proofs
     /// are left this epoch (one stays for a request), or no candidate offers sessions.
     pub async fn preopen_book(&self) -> Result<Option<String>, Error> {
-        let has_live_book = |c: &Self| c.sessions.summary().iter().any(|(_, left)| *left > 0);
-        if !self.config.session_tickets || has_live_book(self) {
+        self.preopen_for_sessions(&self.sessions).await
+    }
+
+    async fn preopen_for_sessions(
+        &self,
+        sessions: &crate::session::SessionPool,
+    ) -> Result<Option<String>, Error> {
+        let has_live_book = || sessions.summary().iter().any(|(_, left)| *left > 0);
+        if !self.config.session_tickets || has_live_book() {
             return Ok(None);
         }
-        if self.budget_snapshot().slots_left < 2 {
+        if self.budget_for_sessions(sessions).slots_left < 2 {
             return Ok(None);
         }
         let identity = self
@@ -1990,9 +2097,10 @@ impl Client {
         let Some((gateway, class)) = self.session_candidate(&gateways).await else {
             return Ok(None);
         };
-        // One book per node at a time (ADR 0013): a request that got here first wins.
+        // Serialize initialization across contexts. Another conversation may have opened a
+        // book while this one waited, so recheck the shared reserve as well as our own pool.
         let gate = self.session_init_gate.lock().await;
-        if has_live_book(self) {
+        if has_live_book() || self.budget_for_sessions(sessions).slots_left < 2 {
             return Ok(None);
         }
         let limit = self.tier();
@@ -2039,7 +2147,7 @@ impl Client {
             session: None,
         };
         let label = gateway.label();
-        let outcome = self.session_open(&gateway, class, request).await;
+        let outcome = self.session_open(&gateway, class, request, sessions).await;
         drop(gate);
         match outcome {
             Ok(()) => {
@@ -2063,6 +2171,10 @@ impl Client {
 
     /// What the member can spend right now (ADR 0013). Reads the slot cursor without locking it.
     pub fn budget_snapshot(&self) -> Budget {
+        self.budget_for_sessions(&self.sessions)
+    }
+
+    fn budget_for_sessions(&self, sessions: &crate::session::SessionPool) -> Budget {
         let tier = self.tier();
         let epoch = self.current_epoch();
         let slots_used = self
@@ -2079,8 +2191,7 @@ impl Client {
             slots_left: tier.saturating_sub(slots_used),
             session_tickets: self.config.session_tickets,
             tickets_per_book: class.tickets,
-            tickets_open: self
-                .sessions
+            tickets_open: sessions
                 .summary()
                 .iter()
                 .map(|(_, left)| *left as u64)
@@ -2980,6 +3091,7 @@ mod tests {
         spends: Arc<AtomicUsize>,
         /// Session initializations still to refuse `payload-limit` before accepting.
         refuse: Arc<AtomicUsize>,
+        ticket_refusals: Arc<StdMutex<HashMap<String, String>>>,
         group: Group,
         /// Groups handed out by `isolated()` so far.
         tunnel_groups: Arc<AtomicUsize>,
@@ -2996,6 +3108,7 @@ mod tests {
                 books: Arc::clone(&self.books),
                 spends: Arc::clone(&self.spends),
                 refuse: Arc::clone(&self.refuse),
+                ticket_refusals: Arc::clone(&self.ticket_refusals),
                 group,
                 tunnel_groups: Arc::clone(&self.tunnel_groups),
                 dials: Arc::clone(&self.dials),
@@ -3013,6 +3126,7 @@ mod tests {
                 let (client, mut node) = tokio::io::duplex(64 * 1024);
                 let (books, spends) = (Arc::clone(&self.books), Arc::clone(&self.spends));
                 let refuse = Arc::clone(&self.refuse);
+                let ticket_refusals = Arc::clone(&self.ticket_refusals);
                 let (group, dials) = (self.group, Arc::clone(&self.dials));
                 let forwarded = Arc::clone(&self.forwarded);
                 tokio::spawn(async move {
@@ -3057,8 +3171,13 @@ mod tests {
                         }
                         None => {
                             assert!(envelope.get("ticket").is_some(), "one proof, one book");
-                            spends.fetch_add(1, Ordering::SeqCst);
-                            serde_json::json!({ "ok": true })
+                            let refusal = ticket_refusals.lock().unwrap().remove(book);
+                            if let Some(reason) = refusal {
+                                serde_json::json!({ "ok": false, "err": reason })
+                            } else {
+                                spends.fetch_add(1, Ordering::SeqCst);
+                                serde_json::json!({ "ok": true })
+                            }
                         }
                     };
                     let _ = node.write_all(format!("{reply}\n").as_bytes()).await;
@@ -3100,6 +3219,7 @@ mod tests {
         books: Arc<AtomicUsize>,
         spends: Arc<AtomicUsize>,
         refuse: Arc<AtomicUsize>,
+        ticket_refusals: Arc<StdMutex<HashMap<String, String>>>,
         dials: Arc<StdMutex<Vec<(Group, String)>>>,
         forwarded: Arc<StdMutex<Vec<u8>>>,
     }
@@ -3175,6 +3295,7 @@ mod tests {
                 })
             });
             let refuse = Arc::new(AtomicUsize::new(0));
+            let ticket_refusals = Arc::new(StdMutex::new(HashMap::new()));
             let dials = Arc::new(StdMutex::new(Vec::new()));
             let forwarded = Arc::new(StdMutex::new(Vec::new()));
             let dialer = BookNode {
@@ -3182,6 +3303,7 @@ mod tests {
                 books: Arc::clone(&books),
                 spends: Arc::clone(&spends),
                 refuse: Arc::clone(&refuse),
+                ticket_refusals: Arc::clone(&ticket_refusals),
                 group: Group::Base,
                 tunnel_groups: Arc::new(AtomicUsize::new(0)),
                 dials: Arc::clone(&dials),
@@ -3201,6 +3323,7 @@ mod tests {
                 books,
                 spends,
                 refuse,
+                ticket_refusals,
                 dials,
                 forwarded,
             }
@@ -3374,6 +3497,315 @@ mod tests {
         // A live book with tickets left: nothing to pre-open.
         assert_eq!(rig.client.preopen_book().await.unwrap(), None);
         assert_eq!(rig.proofs().len(), 1);
+    }
+
+    // ---- #441 Track A: separate conversations on one budget/prover/transport ----
+
+    #[tokio::test]
+    async fn isolated_conversations_and_default_client_never_share_books_or_circuits() {
+        let rig = Rig::with_limit("isolated-contexts", None, Duration::ZERO, || EPOCH * 60, 8);
+        let a = rig.client.isolated();
+        let b = rig.client.isolated();
+        let a_clone = a.clone();
+        let (ta, tb, td) = tokio::join!(
+            a.connect(TARGET),
+            b.connect(TARGET),
+            rig.client.connect(TARGET)
+        );
+        let (ta, tb, td) = (ta.unwrap(), tb.unwrap(), td.unwrap());
+        assert_ne!(ta.session, tb.session);
+        assert_ne!(ta.session, td.session);
+        assert_ne!(tb.session, td.session);
+        assert_eq!(a_clone.connect(TARGET).await.unwrap().session, ta.session);
+        assert_eq!(b.connect(TARGET).await.unwrap().session, tb.session);
+        assert_eq!(
+            rig.client.connect(TARGET).await.unwrap().session,
+            td.session
+        );
+        assert_eq!(rig.proofs().len(), 3, "one shared prover, three books");
+        assert_eq!(rig.books.load(Ordering::SeqCst), 3);
+        assert_eq!(a.session_books().len(), 1);
+        assert_eq!(b.session_books().len(), 1);
+        assert_eq!(rig.client.session_books().len(), 1);
+        let dials = rig.dials.lock().unwrap();
+        let mut groups = Vec::new();
+        for digest in [&ta.session, &tb.session, &td.session] {
+            let digest = digest.as_ref().unwrap();
+            let book_groups: Vec<_> = dials
+                .iter()
+                .filter(|(_, book)| book == digest)
+                .map(|(group, _)| *group)
+                .collect();
+            assert_eq!(book_groups.len(), 3, "init plus two spends");
+            assert!(matches!(book_groups[0], Group::Book(_)));
+            assert!(book_groups.iter().all(|g| *g == book_groups[0]));
+            assert!(
+                !groups.contains(&book_groups[0]),
+                "no circuit shared across contexts"
+            );
+            groups.push(book_groups[0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn isolated_handles_share_the_durable_proof_budget_not_each_others_tickets() {
+        let rig = Rig::new("isolated-budget", None, Duration::ZERO, || EPOCH * 60);
+        let a = rig.client.isolated();
+        let b = rig.client.isolated();
+        let ta = a.connect(TARGET).await.unwrap();
+        assert_eq!(a.budget_snapshot().tickets_open, 5);
+        assert_eq!(b.budget_snapshot().tickets_open, 0);
+        assert_eq!(rig.client.budget_snapshot().tickets_open, 0);
+        assert_eq!(a.budget_snapshot().slots_left, 0);
+        assert_eq!(b.budget_snapshot().slots_left, 0);
+        assert_eq!(rig.client.budget_snapshot().slots_left, 0);
+        assert!(matches!(
+            b.connect(TARGET).await,
+            Err(Error::BudgetExhausted { .. })
+        ));
+        assert!(matches!(
+            rig.client.connect(TARGET).await,
+            Err(Error::BudgetExhausted { .. })
+        ));
+        assert_eq!(a.connect(TARGET).await.unwrap().session, ta.session);
+        assert_eq!(rig.proofs().len(), 1);
+        assert_eq!(slot::peek(&rig.cursor, EPOCH).unwrap(), 1);
+        assert_eq!(rig.spends.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn isolated_budget_queue_does_not_count_another_conversations_tickets() {
+        let rig = Rig::new(
+            "isolated-queue",
+            Some(Duration::ZERO),
+            Duration::ZERO,
+            || EPOCH * 60,
+        );
+        let a = rig.client.isolated();
+        let b = rig.client.isolated();
+        let first = a.connect(TARGET).await.unwrap();
+        assert!(matches!(
+            b.connect(TARGET).await,
+            Err(Error::BudgetExhausted { .. })
+        ));
+        // Own tickets must still be usable with no proof slots and queueing enabled.
+        assert_eq!(a.connect(TARGET).await.unwrap().session, first.session);
+        assert_eq!(rig.client.queue_depth(), 0);
+        assert_eq!(rig.proofs().len(), 1);
+        assert_eq!(rig.books.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn isolated_concurrent_clones_open_only_one_book() {
+        let rig = Rig::new("isolated-clones", None, Duration::ZERO, || EPOCH * 60);
+        let a = rig.client.isolated();
+        let b = a.clone();
+        let c = a.clone();
+        let (x, y, z) = tokio::join!(a.connect(TARGET), b.connect(TARGET), c.connect(TARGET));
+        let x = x.unwrap();
+        assert_eq!(y.unwrap().session, x.session);
+        assert_eq!(z.unwrap().session, x.session);
+        assert_eq!(rig.proofs().len(), 1);
+        assert_eq!(rig.spends.load(Ordering::SeqCst), 3);
+        assert_eq!(a.budget_snapshot().tickets_open, 3);
+        assert_eq!(b.budget_snapshot().tickets_open, 3);
+    }
+
+    #[tokio::test]
+    async fn isolated_concurrent_contexts_cannot_multiply_the_members_budget() {
+        let rig = Rig::new("isolated-race", None, Duration::ZERO, || EPOCH * 60);
+        let a = rig.client.isolated();
+        let b = rig.client.isolated();
+        let (x, y) = tokio::join!(a.connect(TARGET), b.connect(TARGET));
+        assert_eq!(usize::from(x.is_ok()) + usize::from(y.is_ok()), 1);
+        let error = if let Err(e) = x { e } else { y.err().unwrap() };
+        assert!(matches!(error, Error::BudgetExhausted { .. }));
+        assert_eq!(slot::peek(&rig.cursor, EPOCH).unwrap(), 1);
+        assert_eq!(rig.proofs().len(), 1);
+        assert_eq!(rig.spends.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn isolated_preopen_stays_in_its_context_and_reserves_the_shared_last_slot() {
+        let rig = Rig::with_limit("isolated-preopen", None, Duration::ZERO, || EPOCH * 60, 4);
+        assert!(rig.client.preopen_book().await.unwrap().is_some());
+        let a = rig.client.isolated();
+        let b = rig.client.isolated();
+        let c = rig.client.isolated();
+        assert!(a.preopen_book().await.unwrap().is_some());
+        assert!(b.preopen_book().await.unwrap().is_some());
+        assert_eq!(
+            c.preopen_book().await.unwrap(),
+            None,
+            "last shared slot stays for a request"
+        );
+        assert_eq!(rig.proofs().len(), 3);
+        assert_eq!(a.preopen_book().await.unwrap(), None);
+        assert_eq!(rig.spends.load(Ordering::SeqCst), 0);
+        let (ta, tb, td) = tokio::join!(
+            a.connect(TARGET),
+            b.connect(TARGET),
+            rig.client.connect(TARGET)
+        );
+        let (ta, tb, td) = (ta.unwrap(), tb.unwrap(), td.unwrap());
+        assert_ne!(ta.session, tb.session);
+        assert_ne!(ta.session, td.session);
+        assert_ne!(tb.session, td.session);
+        assert_eq!(
+            rig.proofs().len(),
+            3,
+            "preopened books reused without reproving"
+        );
+    }
+
+    #[tokio::test]
+    async fn isolated_last_clone_drop_discards_books_and_replacement_gets_a_new_circuit() {
+        let rig = Rig::with_limit("isolated-drop", None, Duration::ZERO, || EPOCH * 60, 2);
+        let a = rig.client.isolated();
+        let weak = Arc::downgrade(&a.sessions);
+        let first = a.connect(TARGET).await.unwrap().session;
+        let clone = a.clone();
+        drop(a);
+        assert!(weak.upgrade().is_some());
+        assert_eq!(clone.connect(TARGET).await.unwrap().session, first);
+        drop(clone);
+        assert!(
+            weak.upgrade().is_none(),
+            "the client must not retain an idle context"
+        );
+        let replacement = rig.client.isolated();
+        let second = replacement.connect(TARGET).await.unwrap().session;
+        assert_ne!(first, second);
+        assert_eq!(rig.proofs().len(), 2);
+        let dials = rig.dials.lock().unwrap();
+        let first_group = dials
+            .iter()
+            .find(|(_, book)| Some(book) == first.as_ref())
+            .unwrap()
+            .0;
+        let second_group = dials
+            .iter()
+            .find(|(_, book)| Some(book) == second.as_ref())
+            .unwrap()
+            .0;
+        assert_ne!(first_group, second_group);
+    }
+
+    #[tokio::test]
+    async fn isolated_context_honors_circuit_per_tunnel() {
+        let rig = Rig::with_circuits(
+            "isolated-per-tunnel",
+            None,
+            Duration::ZERO,
+            || EPOCH * 60,
+            1,
+            true,
+        );
+        let a = rig.client.isolated();
+        let first = a.connect(TARGET).await.unwrap().session;
+        assert_eq!(a.connect(TARGET).await.unwrap().session, first);
+        let dials = rig.dials.lock().unwrap();
+        assert_eq!(dials.len(), 3);
+        for (i, (group, _)) in dials.iter().enumerate() {
+            assert!(matches!(group, Group::Tunnel(_)));
+            assert!(dials[..i].iter().all(|(previous, _)| previous != group));
+        }
+    }
+
+    #[tokio::test]
+    async fn isolated_concurrent_preopens_recheck_the_shared_reserve_after_waiting() {
+        let rig = Rig::with_limit(
+            "isolated-preopen-race",
+            None,
+            Duration::ZERO,
+            || EPOCH * 60,
+            2,
+        );
+        let a = rig.client.isolated();
+        let b = rig.client.isolated();
+        let (x, y) = tokio::join!(a.preopen_book(), b.preopen_book());
+        assert_eq!(
+            usize::from(x.unwrap().is_some()) + usize::from(y.unwrap().is_some()),
+            1
+        );
+        assert_eq!(rig.proofs().len(), 1);
+        assert_eq!(rig.client.budget_snapshot().slots_left, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn isolated_queued_context_opens_its_own_book_at_the_next_epoch() {
+        let (now, clock) = hand_clock();
+        let rig = Rig::new(
+            "isolated-queue-boundary",
+            Some(Duration::from_secs(2)),
+            Duration::ZERO,
+            clock,
+        );
+        let a = rig.client.isolated();
+        let b = rig.client.isolated();
+        let first = a.connect(TARGET).await.unwrap().session;
+        let request = tokio::spawn(async move { b.connect(TARGET).await });
+        until(|| rig.client.queue_depth() == 1 || request.is_finished()).await;
+        assert!(
+            !request.is_finished(),
+            "must wait, not borrow A's five tickets"
+        );
+        assert_eq!(rig.proofs(), vec![EPOCH]);
+        now.store((EPOCH + 1) * 60, Ordering::SeqCst);
+        let second = request.await.unwrap().unwrap();
+        assert_ne!(second.session, first);
+        assert!(second.waited >= Duration::from_secs(1));
+        assert_eq!(rig.proofs(), vec![EPOCH, EPOCH + 1]);
+        assert_eq!(rig.client.queue_depth(), 0);
+        assert_eq!(a.budget_snapshot().tickets_open, 5);
+    }
+
+    #[tokio::test]
+    async fn isolated_refunded_ticket_stays_in_its_own_context() {
+        let rig = Rig::with_limit("isolated-refund", None, Duration::ZERO, || EPOCH * 60, 8);
+        let a = rig.client.isolated();
+        let b = rig.client.isolated();
+        let ta = a.connect(TARGET).await.unwrap().session.unwrap();
+        let tb = b.connect(TARGET).await.unwrap().session;
+        let td = rig.client.connect(TARGET).await.unwrap().session;
+        rig.ticket_refusals
+            .lock()
+            .unwrap()
+            .insert(ta.clone(), "session-streams".into());
+        assert!(
+            matches!(a.connect(TARGET).await, Err(Error::NodeRefused { reason, .. }) if reason == "session-streams")
+        );
+        assert_eq!(a.budget_snapshot().tickets_open, 5, "refunded to A");
+        assert_eq!(b.budget_snapshot().tickets_open, 5);
+        assert_eq!(rig.client.budget_snapshot().tickets_open, 5);
+        assert_eq!(a.connect(TARGET).await.unwrap().session, Some(ta));
+        assert_eq!(b.connect(TARGET).await.unwrap().session, tb);
+        assert_eq!(rig.client.connect(TARGET).await.unwrap().session, td);
+        assert_eq!(rig.proofs().len(), 3, "no new book for a refunded ticket");
+    }
+
+    #[tokio::test]
+    async fn isolated_unknown_book_replaces_only_the_refused_contexts_book() {
+        let rig = Rig::with_limit("isolated-forget", None, Duration::ZERO, || EPOCH * 60, 8);
+        let a = rig.client.isolated();
+        let b = rig.client.isolated();
+        let ta = a.connect(TARGET).await.unwrap().session.unwrap();
+        let tb = b.connect(TARGET).await.unwrap().session;
+        let td = rig.client.connect(TARGET).await.unwrap().session;
+        rig.ticket_refusals
+            .lock()
+            .unwrap()
+            .insert(ta.clone(), "session-unknown".into());
+        let replacement = a.connect(TARGET).await.unwrap().session;
+        assert_ne!(replacement, Some(ta));
+        assert_ne!(replacement, tb);
+        assert_ne!(replacement, td);
+        assert_eq!(a.budget_snapshot().tickets_open, 5);
+        assert_eq!(b.budget_snapshot().tickets_open, 5);
+        assert_eq!(rig.client.budget_snapshot().tickets_open, 5);
+        assert_eq!(b.connect(TARGET).await.unwrap().session, tb);
+        assert_eq!(rig.client.connect(TARGET).await.unwrap().session, td);
+        assert_eq!(rig.proofs().len(), 4, "only A needed a replacement");
     }
 
     // ---- #380: one Tor circuit per book (ADR 0011) ----
