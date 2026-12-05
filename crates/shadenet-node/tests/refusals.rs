@@ -211,8 +211,17 @@ fn an_idle_connection_past_the_grace_exits_one() {
     let node = Node::spawn(&[
         ("SHADE_TREE_SHUTDOWN_TIMEOUT_MS", "200"),
         ("SHADE_TREE_ENVELOPE_TIMEOUT_MS", "0"),
+        ("SHADE_TREE_MAX_CONNS", "1"),
     ]);
     let _held = node.connect();
+    // connect() returns once the kernel has the connection, not once the node has accepted it;
+    // a SIGTERM in between found nothing to drain and the node exited 0. The node takes the one
+    // permit for a connection in its accept loop, in accept order, so a second connection being
+    // refused means the held one is accepted and counted in the drain.
+    assert_eq!(
+        node.exchange(b""),
+        "{\"ok\":false,\"err\":\"too-many-connections\"}\n"
+    );
     assert_eq!(node.terminate(), 1);
 }
 
