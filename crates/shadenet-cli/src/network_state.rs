@@ -72,7 +72,8 @@ pub fn is_other_network_config_dir(dir: &Path, target_network: &str) -> Result<b
     if !is_default_network(&target) && dir_c == base_c {
         return Ok(true);
     }
-    let networks_c = canon_or(&base.join(NETWORKS_SUBDIR));
+    let networks_dir = base.join(NETWORKS_SUBDIR);
+    let networks_c = canon_or(&networks_dir);
     if let Ok(rel) = dir_c.strip_prefix(&networks_c) {
         if let Some(first) = rel.components().next() {
             let name = first.as_os_str().to_string_lossy();
@@ -81,19 +82,95 @@ pub fn is_other_network_config_dir(dir: &Path, target_network: &str) -> Result<b
             }
         }
     }
+    // Also check canonical targets of every directory/symlink under `networks/`, so a symlinked
+    // network directory pointing outside `networks/` is still recognized as another network's dir.
+    if path_exists_checked(&networks_dir)? {
+        let entries = fs::read_dir(&networks_dir).map_err(|e| {
+            format!(
+                "cannot inspect network state directories under {}: {e}",
+                networks_dir.display()
+            )
+        })?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|e| format!("cannot read entry under {}: {e}", networks_dir.display()))?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Ok(other) = normalize_network_key(&name) else {
+                continue;
+            };
+            if other == target {
+                continue;
+            }
+            let entry_c = canon_or(&entry.path());
+            if dir_c == entry_c || dir_c.starts_with(&entry_c) {
+                return Ok(true);
+            }
+        }
+    }
     Ok(false)
 }
 
+#[cfg(unix)]
+struct LockGuard {
+    _file: fs::File,
+}
+
+#[cfg(unix)]
+fn acquire_lock(config_base: &Path) -> Result<LockGuard, String> {
+    use std::os::unix::io::AsRawFd;
+
+    fs::create_dir_all(config_base)
+        .map_err(|e| format!("create {}: {e}", config_base.display()))?;
+    let lock_path = config_base.join(REGISTRATION_LOCK_FILE);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| {
+            format!(
+                "cross-network commitment reservation failed (cannot open lock {}): {e}",
+                lock_path.display()
+            )
+        })?;
+    let deadline = Instant::now() + LOCK_TIMEOUT;
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(LockGuard { _file: file });
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::WouldBlock {
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "cross-network commitment reservation timed out waiting for lock {}",
+                    lock_path.display()
+                ));
+            }
+            thread::sleep(Duration::from_millis(25));
+            continue;
+        }
+        return Err(format!(
+            "cross-network commitment reservation failed (flock {}): {err}",
+            lock_path.display()
+        ));
+    }
+}
+
+#[cfg(not(unix))]
 struct LockGuard {
     path: PathBuf,
 }
 
+#[cfg(not(unix))]
 impl Drop for LockGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
 }
 
+#[cfg(not(unix))]
 fn acquire_lock(config_base: &Path) -> Result<LockGuard, String> {
     fs::create_dir_all(config_base)
         .map_err(|e| format!("create {}: {e}", config_base.display()))?;
@@ -861,6 +938,60 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("sepolia") && err.contains("mainnet"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_reservations_for_two_networks_allow_only_one() {
+        let root = temp_dir("reserve-concurrent");
+        let cfg = root.join("cfg");
+        let slots = root.join("slots");
+        let (mat, commitment) = sample_identity(0xab, 8);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+
+        let b1 = barrier.clone();
+        let cfg1 = cfg.clone();
+        let slots1 = slots.clone();
+        let c1 = commitment.clone();
+        let l1 = mat.leaf.clone();
+        let t1 = thread::spawn(move || {
+            b1.wait();
+            reserve_commitment_in_roots(
+                &cfg1,
+                Some(&slots1),
+                "sepolia",
+                &c1,
+                &l1,
+                "0x1111111111111111111111111111111111111111",
+                Some(11155111),
+            )
+        });
+
+        let b2 = barrier.clone();
+        let cfg2 = cfg.clone();
+        let slots2 = slots.clone();
+        let c2 = commitment.clone();
+        let l2 = mat.leaf.clone();
+        let t2 = thread::spawn(move || {
+            b2.wait();
+            reserve_commitment_in_roots(
+                &cfg2,
+                Some(&slots2),
+                "mainnet",
+                &c2,
+                &l2,
+                "0x2222222222222222222222222222222222222222",
+                Some(1),
+            )
+        });
+
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        assert_eq!(
+            usize::from(r1.is_ok()) + usize::from(r2.is_ok()),
+            1,
+            "exactly one concurrent network reservation must win: r1={r1:?}, r2={r2:?}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

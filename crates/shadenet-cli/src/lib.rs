@@ -495,16 +495,14 @@ pub fn main() -> ExitCode {
         }
     }
     init_logging(cli.log_level, cli.log_format);
-    let requested_spec = match cli.network.clone() {
-        Some(spec) => Some(spec),
-        None => match shadenet::env::var("NETWORK") {
-            Ok(spec) => spec,
-            Err(message) => {
-                eprintln!("shadenet: {message}");
-                return ExitCode::from(EXIT_USAGE);
-            }
-        },
+    let env_network = match shadenet::env::var("NETWORK") {
+        Ok(spec) => spec,
+        Err(message) => {
+            eprintln!("shadenet: {message}");
+            return ExitCode::from(EXIT_USAGE);
+        }
     };
+    let requested_spec = cli.network.clone().or(env_network);
     let requested_network = match requested_spec {
         Some(spec) => match shadenet::state_paths::network_key_from_spec(Some(&spec)) {
             Ok(key) => key,
