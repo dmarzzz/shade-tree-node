@@ -10,8 +10,10 @@
 //!    commitment or leaf is already present under another network on this machine.
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use shadenet::profile::DEFAULT_NETWORK;
@@ -24,6 +26,8 @@ use shadenet::state_paths::{
 pub const FUNDING_KEY_FILE: &str = "funding.key";
 /// Local ledger of commitments registered on a network.
 pub const REGISTRATIONS_FILE: &str = "registrations.json";
+const REGISTRATION_LOCK_FILE: &str = ".registration.lock";
+const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -53,24 +57,151 @@ pub fn default_funding_key_path_for_network(network: &str) -> Result<PathBuf, St
     Ok(dir.join(FUNDING_KEY_FILE))
 }
 
-/// Refuse to register `(commitment, leaf)` on `target_network` if the same identity commitment or
-/// leaf is already present or registered under any other network on this machine.
-///
-/// Fails closed if another network's local state directory or metadata file exists but cannot be
-/// read or parsed.
-pub fn ensure_commitment_not_used_on_other_network(
+/// True when `dir` belongs to another network's managed state directory (either the legacy
+/// un-namespaced config root when `target_network` is not `sepolia`, or
+/// `<config_root>/networks/<other>`). Used so `--identity` inside another network's directory
+/// never silently picks up that network's sibling `funding.key`.
+pub fn is_other_network_config_dir(dir: &Path, target_network: &str) -> Result<bool, String> {
+    let target = normalize_network_key(target_network)?;
+    let Some(base) = crate::config_file::default_dir() else {
+        return Ok(false);
+    };
+    let canon_or = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let dir_c = canon_or(dir);
+    let base_c = canon_or(&base);
+    if !is_default_network(&target) && dir_c == base_c {
+        return Ok(true);
+    }
+    let networks_c = canon_or(&base.join(NETWORKS_SUBDIR));
+    if let Ok(rel) = dir_c.strip_prefix(&networks_c) {
+        if let Some(first) = rel.components().next() {
+            let name = first.as_os_str().to_string_lossy();
+            if let Ok(other) = normalize_network_key(&name) {
+                return Ok(other != target);
+            }
+        }
+    }
+    Ok(false)
+}
+
+struct LockGuard {
+    path: PathBuf,
+}
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_lock(config_base: &Path) -> Result<LockGuard, String> {
+    fs::create_dir_all(config_base)
+        .map_err(|e| format!("create {}: {e}", config_base.display()))?;
+    let lock_path = config_base.join(REGISTRATION_LOCK_FILE);
+    let deadline = Instant::now() + LOCK_TIMEOUT;
+    loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut file) => {
+                let _ = writeln!(file, "{}", std::process::id());
+                return Ok(LockGuard { path: lock_path });
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "cross-network commitment reservation timed out waiting for lock {}",
+                        lock_path.display()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "cross-network commitment reservation failed (cannot create lock {}): {e}",
+                    lock_path.display()
+                ));
+            }
+        }
+    }
+}
+
+fn path_exists_checked(path: &Path) -> Result<bool, String> {
+    match fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!(
+            "cross-network commitment check failed (cannot stat {}): {e}",
+            path.display()
+        )),
+    }
+}
+
+fn is_dir_checked(path: &Path) -> Result<bool, String> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(meta.is_dir()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!(
+            "cross-network commitment check failed (cannot stat {}): {e}",
+            path.display()
+        )),
+    }
+}
+
+/// Atomically check that `(commitment, leaf)` is not used on any other network and durably
+/// reserve it in `target_network`'s registration ledger before any registration transaction is
+/// broadcast. Fails closed on lock, I/O, slot-root, or parse errors.
+pub fn reserve_commitment_for_network(
     target_network: &str,
     commitment: &str,
     leaf: &str,
+    contract: &str,
+    chain_id: Option<u64>,
 ) -> Result<(), String> {
-    let config_base = crate::config_file::default_dir();
-    let slot_base = shadenet::slot::default_root().ok();
-    check_commitment_not_used_in_roots(
-        config_base.as_deref(),
-        slot_base.as_deref(),
+    let config_base = crate::config_file::default_dir().ok_or_else(|| {
+        "cross-network commitment reservation failed: no config directory available".to_string()
+    })?;
+    let slot_base = shadenet::slot::default_root().map_err(|e| {
+        format!("cross-network commitment check failed (slot state directory): {e}")
+    })?;
+    reserve_commitment_in_roots(
+        &config_base,
+        Some(&slot_base),
         target_network,
         commitment,
         leaf,
+        contract,
+        chain_id,
+    )
+}
+
+/// Pure-path core of [`reserve_commitment_for_network`], for deterministic tests.
+pub fn reserve_commitment_in_roots(
+    config_base: &Path,
+    slot_base: Option<&Path>,
+    target_network: &str,
+    commitment: &str,
+    leaf: &str,
+    contract: &str,
+    chain_id: Option<u64>,
+) -> Result<(), String> {
+    let _lock = acquire_lock(config_base)?;
+    check_commitment_not_used_in_roots(
+        Some(config_base),
+        slot_base,
+        target_network,
+        commitment,
+        leaf,
+    )?;
+    record_registered_commitment_in_root(
+        config_base,
+        target_network,
+        commitment,
+        leaf,
+        contract,
+        chain_id,
     )
 }
 
@@ -162,11 +293,11 @@ fn scan_config_root(
     commitment: &str,
     leaf: &str,
 ) -> Result<(), String> {
-    if !base.exists() {
+    if !path_exists_checked(base)? {
         return Ok(());
     }
     let networks_dir = base.join(NETWORKS_SUBDIR);
-    if networks_dir.exists() {
+    if path_exists_checked(&networks_dir)? {
         let entries = fs::read_dir(&networks_dir).map_err(|e| {
             format!(
                 "cross-network commitment check failed (cannot read {}): {e}",
@@ -181,7 +312,7 @@ fn scan_config_root(
                 )
             })?;
             let path = entry.path();
-            if !path.is_dir() {
+            if !is_dir_checked(&path)? {
                 continue;
             }
             let Some(name) = entry.file_name().to_str().map(str::to_string) else {
@@ -197,12 +328,20 @@ fn scan_config_root(
         }
     }
 
-    // Legacy un-namespaced root config dir (defaults to sepolia unless its config.toml says
-    // otherwise).
-    if has_legacy_config_state(base) || base.join(REGISTRATIONS_FILE).exists() {
-        let legacy_net = infer_legacy_network(base)?;
-        if legacy_net != target_network {
-            scan_network_config_dir(base, &legacy_net, target_network, commitment, leaf)?;
+    // Legacy un-namespaced root config dir always represents legacy sepolia state when
+    // targeting a non-default network (editing legacy config.toml to another network must never
+    // hide existing legacy sepolia evidence). If legacy config.toml explicitly names a different
+    // network when targeting sepolia, check that too.
+    let legacy_present =
+        has_legacy_config_state(base) || path_exists_checked(&base.join(REGISTRATIONS_FILE))?;
+    if legacy_present {
+        if !is_default_network(target_network) {
+            scan_network_config_dir(base, DEFAULT_NETWORK, target_network, commitment, leaf)?;
+        } else {
+            let legacy_net = infer_legacy_network(base)?;
+            if legacy_net != target_network {
+                scan_network_config_dir(base, &legacy_net, target_network, commitment, leaf)?;
+            }
         }
     }
     Ok(())
@@ -241,7 +380,7 @@ fn scan_network_config_dir(
     leaf: &str,
 ) -> Result<(), String> {
     let ledger_path = dir.join(REGISTRATIONS_FILE);
-    if ledger_path.exists() {
+    if path_exists_checked(&ledger_path)? {
         let ledger = read_ledger(&ledger_path)?;
         if ledger
             .registrations
@@ -253,7 +392,7 @@ fn scan_network_config_dir(
     }
 
     let default_identity = dir.join("identity.json");
-    if default_identity.exists() {
+    if path_exists_checked(&default_identity)? {
         check_identity_file(
             &default_identity,
             other_network,
@@ -264,7 +403,7 @@ fn scan_network_config_dir(
     }
 
     let cfg_path = dir.join("config.toml");
-    if cfg_path.exists() {
+    if path_exists_checked(&cfg_path)? {
         let raw = fs::read_to_string(&cfg_path).map_err(|e| {
             format!(
                 "cross-network commitment check failed (cannot read {}): {e}",
@@ -278,7 +417,7 @@ fn scan_network_config_dir(
             )
         })?;
         if let Some(id_path) = parsed.identity {
-            if id_path != default_identity && id_path.exists() {
+            if id_path != default_identity && path_exists_checked(&id_path)? {
                 check_identity_file(&id_path, other_network, target_network, commitment, leaf)?;
             }
         }
@@ -304,20 +443,24 @@ fn check_identity_file(
         return Err(refuse(target_network, other_network, path));
     }
     if public.encrypted {
-        if let Some(other_limit) = public.limit {
-            let derived = shadenet_rln::identity::rate_commitment_from_identity_commitment(
-                commitment,
-                other_limit,
+        let Some(other_limit) = public.limit else {
+            return Err(format!(
+                "cross-network commitment check failed (encrypted identity {} for network {other_network:?} has no public limit, so same-commitment reuse at another tier cannot be ruled out)",
+                path.display()
+            ));
+        };
+        let derived = shadenet_rln::identity::rate_commitment_from_identity_commitment(
+            commitment,
+            other_limit,
+        )
+        .map_err(|e| {
+            format!(
+                "cross-network commitment check failed (cannot derive leaf for {}): {e}",
+                path.display()
             )
-            .map_err(|e| {
-                format!(
-                    "cross-network commitment check failed (cannot derive leaf for {}): {e}",
-                    path.display()
-                )
-            })?;
-            if derived == public.leaf {
-                return Err(refuse(target_network, other_network, path));
-            }
+        })?;
+        if derived == public.leaf {
+            return Err(refuse(target_network, other_network, path));
         }
         return Ok(());
     }
@@ -350,14 +493,14 @@ fn scan_slot_root(
     commitment: &str,
     leaf: &str,
 ) -> Result<(), String> {
-    if !slot_base.exists() {
+    if !path_exists_checked(slot_base)? {
         return Ok(());
     }
     let commitment_file = format!("{commitment}.json");
     let leaf_file = format!("{leaf}.json");
 
     let networks_dir = slot_base.join(NETWORKS_SUBDIR);
-    if networks_dir.exists() {
+    if path_exists_checked(&networks_dir)? {
         let entries = fs::read_dir(&networks_dir).map_err(|e| {
             format!(
                 "cross-network commitment check failed (cannot read {}): {e}",
@@ -372,7 +515,7 @@ fn scan_slot_root(
                 )
             })?;
             let path = entry.path();
-            if !path.is_dir() {
+            if !is_dir_checked(&path)? {
                 continue;
             }
             let Some(name) = entry.file_name().to_str().map(str::to_string) else {
@@ -386,7 +529,7 @@ fn scan_slot_root(
             }
             for candidate in [&commitment_file, &leaf_file] {
                 let cursor = path.join(candidate);
-                if cursor.exists() {
+                if path_exists_checked(&cursor)? {
                     return Err(refuse(target_network, &other_net, &cursor));
                 }
             }
@@ -397,7 +540,7 @@ fn scan_slot_root(
     if !is_default_network(target_network) {
         for candidate in [&commitment_file, &leaf_file] {
             let cursor = slot_base.join(candidate);
-            if cursor.exists() {
+            if path_exists_checked(&cursor)? {
                 return Err(refuse(target_network, DEFAULT_NETWORK, &cursor));
             }
         }
@@ -626,8 +769,104 @@ mod tests {
     }
 
     #[test]
-    fn fails_closed_on_corrupt_ledger_in_another_network() {
-        let root = temp_dir("corrupt");
+    fn legacy_sepolia_state_is_not_hidden_by_editing_legacy_config_to_mainnet() {
+        let root = temp_dir("legacy-rewrite");
+        let cfg = root.join("cfg");
+        let slots = root.join("slots");
+        let (mat, commitment) = sample_identity(0x77, 8);
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("config.toml"), "network = \"mainnet\"\n").unwrap();
+        fs::write(
+            cfg.join("identity.json"),
+            serde_json::json!({
+                "identitySecret": mat.identity_secret,
+                "leaf": mat.leaf,
+                "limit": mat.limit,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let err = check_commitment_not_used_in_roots(
+            Some(&cfg),
+            Some(&slots),
+            "mainnet",
+            &commitment,
+            &mat.leaf,
+        )
+        .unwrap_err();
+        assert!(err.contains("sepolia") && err.contains("mainnet"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn encrypted_identity_without_public_limit_fails_closed() {
+        let root = temp_dir("enc-no-limit");
+        let cfg = root.join("cfg");
+        let slots = root.join("slots");
+        let (mat, commitment) = sample_identity(0x88, 8);
+        let sep_dir = cfg.join("networks").join("sepolia");
+        fs::create_dir_all(&sep_dir).unwrap();
+        let (other_mat, _) = sample_identity(0xaa, 4);
+        let encrypted_json = shadenet::identity::serialize(
+            &shadenet::identity::IdentityMaterial {
+                secret: zeroize::Zeroizing::new(other_mat.identity_secret),
+                leaf: other_mat.leaf,
+                limit: None,
+            },
+            Some("test-passphrase"),
+            10,
+        )
+        .unwrap();
+        fs::write(sep_dir.join("identity.json"), encrypted_json).unwrap();
+
+        let err = check_commitment_not_used_in_roots(
+            Some(&cfg),
+            Some(&slots),
+            "mainnet",
+            &commitment,
+            &mat.leaf,
+        )
+        .unwrap_err();
+        assert!(err.contains("no public limit"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_reservation_blocks_subsequent_registration_on_other_network() {
+        let root = temp_dir("reserve");
+        let cfg = root.join("cfg");
+        let slots = root.join("slots");
+        let (mat, commitment) = sample_identity(0x99, 8);
+
+        reserve_commitment_in_roots(
+            &cfg,
+            Some(&slots),
+            "sepolia",
+            &commitment,
+            &mat.leaf,
+            "0x1111111111111111111111111111111111111111",
+            Some(11155111),
+        )
+        .unwrap();
+
+        let err = reserve_commitment_in_roots(
+            &cfg,
+            Some(&slots),
+            "mainnet",
+            &commitment,
+            &mat.leaf,
+            "0x2222222222222222222222222222222222222222",
+            Some(1),
+        )
+        .unwrap_err();
+        assert!(err.contains("sepolia") && err.contains("mainnet"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_registration_ledger_fails_closed() {
+        let root = temp_dir("corrupt-ledger");
         let cfg = root.join("cfg");
         let sep_dir = cfg.join("networks").join("sepolia");
         fs::create_dir_all(&sep_dir).unwrap();

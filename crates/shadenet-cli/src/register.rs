@@ -373,21 +373,24 @@ fn wallet_for(cli: &CliOptions, rpc_url: &str) -> Result<Option<Wallet>, String>
     Wallet::from_hex(&key).map(Some)
 }
 
-/// Where the funding wallet's key lives: `--funding-key`, else next to the identity file, else
-/// the config directory.
+/// Where the funding wallet's key lives: `--funding-key`, else next to the identity file (when
+/// that directory does not belong to a different network's managed state), else the network's
+/// config directory.
 fn funding_key_path(cli: &CliOptions) -> Result<PathBuf, String> {
     if let Some(path) = &cli.funding_key {
         return Ok(path.clone());
     }
+    let network = crate::selected_network_name()?;
     if let Some(identity) = &cli.identity {
         let dir = identity
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
-        return Ok(dir.join(FUNDING_KEY_FILE));
+        if !crate::network_state::is_other_network_config_dir(&dir, &network)? {
+            return Ok(dir.join(FUNDING_KEY_FILE));
+        }
     }
-    let network = crate::selected_network_name()?;
     crate::network_state::default_funding_key_path_for_network(&network)
 }
 
@@ -668,10 +671,12 @@ pub fn cmd_register_member(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if let Err(error) = crate::network_state::ensure_commitment_not_used_on_other_network(
+    if let Err(error) = crate::network_state::reserve_commitment_for_network(
         &target_network,
         &registration.registration.identity_commitment.to_string(),
         &registration.registration.leaf.to_string(),
+        &registration.set.contract.to_string(),
+        registration.set.expected_chain_id,
     ) {
         eprintln!("register-member: {error}");
         return ExitCode::from(2);

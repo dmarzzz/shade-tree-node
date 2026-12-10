@@ -20,14 +20,14 @@ pub const NETWORKS_SUBDIR: &str = "networks";
 
 /// Validate and normalize a network name into a safe single path component.
 ///
-/// Accepts lowercase ASCII letters, digits, `-`, `_`, and `.` (not leading `.`, never `.` or
-/// `..`, and never path separators).
+/// Accepts lowercase ASCII letters, digits, `-`, `_`, and `.` (not leading or trailing `.`,
+/// never `.` or `..`, and never path separators).
 pub fn normalize_network_key(network: &str) -> Result<String, String> {
     let trimmed = network.trim().to_ascii_lowercase();
     if trimmed.is_empty() {
         return Err("network name cannot be empty".into());
     }
-    if trimmed == "." || trimmed == ".." || trimmed.starts_with('.') {
+    if trimmed == "." || trimmed == ".." || trimmed.starts_with('.') || trimmed.ends_with('.') {
         return Err(format!("invalid network name {network:?}"));
     }
     if !trimmed
@@ -256,5 +256,12 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trailing_dot_network_names_are_rejected() {
+        assert!(normalize_network_key("sepolia.").is_err());
+        assert!(normalize_network_key("mainnet..").is_err());
+        assert!(normalize_network_key(".sepolia").is_err());
     }
 }

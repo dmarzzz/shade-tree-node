@@ -499,11 +499,11 @@ pub fn default_cache_dir() -> Option<PathBuf> {
 }
 
 /// Network-keyed cache directory under [`default_cache_dir`], with legacy `sepolia` fallback.
+/// Returns `None` if `network` is not a valid network key (never falls back to the un-namespaced
+/// root).
 pub fn default_cache_dir_for_network(network: &str) -> Option<PathBuf> {
     let base = default_cache_dir()?;
-    crate::state_paths::resolve_cache_dir(&base, network)
-        .ok()
-        .or(Some(base))
+    crate::state_paths::resolve_cache_dir(&base, network).ok()
 }
 
 /// `$XDG_STATE_HOME/shadenet/arti` and `$XDG_CACHE_HOME/shadenet/arti`: Arti's own directories.
