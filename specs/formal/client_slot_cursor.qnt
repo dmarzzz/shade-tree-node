@@ -208,6 +208,17 @@ module client_slot_cursor {
     ),
   }
 
+  // While holding the lock, the holder itself advances the cursor before releasing
+  // any blocked waiter. Proves a waiter reads the post-lock cursor rather than a
+  // stale pre-lock snapshot.
+  action HolderAdvance(n: str, epoch: int, limit: int): bool = all {
+    lockHeld.get(n),
+    VALID_LIMITS.contains(limit),
+    lockHeld' = lockHeld,
+    pending' = pending,
+    commit(n, epoch, limit, { op: "holder_advance", net: n, epoch: epoch, limit: limit }),
+  }
+
   // The holder releases the lock. A waiting allocation then runs its critical
   // section against the state it finds now, not the state when it arrived.
   action ReleaseLock(n: str): bool = {
@@ -250,6 +261,7 @@ module client_slot_cursor {
       Peek(n, epoch),
       HoldLock(n),
       AllocateBlocked(n, epoch, limit),
+      HolderAdvance(n, epoch, limit),
       ReleaseLock(n),
     }
   }
@@ -306,6 +318,8 @@ module client_slot_cursor {
       HoldLock(n),
       AllocateBlocked(n, epoch, limit),
       AllocateBlocked(n, epoch, limit),
+      HolderAdvance(n, epoch, limit),
+      HolderAdvance(n, epoch, limit),
       ReleaseLock(n),
     }
   }
@@ -409,6 +423,8 @@ module client_slot_cursor {
       cursors == prevCursors,
       issued == prevIssued,
     },
+    (lastRanAllocation and (lastAction.limit < 1 or lastAction.limit > MAX_LIMIT))
+      implies lastOutcome.kind == "invalid_limit",
     // A valid call at or past the limit in the current epoch is always refused.
     (lastRanAllocation and lastAction.limit >= 1 and lastAction.limit <= MAX_LIMIT and
       prevCursors.get(actedNet).present and
@@ -432,7 +448,8 @@ module client_slot_cursor {
   val inv_lock_serialization: bool = and {
     NETWORKS.forall(n => and {
       pending.get(n).active implies lockHeld.get(n),
-      (prevLockHeld.get(n) and lockHeld.get(n)) implies and {
+      (prevLockHeld.get(n) and lockHeld.get(n) and
+        not(lastAction.op == "holder_advance" and actedNet == n)) implies and {
         cursors.get(n) == prevCursors.get(n),
         issued.get(n) == prevIssued.get(n),
       },
@@ -441,6 +458,11 @@ module client_slot_cursor {
     lastAction.op == "allocate" implies and {
       not(prevLockHeld.get(actedNet)),
       not(lockHeld.get(actedNet)),
+      lastRanAllocation,
+    },
+    lastAction.op == "holder_advance" implies and {
+      prevLockHeld.get(actedNet),
+      lockHeld.get(actedNet),
       lastRanAllocation,
     },
     lastAction.op == "allocate_blocked" implies and {

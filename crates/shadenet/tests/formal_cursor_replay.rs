@@ -296,6 +296,54 @@ impl Harness {
         "blocked".into()
     }
 
+    /// The lock holder itself advances the persisted cursor while its lock remains held,
+    /// before releasing any waiting allocator.
+    fn holder_advance(&mut self, net: &str, epoch: u64, limit: u64) -> Result<String, String> {
+        let network = self.network(net);
+        if !network.lock.exists() {
+            return Err(format!("holder_advance on {net} without a held lock"));
+        }
+        if limit == 0 || limit > slot::MAX_LIMIT {
+            return Ok(describe(&Err(slot::Error::InvalidLimit(limit))));
+        }
+        let existing: Option<(u64, u64)> = if network.path.exists() {
+            let raw =
+                fs::read_to_string(&network.path).map_err(|e| format!("read cursor {net}: {e}"))?;
+            let v: Value =
+                serde_json::from_str(&raw).map_err(|e| format!("parse cursor {net}: {e}"))?;
+            let saved_epoch = v["epoch"].as_u64().ok_or("missing epoch in cursor")?;
+            let saved_next = v["nextSlot"].as_u64().ok_or("missing nextSlot in cursor")?;
+            Some((saved_epoch, saved_next))
+        } else {
+            None
+        };
+        let result: AllocResult = match existing {
+            Some((saved, _)) if epoch < saved => Err(slot::Error::EpochRollback {
+                saved,
+                current: epoch,
+            }),
+            Some((saved, next)) if epoch == saved => {
+                if next >= limit {
+                    Err(slot::Error::Exhausted { epoch, limit })
+                } else {
+                    Ok(next)
+                }
+            }
+            _ => Ok(0),
+        };
+        if let Ok(issued_slot) = result {
+            let body = format!(
+                "{{\"version\":1,\"epoch\":{epoch},\"nextSlot\":{}}}\n",
+                issued_slot + 1
+            );
+            let tmp = network.path.with_extension("holder.tmp");
+            fs::write(&tmp, body).map_err(|e| format!("write holder tmp: {e}"))?;
+            fs::rename(&tmp, &network.path).map_err(|e| format!("rename holder tmp: {e}"))?;
+        }
+        network.note(epoch, &result);
+        Ok(describe(&result))
+    }
+
     /// The holder releases the lock; a waiting allocation then completes.
     fn release_lock(&mut self, net: &str, epoch: i64) -> Result<String, String> {
         let network = self.network(net);
@@ -394,6 +442,14 @@ fn replay_itf_trace(name: &str, mutant: Option<Fault>) -> Result<Coverage, Strin
                 let (epoch, limit) = (as_u64(epoch, "epoch")?, as_u64(limit, "limit")?);
                 Some(harness.allocate_blocked(net, epoch, limit))
             }
+            "holder_advance" => {
+                let (epoch, limit) = (as_u64(epoch, "epoch")?, as_u64(limit, "limit")?);
+                Some(
+                    harness
+                        .holder_advance(net, epoch, limit)
+                        .map_err(harness_error)?,
+                )
+            }
             "release_lock" => Some(harness.release_lock(net, epoch).map_err(harness_error)?),
             other => return Err(format!("{name} step {step}: unexpected op {other}")),
         };
@@ -407,6 +463,7 @@ fn replay_itf_trace(name: &str, mutant: Option<Fault>) -> Result<Coverage, Strin
             }
             let kind = actual.split(':').next().unwrap_or_default();
             *coverage.entry(format!("{op}:{kind}")).or_default() += 1;
+            *coverage.entry(format!("{op}:{kind}:{net}")).or_default() += 1;
             if actual == "ok:0" {
                 let before = &states[step - 1];
                 let cursor = itf_net(&before["cursors"], net);
@@ -512,6 +569,8 @@ fn replay_client_cursor_cross_network_trace() {
         CROSS_NETWORK,
         &[
             "allocate:ok",
+            "allocate:ok:netA",
+            "allocate:ok:netB",
             "allocate:rollback",
             "allocate:exhausted",
             "rollover",
@@ -524,12 +583,12 @@ fn replay_client_cursor_lock_contention_trace() {
     replay_and_require(
         LOCK_CONTENTION,
         &[
-            "allocate:ok",
             "hold_lock:held",
             "allocate_blocked:blocked",
-            "release_lock:released",
-            "release_lock:ok",
+            "holder_advance:ok",
             "release_lock:exhausted",
+            "release_lock:rollback",
+            "release_lock:released",
         ],
     );
 }
@@ -569,7 +628,7 @@ fn mutant_kill_gate_rejects_injected_safety_faults() {
         (
             LOCK_CONTENTION,
             FAULT_IGNORE_LOCK,
-            "step 4 (allocate_blocked): outcome mismatch: actual=ok:0, expected=blocked",
+            "step 6 (allocate_blocked): outcome mismatch: actual=ok:0, expected=blocked",
         ),
         // The combined mutant that `SHADENET_REPLAY_MUTANT=1` runs, on every trace.
         (
@@ -590,7 +649,7 @@ fn mutant_kill_gate_rejects_injected_safety_faults() {
         (
             LOCK_CONTENTION,
             FAULT_ALL,
-            "step 4 (allocate_blocked): outcome mismatch: actual=ok:0, expected=blocked",
+            "step 6 (allocate_blocked): outcome mismatch: actual=ok:0, expected=blocked",
         ),
     ];
     for (name, fault, expected_suffix) in cases {
