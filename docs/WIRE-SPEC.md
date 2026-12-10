@@ -315,7 +315,11 @@ node's re-announce changes its entry and re-ships it in the next delta.
 An Elder lists `announce` only when `JSON.stringify(announce)` is at most
 `MAX_LISTED_ANNOUNCE_BYTES` UTF-8 bytes, and otherwise serves the entry without it (a legacy
 entry, below). The signed `nonce` and `caps.ports` have no length bound, so without the cap a
-few padded announces could push a directory past a client's 2 MiB response limit.
+few padded announces could push a directory past a client's 2 MiB response limit. The
+announces one directory lists also stay within `MAX_LISTED_ANNOUNCES_TOTAL_BYTES` together: the
+Elder lists the smallest announces first and serves the rest as legacy entries, so padded
+announces lose their copy before ordinary ones do. Without the total, about 500 announces
+padded to the per-announce cap pass the same 2 MiB limit.
 
 **Constants.**
 
@@ -325,6 +329,7 @@ few padded announces could push a directory past a client's 2 MiB response limit
 | `FUTURE_SKEW` | `600` seconds | an entry is refused when `announce.ts > now + FUTURE_SKEW` |
 | `MAX_ENTRY_WEIGHT` | `1000` | the weight clamp the Elder already applies (`packages/node/bootnode/server.mjs` `MAX_WEIGHT`) |
 | `MAX_LISTED_ANNOUNCE_BYTES` | `4096` | the largest announce an Elder copies into an entry |
+| `MAX_LISTED_ANNOUNCES_TOTAL_BYTES` | `1048576` | the most announce bytes an Elder copies into one directory |
 
 `MAX_ENTRY_AGE` is a protocol constant, not the Elder's `--ttl`: an Elder configured with a
 longer TTL lists entries that clients drop once they pass `MAX_ENTRY_AGE`.

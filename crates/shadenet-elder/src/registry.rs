@@ -4,7 +4,7 @@
 //! from the Elder's own store on restart; nothing on disk or from a peer grants trust the
 //! signature and stake checks would not.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -25,6 +25,10 @@ pub(crate) const MAX_WEIGHT: u64 = 1000;
 /// An announce larger than this is listed without its copy (WIRE-SPEC 4.5), so a few padded
 /// announces cannot push `/directory` past every client's response cap.
 const MAX_LISTED_ANNOUNCE_BYTES: usize = 4096;
+/// The announces one directory lists stay within this many bytes together (WIRE-SPEC 4.5).
+/// The per-announce cap alone lets about 500 padded announces pass the 2 MiB a client reads;
+/// half of that is left to the entries themselves.
+pub(crate) const MAX_LISTED_ANNOUNCES_TOTAL_BYTES: usize = 1024 * 1024;
 /// Seconds a live announce's `ts` may lead or lag the Elder's clock.
 const LIVE_SKEW: u64 = 120;
 const STORE_VERSION: u64 = 1;
@@ -48,6 +52,26 @@ impl Entry {
     pub(crate) fn listed(&self) -> Option<&RawValue> {
         (self.announce.get().len() <= MAX_LISTED_ANNOUNCE_BYTES).then_some(&*self.announce)
     }
+}
+
+/// The onions whose announce a directory over `live` carries: the smallest announces first,
+/// until `budget` bytes are spent. A padded announce is the first to lose its copy, so
+/// padding cannot crowd out the announces of ordinary nodes. Ties keep onion order.
+pub(crate) fn listed_within(live: &BTreeMap<String, Entry>, budget: usize) -> HashSet<&str> {
+    let mut sized: Vec<(usize, &str)> = live
+        .iter()
+        .filter_map(|(onion, entry)| Some((entry.listed()?.get().len(), onion.as_str())))
+        .collect();
+    sized.sort_by_key(|(len, _)| *len);
+    let mut spent = 0_usize;
+    sized
+        .into_iter()
+        .take_while(|(len, _)| {
+            spent = spent.saturating_add(*len);
+            spent <= budget
+        })
+        .map(|(_, onion)| onion)
+        .collect()
 }
 
 /// What `/announce` answers.

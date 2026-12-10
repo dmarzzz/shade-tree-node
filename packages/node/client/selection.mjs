@@ -573,13 +573,23 @@ export function _setCanopyFetch(fetchFn) { _fetchCanopy = fetchFn || fetchOverTo
 // every Elder fails does the caller fall back to the last-known-good cache. Logs and errors name
 // positions, never addresses (canopy events stay address-free).
 const elderFloors = new Map();
-// once one elder's canopy verifies, the others get this long to answer before the union is
-// built from whatever has arrived. one unreachable elder would otherwise hold every fresh load
-// for the whole tor retry budget (fetchOverTor: 4 attempts x 20 s). an elder that misses the
-// deadline is logged as unavailable, and its late answer is dropped.
+// once one elder's canopy verifies and lists at least one live entry, the others get this long
+// to answer before the union is built from whatever has arrived. one unreachable elder would
+// otherwise hold every fresh load for the whole tor retry budget (fetchOverTor: 4 attempts x
+// 20 s). an elder that misses the deadline is logged as unavailable, and its late answer is
+// dropped.
 const ELDER_DEADLINE_MS = 3000;
 let _elderDeadlineMs = ELDER_DEADLINE_MS;
 export function _setElderDeadlineMs(ms) { _elderDeadlineMs = Number.isFinite(ms) && ms >= 0 ? ms : ELDER_DEADLINE_MS; }
+
+// true when at least one entry of a verified canopy passes the WIRE-SPEC 4.5 entry check at `now`
+// (unix seconds). an entry without an announce passes: the pinned signer vouches for it.
+async function hasLiveEntry(doc, now) {
+  for (const g of doc.gateways || []) {
+    if ((await verifyListedEntry(g, { now })).ok) return true;
+  }
+  return false;
+}
 
 async function fetchCanopiesFromElders(path) {
   const now = Date.now();
@@ -604,8 +614,13 @@ async function fetchCanopiesFromElders(path) {
       if (issued < floor) throw new Error(`directory rollback rejected: issued ${issued} < last accepted ${floor}`);
       const stale = staleReason(issued, now);
       if (stale) throw new Error(stale);
+      // only a canopy with an entry that survives its announce check starts the deadline (#411).
+      // a just-restarted elder answers first with an empty or all-expired canopy; it still joins
+      // the union, but it must not cut off the slower elders that hold the live fleet.
+      const live = await hasLiveEntry(doc, Math.floor(now / 1000));
+      if (closed) return;
       accepted.push({ i, doc });
-      firstAccepted();
+      if (live) firstAccepted();
     } catch (e) {
       if (closed) return;
       lastErr = e;

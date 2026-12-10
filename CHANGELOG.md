@@ -4,6 +4,25 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### Discovery v1 follow-ups: the straggler deadline and the directory size budget (#411)
+
+- An Elder that answers first with an empty or all-expired canopy no longer starts the 3 s
+  straggler deadline in the JS client. A just-restarted Elder used to count as the first
+  verified canopy, so the slower Elders holding the live fleet were cut off and the client
+  installed an empty union. The deadline now starts at the first canopy with at least one entry
+  that passes its announce check; the empty canopy still joins the union.
+- The Rust client follows the same rule. `refresh_canopy` waited for every source, each up to
+  `tor_timeout` (180 s by default), so one unreachable Elder held every refresh. Once one Elder
+  serves a fresh canopy with a live entry, the others now get 3 s; an Elder that misses the
+  deadline is reported in the canopy problems and its fetch is dropped. A last-known-good
+  fallback, an empty canopy and a rolled-back canopy do not start the deadline.
+- The Rust Elder keeps the announces one directory lists within 1 MiB together
+  (`MAX_LISTED_ANNOUNCES_TOTAL_BYTES`, WIRE-SPEC 4.5), smallest first. About 500 announces padded
+  to the 4096-byte per-announce cap used to push `/directory` past the 2 MiB a client reads.
+  Entries over the budget are served without their announce, as legacy entries.
+- A Rust conformance test pins `FUTURE_SKEW` to the `selfVerifyingEntry` vector and checks both
+  sides of the boundary. The vector's `nowFuture` is 601 s out, so the suite passed at 120 s too.
+
 ### `shadenet init --dir <relative path>` writes a config that loads (#436)
 
 - `init` wrote the `--dir` value into `config.toml` as given, while the loader resolves relative

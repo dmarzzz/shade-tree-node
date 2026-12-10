@@ -119,6 +119,20 @@ async function main() {
     const slowOnly = onions(await late.selectCandidates());
     ok(Date.now() - started >= 200 && slowOnly.size === 1 && slowOnly.has(x.onion), "the deadline starts at the first verified canopy, so a slow lone Elder is still waited for");
 
+    // #411: an Elder that answers first with nothing to offer does not start the deadline.
+    for (const [tag, hollow, what] of [
+      ["hollow-empty", canopy(a, now, []), "an empty"],
+      ["hollow-expired", canopy(a, now, [listed(w, { ts: now - 1000, region: "eu" })]), "an all-expired"],
+    ]) {
+      const sel2 = await loadSelection(tag, work, pins);
+      sel2._setElderDeadlineMs(50);
+      sel2._setCanopyFetch(async (elder) => { if (elder === ELDERS[0]) return hollow; await new Promise((r) => setTimeout(r, 300)); return canopyB; });
+      started = Date.now();
+      let healthy = new Set();
+      try { healthy = onions(await sel2.selectCandidates()); } catch { /* an empty fleet fails below */ }
+      ok(Date.now() - started >= 300 && healthy.size === 1 && healthy.has(x.onion), `${what} first canopy does not start the deadline, so the slower healthy Elder is still waited for`);
+    }
+
     console.log("\nlast-known-good cache:");
     const cache = join(work, "cache.lkg.json");
     const writer = await loadSelection("cache-write", work, pins, cache);

@@ -15,7 +15,7 @@ use shadenet_proto::{
     canonical_caps_json_text, canonical_directory_bytes, Directory, GatewayEntry,
 };
 
-use crate::registry::{Entry, Registry};
+use crate::registry::{listed_within, Entry, Registry, MAX_LISTED_ANNOUNCES_TOTAL_BYTES};
 use crate::signer::Signer;
 
 const DIRECTORY_VERSION: u64 = 1;
@@ -108,8 +108,10 @@ impl Canopy {
         let (entries, signed) = self.registry.with_live(now, |live| {
             let mut entries = Vec::with_capacity(live.len());
             let mut signed = Vec::with_capacity(live.len());
+            let listed = listed_within(live, MAX_LISTED_ANNOUNCES_TOTAL_BYTES);
             for (onion, entry) in live {
-                entries.push((onion.clone(), entry_json(onion, entry, &down)));
+                let announce = entry.listed().filter(|_| listed.contains(onion.as_str()));
+                entries.push((onion.clone(), entry_json(onion, entry, announce, &down)));
                 signed.push(gateway_entry(onion, entry, &down));
             }
             (entries, signed)
@@ -232,7 +234,12 @@ fn health(onion: &str, down: &HashSet<String>) -> &'static str {
     }
 }
 
-fn entry_json(onion: &str, entry: &Entry, down: &HashSet<String>) -> Box<RawValue> {
+fn entry_json(
+    onion: &str,
+    entry: &Entry,
+    announce: Option<&RawValue>,
+    down: &HashSet<String>,
+) -> Box<RawValue> {
     let json = EntryJson {
         onion,
         pubkey: &entry.pubkey,
@@ -245,7 +252,7 @@ fn entry_json(onion: &str, entry: &Entry, down: &HashSet<String>) -> Box<RawValu
             .as_ref()
             .and_then(|(caps, _)| RawValue::from_string(canonical_caps_json_text(caps)).ok()),
         caps_sig: entry.caps.as_ref().map(|(_, sig)| sig.as_str()),
-        announce: entry.listed(),
+        announce,
     };
     // the fields above are strings, numbers and valid json fragments, so this cannot fail
     RawValue::from_string(serde_json::to_string(&json).unwrap_or_default()).unwrap_or_else(|_| {
@@ -434,6 +441,85 @@ mod tests {
         canopy.set_down(HashSet::from([node.onion.clone()]));
         let demoted: Value = serde_json::from_slice(&canopy.directory(now).body).unwrap();
         assert_eq!(demoted["gateways"][0]["health"], "down");
+    }
+
+    /// #411: the per-announce cap alone lets about 500 padded announces push `/directory`
+    /// past the 2 MiB a client reads. The total budget keeps the listed announces within
+    /// `MAX_LISTED_ANNOUNCES_TOTAL_BYTES`, and the padded ones lose their copy first.
+    #[tokio::test]
+    async fn the_listed_announces_stay_within_a_total_budget() {
+        let now = 1_000_000;
+        let registry = Arc::new(make(mock(None), false, 900, 10_000, 0, now));
+        let signer = signer("canopy-budget");
+        let canopy = Canopy::new(Arc::clone(&signer), Arc::clone(&registry), 64);
+        let node = |index: u16| {
+            let mut seed = [7_u8; 32];
+            seed[..2].copy_from_slice(&index.to_be_bytes());
+            Node {
+                onion: shadenet_proto::pubkey_to_onion(&shadenet_proto::ed25519_public_key(&seed)),
+                seed,
+            }
+        };
+        // 520 announces padded to just under the per-announce cap, about 2.1 MiB together.
+        for index in 0..520 {
+            let padded = format!(
+                "{{\"pad\":\"{}\",{}",
+                "x".repeat(3800),
+                &node(index).announce(100, now, "pad", None, None)[1..]
+            );
+            assert!(padded.len() <= 4096 && padded.len() > 4000);
+            assert!(matches!(
+                registry.announce(&raw(&padded), now).await,
+                Outcome::Accepted { .. }
+            ));
+        }
+        let plain: Vec<Node> = (1000..1005).map(node).collect();
+        for node in &plain {
+            accept(&registry, node, now, "plain").await;
+        }
+
+        let served = canopy.directory(now);
+        assert!(
+            served.body.len() <= shadenet::dircache::MAX_HTTP_RESP,
+            "the directory is {} bytes, past the {} a client reads",
+            served.body.len(),
+            shadenet::dircache::MAX_HTTP_RESP
+        );
+        let text = String::from_utf8(served.body).unwrap();
+        let verified = parse_and_verify_document(&text, signer.public_hex()).unwrap();
+        assert_eq!(
+            verified.dir.gateways.len(),
+            525,
+            "every node is still listed"
+        );
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let gateways = value["gateways"].as_array().unwrap();
+        let listed_bytes: usize = gateways
+            .iter()
+            .filter(|g| !g["announce"].is_null())
+            .map(|g| {
+                registry
+                    .record(g["onion"].as_str().unwrap())
+                    .unwrap()
+                    .get()
+                    .len()
+            })
+            .sum();
+        assert!(
+            listed_bytes <= MAX_LISTED_ANNOUNCES_TOTAL_BYTES,
+            "{listed_bytes}"
+        );
+        assert!(
+            listed_bytes > MAX_LISTED_ANNOUNCES_TOTAL_BYTES - 4096,
+            "the budget is spent, not skipped: {listed_bytes}"
+        );
+        for node in &plain {
+            let entry = gateways.iter().find(|g| g["onion"] == node.onion).unwrap();
+            assert_eq!(
+                entry["announce"]["onion"], node.onion,
+                "an unpadded announce keeps its copy"
+            );
+        }
     }
 
     #[test]

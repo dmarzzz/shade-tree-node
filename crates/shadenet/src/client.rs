@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use futures::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use shadenet_proto::{selection_order, spread_selection_order, Directory, SmoothWeightedState};
 use tokio::sync::{Mutex, OnceCell};
@@ -109,6 +110,26 @@ struct CanopySnapshot {
     fresh_error: Option<String>,
     /// Operator-declared incidents from every Elder that served a verified feed (advice only).
     incidents: Vec<crate::incidents::Incident>,
+}
+
+/// Once one source serves a live canopy, the others get this long to answer before the union
+/// is built from whatever has arrived (`ELDER_DEADLINE_MS` in the JS client). One unreachable
+/// Elder would otherwise hold every refresh for the whole `tor_timeout`.
+const ELDER_DEADLINE: Duration = Duration::from_secs(3);
+
+/// One source's answer: its signer set and the resolved canopy.
+type SourceResult = (String, Result<dircache::LoadOutcome, String>);
+
+/// Add one Elder's active incidents to the union, once per incident id.
+fn merge_incidents(
+    incidents: &mut Vec<crate::incidents::Incident>,
+    feed: Vec<crate::incidents::Incident>,
+) {
+    for incident in feed {
+        if !incidents.iter().any(|known| known.id == incident.id) {
+            incidents.push(incident);
+        }
+    }
 }
 
 /// One place a signed canopy comes from.
@@ -750,6 +771,7 @@ impl Client {
     /// Fetch every canopy source concurrently, verify each against its own signer, and install
     /// the union of the verified directories. A source that fails falls back to its own
     /// last-known-good copy; the refresh fails only when no source yields a verified canopy.
+    /// Once one source serves a live canopy the rest have `ELDER_DEADLINE` to join the union.
     pub async fn refresh_canopy(&self) -> Result<(), Error> {
         let sources = self.sources();
         if sources.is_empty() {
@@ -759,58 +781,82 @@ impl Client {
             .canopy_refreshes
             .fetch_add(1, Ordering::Relaxed);
         let only = sources.len() == 1;
-        let fetches = sources.iter().map(|source| async move {
-            let fresh = self.fetch_canopy_raw(source).await;
-            let cache_path = self.canopy_cache_path(source, only);
-            let signers = source.signers().to_string();
-            let max_age = self.config.max_age;
-            let outcome = tokio::task::spawn_blocking(move || {
-                dircache::resolve_directory(
-                    fresh,
-                    cache_path.as_deref(),
-                    &signers,
-                    max_age,
-                    now_ms(),
-                )
-            })
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|result| result);
-            // The incident feed rides behind the directory: advice only, never a reason to fail
-            // the refresh, verified under the same pinned signer(s).
-            let incidents = match (&outcome, source) {
-                (Ok(_), CanopySource::Elder { onion, signers }) => {
-                    match self.fetch_elder(onion, "/incidents").await {
-                        Ok(raw) => match crate::incidents::parse_and_verify(&raw, signers, now_secs()) {
-                            Ok(feed) => feed.active(now_secs()).into_iter().cloned().collect(),
-                            Err(error) => {
-                                tracing::debug!(elder = %onion, %error, "incident feed ignored");
-                                Vec::new()
-                            }
-                        },
-                        Err(error) => {
-                            tracing::debug!(elder = %onion, %error, "no incident feed");
-                            Vec::new()
-                        }
+        let fetches = sources
+            .iter()
+            .enumerate()
+            .map(|(index, source)| async move {
+                let fresh = self.fetch_canopy_raw(source).await;
+                let cache_path = self.canopy_cache_path(source, only);
+                let signers = source.signers().to_string();
+                let max_age = self.config.max_age;
+                let outcome = tokio::task::spawn_blocking(move || {
+                    dircache::resolve_directory(
+                        fresh,
+                        cache_path.as_deref(),
+                        &signers,
+                        max_age,
+                        now_ms(),
+                    )
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|result| result);
+                (index, source.signers().to_string(), outcome)
+            });
+        // The same rule as the JS client (`fetchCanopiesFromElders`): every source is asked at
+        // once, and once one of them serves a live canopy the rest get `ELDER_DEADLINE` to
+        // answer. A source still pending then is reported and its fetch is dropped.
+        let mut pending: futures::stream::FuturesUnordered<_> = fetches.collect();
+        let mut feeds = futures::stream::FuturesUnordered::new();
+        let mut results: Vec<Option<SourceResult>> = sources.iter().map(|_| None).collect();
+        let mut incidents: Vec<crate::incidents::Incident> = Vec::new();
+        let mut deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+        loop {
+            tokio::select! {
+                biased;
+                next = pending.next() => {
+                    let Some((index, signers, outcome)) = next else { break };
+                    if deadline.is_none() && self.starts_deadline(&signers, &outcome) {
+                        deadline = Some(Box::pin(tokio::time::sleep(ELDER_DEADLINE)));
                     }
+                    // The incident feed rides behind the directory: advice only, never a
+                    // reason to fail the refresh, and never part of the deadline.
+                    if let (Ok(_), CanopySource::Elder { onion, signers }) = (&outcome, &sources[index]) {
+                        feeds.push(self.incident_feed(onion, signers));
+                    }
+                    results[index] = Some((signers, outcome));
                 }
-                _ => Vec::new(),
-            };
-            (source.label(), source.signers().to_string(), outcome, incidents)
-        });
-        let results = futures::future::join_all(fetches).await;
+                Some(feed) = feeds.next(), if !feeds.is_empty() => merge_incidents(&mut incidents, feed),
+                () = async { deadline.as_mut().expect("armed").await }, if deadline.is_some() => break,
+            }
+        }
+        drop(pending);
+        // Feeds of the Elders in the union. Once the deadline is running they get one more
+        // of it, so a slow feed cannot hold the refresh the deadline just released.
+        let drain = async {
+            while let Some(feed) = feeds.next().await {
+                merge_incidents(&mut incidents, feed);
+            }
+        };
+        if deadline.is_some() {
+            let _ = tokio::time::timeout(ELDER_DEADLINE, drain).await;
+        } else {
+            drain.await;
+        }
 
         let mut accepted = Vec::new();
         let mut errors = Vec::new();
-        let mut incidents: Vec<crate::incidents::Incident> = Vec::new();
         {
             let mut floors = self.canopy_floors.lock().unwrap_or_else(|p| p.into_inner());
-            for (label, signers, outcome, feed) in results {
-                for incident in feed {
-                    if !incidents.iter().any(|known| known.id == incident.id) {
-                        incidents.push(incident);
-                    }
-                }
+            for (source, result) in sources.iter().zip(results) {
+                let label = source.label();
+                let Some((signers, outcome)) = result else {
+                    errors.push(format!(
+                        "{label}: no answer within {}s of the first live canopy",
+                        ELDER_DEADLINE.as_secs()
+                    ));
+                    continue;
+                };
                 match outcome {
                     Ok(outcome) => {
                         // In-memory rollback floor per source, for when no LKG file is configured.
@@ -881,6 +927,40 @@ impl Client {
             incidents,
         });
         Ok(())
+    }
+
+    /// One Elder's active incidents, verified under its pinned signer(s). Empty on any failure.
+    async fn incident_feed(&self, onion: &str, signers: &str) -> Vec<crate::incidents::Incident> {
+        match self.fetch_elder(onion, "/incidents").await {
+            Ok(raw) => match crate::incidents::parse_and_verify(&raw, signers, now_secs()) {
+                Ok(feed) => feed.active(now_secs()).into_iter().cloned().collect(),
+                Err(error) => {
+                    tracing::debug!(elder = %onion, %error, "incident feed ignored");
+                    Vec::new()
+                }
+            },
+            Err(error) => {
+                tracing::debug!(elder = %onion, %error, "no incident feed");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Whether a source's answer starts the straggler deadline: a fresh canopy at or above
+    /// its rollback floor with at least one entry left after the announce checks. A
+    /// just-restarted Elder answers first with an empty or all-expired canopy, and a failed
+    /// fetch falls back to a last-known-good copy at once; neither may cut off the slower
+    /// Elders that hold the live fleet (#411).
+    fn starts_deadline(
+        &self,
+        signers: &str,
+        outcome: &Result<dircache::LoadOutcome, String>,
+    ) -> bool {
+        let Ok(outcome) = outcome else { return false };
+        let floors = self.canopy_floors.lock().unwrap_or_else(|p| p.into_inner());
+        outcome.source == dircache::Source::Fresh
+            && !outcome.dir.gateways.is_empty()
+            && outcome.dir.issued >= floors.get(signers).copied().unwrap_or(0)
     }
 
     async fn canopy_snapshot(&self) -> Result<CanopySnapshot, Error> {
@@ -3796,6 +3876,183 @@ mod tests {
         assert!(epochs
             .iter()
             .all(|epoch| (EPOCH..=EPOCH + 4).contains(epoch)));
+    }
+
+    // ---- #411: the straggler deadline over several Elders ----
+
+    /// Elders served in memory: each onion answers `GET /directory` with its canopy after
+    /// its delay, and every other path with a 404.
+    struct Elders(HashMap<String, (Duration, String)>);
+
+    impl transport::Dialer for Elders {
+        fn dial<'a>(&'a self, gateway: &'a Gateway) -> transport::DialFuture<'a> {
+            Box::pin(async move {
+                let Gateway::Onion { onion, .. } = gateway else {
+                    return Err("not an onion".to_string());
+                };
+                let (delay, canopy) = self.0.get(onion).cloned().ok_or("unknown Elder")?;
+                let (client, mut elder) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut byte = [0_u8; 1];
+                    while !request.ends_with(b"\r\n\r\n")
+                        && elder.read_exact(&mut byte).await.is_ok()
+                    {
+                        request.push(byte[0]);
+                    }
+                    let reply = if request.starts_with(b"GET /directory ") {
+                        tokio::time::sleep(delay).await;
+                        format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{canopy}")
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".to_string()
+                    };
+                    let _ = elder.write_all(reply.as_bytes()).await;
+                    let _ = elder.shutdown().await;
+                });
+                Ok(Box::pin(client) as BoxStream)
+            })
+        }
+
+        fn isolated(&self) -> Arc<dyn transport::Dialer> {
+            unreachable!("a canopy fetch dials on the base transport")
+        }
+
+        fn successful_bootstraps(&self) -> usize {
+            0
+        }
+    }
+
+    fn onion_of_seed(seed: u8) -> String {
+        shadenet_proto::pubkey_to_onion(&shadenet_proto::ed25519_public_key(&[seed; 32]))
+    }
+
+    /// A canopy signed by `seed`, issued now, listing one legacy entry per node seed.
+    /// `expired` adds to every entry an announce that is long past `MAX_ENTRY_AGE`.
+    fn signed_canopy(seed: u8, nodes: &[u8], expired: bool) -> String {
+        let key = [seed; 32];
+        let mut dir = outcome(now_secs(), &[]).dir;
+        for node in nodes {
+            let mut entry = outcome(0, &["node"]).dir.gateways.remove(0);
+            entry.onion = onion_of_seed(*node);
+            entry.pubkey = hex::encode(shadenet_proto::ed25519_public_key(&[*node; 32]));
+            dir.gateways.push(entry);
+        }
+        dir.signer = Some(hex::encode(shadenet_proto::ed25519_public_key(&key)));
+        let signature =
+            shadenet_proto::ed25519_sign(&shadenet_proto::canonical_directory_bytes(&dir), &key);
+        let gateways: Vec<serde_json::Value> = dir
+            .gateways
+            .iter()
+            .map(|g| {
+                let mut entry = serde_json::json!({
+                    "onion": g.onion, "pubkey": g.pubkey, "weight": g.weight, "health": g.health,
+                });
+                if expired {
+                    entry["announce"] = serde_json::json!({
+                        "v": 1, "onion": g.onion, "weight": 100, "ts": 1, "nonce": "00",
+                    });
+                }
+                entry
+            })
+            .collect();
+        serde_json::json!({
+            "version": dir.version, "issued": dir.issued, "gateways": gateways,
+            "signer": dir.signer, "signature": hex::encode(signature),
+        })
+        .to_string()
+    }
+
+    /// A client of a two-Elder network (signer seeds 1 and 2), each Elder answering with
+    /// its canopy after its delay.
+    fn two_elders(first: (Duration, String), second: (Duration, String)) -> Client {
+        let mut record: serde_json::Value =
+            serde_json::from_str(crate::profile::SEPOLIA_DEPLOYMENT).unwrap();
+        let mut served = HashMap::new();
+        let mut elders = Vec::new();
+        for (seed, answer) in [(1_u8, first), (2, second)] {
+            let onion = onion_of_seed(seed);
+            let mut elder = record["elder"].clone();
+            elder["onion"] = onion.clone().into();
+            elder["canopySigner"] =
+                hex::encode(shadenet_proto::ed25519_public_key(&[seed; 32])).into();
+            elders.push(elder);
+            served.insert(onion.trim_end_matches(".onion").to_string(), answer);
+        }
+        record["elder"] = elders[0].clone();
+        record["elders"] = elders.into();
+        let config = Config::builder()
+            .cache_dir(None)
+            .network(crate::Network::from_json("two-elders", &record.to_string()).unwrap())
+            .members(Members::File(PathBuf::from("members.json")))
+            .detect_own_nodes(false)
+            .build()
+            .unwrap();
+        let prover = transport::BlockingProver::with_function(1, |_| Err("unused".into()));
+        Client::with_transport(
+            config,
+            transport::Client::with_components(Arc::new(Elders(served)), Arc::new(prover)),
+        )
+        .unwrap()
+    }
+
+    async fn listed_nodes(client: &Client) -> Vec<String> {
+        let canopy = client.canopy.lock().await;
+        let dir = &canopy.as_ref().expect("a canopy").dir;
+        dir.gateways.iter().map(|g| g.onion.clone()).collect()
+    }
+
+    const NOW: Duration = Duration::ZERO;
+
+    /// The JS rule (`fetchCanopiesFromElders`): once one Elder serves a live canopy, the
+    /// others have `ELDER_DEADLINE` to answer, instead of holding the refresh for the whole
+    /// `tor_timeout`.
+    #[tokio::test(start_paused = true)]
+    async fn a_live_canopy_gives_the_other_elders_the_straggler_deadline() {
+        let slow = Duration::from_secs(60);
+        let client = two_elders(
+            (NOW, signed_canopy(1, &[10], false)),
+            (slow, signed_canopy(2, &[20], false)),
+        );
+        let started = tokio::time::Instant::now();
+        client.refresh_canopy().await.unwrap();
+        assert_eq!(
+            started.elapsed(),
+            ELDER_DEADLINE,
+            "the straggler is not waited for"
+        );
+        assert_eq!(listed_nodes(&client).await, vec![onion_of_seed(10)]);
+        let snapshot = client.canopy_snapshot().await.unwrap();
+        let problem = snapshot.fresh_error.expect("the straggler is reported");
+        assert!(problem.contains("no answer within 3s"), "{problem}");
+
+        // An Elder that answers inside the deadline joins the union.
+        let client = two_elders(
+            (NOW, signed_canopy(1, &[10], false)),
+            (Duration::from_secs(2), signed_canopy(2, &[20], false)),
+        );
+        client.refresh_canopy().await.unwrap();
+        assert_eq!(listed_nodes(&client).await.len(), 2);
+    }
+
+    /// #411: a just-restarted Elder answers first with an empty or all-expired canopy. It
+    /// neither starts the deadline nor stands for the fleet; the slower Elder is waited for.
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_or_all_expired_first_canopy_does_not_start_the_deadline() {
+        let slow = Duration::from_secs(10);
+        for (what, hollow) in [
+            ("empty", signed_canopy(1, &[], false)),
+            ("all-expired", signed_canopy(1, &[10], true)),
+        ] {
+            let client = two_elders((NOW, hollow), (slow, signed_canopy(2, &[20], false)));
+            let started = tokio::time::Instant::now();
+            client.refresh_canopy().await.unwrap();
+            assert_eq!(
+                listed_nodes(&client).await,
+                vec![onion_of_seed(20)],
+                "{what}: the slower healthy Elder's node is listed"
+            );
+            assert_eq!(started.elapsed(), slow, "{what}");
+        }
     }
 
     #[test]
