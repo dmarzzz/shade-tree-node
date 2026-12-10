@@ -151,7 +151,14 @@ impl ShadeNode {
                 pow: op.pow && ready.tor_info.pow,
                 fleet_tally_port: None,
                 log_level: &op.tor_log_level,
+                bridges: &op.bridges,
             };
+            if !op.bridges.is_empty() {
+                tracing::info!(
+                    "tor reaches the network through {} bridge line(s)",
+                    op.bridges.lines.len()
+                );
+            }
             let tor = tor::start(&settings, tor::DEFAULT_BOOTSTRAP_TIMEOUT)
                 .await
                 .map_err(Error::Operator)?;

@@ -201,6 +201,29 @@ fail-closed preflight and process-scoped proxy variables:
 shade-tree run --proxy http://127.0.0.1:8118 -- your-agent
 ```
 
+### Tor bridges, for a network that blocks Tor
+
+Embedded Tor dials the public Tor relays directly. On a network that blocks them, bootstrap times
+out. Bridge support is an opt-in cargo feature, so only the people who need it compile it in; the
+released binaries and the client image are built with `--features live` only and have none:
+
+```bash
+cargo build --release -p shadenet-cli --features bridges
+
+export SHADENET_BRIDGES='obfs4 192.0.2.8:9001 <fingerprint> cert=<cert> iat-mode=0'
+./target/release/shadenet doctor
+```
+
+Bridge lines come from [bridges.torproject.org](https://bridges.torproject.org/) or from whoever
+runs a bridge for you. Give them with `SHADENET_BRIDGES` (comma-separated), a repeated
+`--bridge '<line>'`, or `bridges = ["...", "..."]` in `config.toml`. obfs4 and WebTunnel lines
+run through a helper program (`obfs4proxy`, `webtunnel-client` or `lyrebird`), found on PATH or
+named by `SHADENET_BRIDGE_HELPER` / `--bridge-helper` / `bridge_helper`; a plain line with no
+transport name needs none. With bridges set the client reaches Tor through them only and never
+falls back to a direct connection. A build without the feature refuses bridge lines with a
+`config` error that names `--features bridges`, rather than ignoring them. In code:
+`Config::builder().bridges(vec![...]).bridge_helper(Some(path))`.
+
 ## Option D: in-process Rust client (the `shadenet` SDK)
 
 Rust services that own their networking can use the `shadenet` crate, the same

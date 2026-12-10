@@ -4,6 +4,31 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### Tor bridges in the client and the node (#421)
+
+- **Client:** a new opt-in cargo feature, `bridges`, compiles Arti's bridge client and
+  pluggable-transport manager (`cargo build --release -p shadenet-cli --features bridges`). With
+  it, `SHADENET_BRIDGES` (comma-separated), a repeated `--bridge '<line>'`, `bridges = [...]` in
+  `config.toml` or `ConfigBuilder::bridges` make embedded Tor reach the network through those
+  bridges only. obfs4 and WebTunnel lines run through `obfs4proxy`, `webtunnel-client` or
+  `lyrebird` from PATH, or the program named by `SHADENET_BRIDGE_HELPER` / `--bridge-helper` /
+  `bridge_helper`.
+- A build without the feature refuses bridge lines with a `config` error that names
+  `--features bridges`; it never ignores them and dials Tor directly. The released binaries and
+  the client image are built with `--features live` and have no bridge support yet.
+- The Tor bootstrap hint (`transport` error) now says how to use a bridge instead of
+  "a corporate network may need a bridge".
+- **Node:** `SHADENET_BRIDGES` / `bridges` in `node.toml` writes `UseBridges 1`, the `Bridge`
+  lines and one `ClientTransportPlugin` line per transport into the generated Tor configuration;
+  `SHADENET_BRIDGE_HELPER` / `bridge_helper` names the helper program. `shadenet-node check`
+  reports the line count and the helper found, and fails when a transport has none. The node
+  image now installs `obfs4proxy`.
+- Both sides accept the same lines: a numeric `address:port` and the 40-hex fingerprint are
+  required, and a line with a control character is refused, so a value cannot add a directive to
+  the Tor configuration. Bridge lines are never printed in errors, `check` or `doctor`.
+- `docs/HOME-NODE.md` says which bridges suit a node (obfs4, WebTunnel, a private bridge) and why
+  Snowflake does not.
+
 ### `shadenet init --dir <relative path>` writes a config that loads (#436)
 
 - `init` wrote the `--dir` value into `config.toml` as given, while the loader resolves relative

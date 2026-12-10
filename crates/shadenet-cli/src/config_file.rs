@@ -12,6 +12,8 @@
 //! preopen_books = true                   # `shadenet proxy --preopen`: a session book ready ahead
 //! circuit_per_tunnel = false             # true: a Tor circuit per tunnel, not per session book
 //! targets = [".wikipedia.org", "api.ipify.org"]   # proxy allow-list; omit for any host
+//! bridges = ["obfs4 192.0.2.8:9001 <fingerprint> cert=... iat-mode=0"]   # needs --features bridges
+//! bridge_helper = "/usr/bin/obfs4proxy"  # the transport program; omit to find it on PATH
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -48,6 +50,10 @@ pub struct ConfigFile {
     pub targets: Option<Vec<String>>,
     /// Nodes on this machine or connection that are never selected (roadmap #369 M0): onions.
     pub avoid_nodes: Option<Vec<String>>,
+    /// Tor bridge lines for a network that blocks Tor (#421); needs a `--features bridges` build.
+    pub bridges: Option<Vec<String>>,
+    /// The pluggable-transport program the bridge lines run through (default: found on PATH).
+    pub bridge_helper: Option<PathBuf>,
     /// Where this file was read from, for relative paths and `doctor`.
     #[serde(skip)]
     pub path: Option<PathBuf>,
@@ -85,6 +91,7 @@ pub fn parse(raw: &str, base: Option<&Path>) -> Result<ConfigFile, String> {
     file.proxy_token_file = fix(file.proxy_token_file);
     file.cache_dir = fix(file.cache_dir);
     file.members = fix(file.members);
+    file.bridge_helper = fix(file.bridge_helper);
     if let Some(network) = &file.network {
         // A network value that looks like a path is a deployment record.
         if network.contains('/') || network.ends_with(".json") {
@@ -209,7 +216,9 @@ mod tests {
              preopen_books = true\r\n\
              circuit_per_tunnel = true\r\n\
              targets = [\r\n  \".wikipedia.org\",\r\n  \"api.ipify.org\", # trailing comma next\r\n]\r\n\
-             avoid_nodes = [\"a.onion\"]\r\n",
+             avoid_nodes = [\"a.onion\"]\r\n\
+             bridges = [\"192.0.2.7:443 0123456789ABCDEF0123456789ABCDEF01234567\"]\r\n\
+             bridge_helper = \"/usr/bin/obfs4proxy\"\r\n",
             base,
         )
         .unwrap();
@@ -243,6 +252,10 @@ mod tests {
                 circuit_per_tunnel: Some(true),
                 targets: Some(vec![".wikipedia.org".into(), "api.ipify.org".into()]),
                 avoid_nodes: Some(vec!["a.onion".into()]),
+                bridges: Some(vec![
+                    "192.0.2.7:443 0123456789ABCDEF0123456789ABCDEF01234567".into()
+                ]),
+                bridge_helper: Some("/usr/bin/obfs4proxy".into()),
                 path: None,
             }
         );

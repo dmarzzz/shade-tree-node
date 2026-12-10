@@ -411,11 +411,12 @@ impl Drop for QueueEntry<'_> {
 impl Client {
     /// Validate the configuration and load the identity. No network I/O happens here.
     pub fn new(config: Config) -> Result<Self, Error> {
-        let transport = transport::Client::with_tor_directories(
+        let transport = transport::Client::with_tor_settings(
             config.tor_timeout,
             config.ack_timeout,
             config.prover_workers,
             config.tor_directories.clone(),
+            config.bridge_settings()?,
         );
         Self::with_transport(config, transport)
     }

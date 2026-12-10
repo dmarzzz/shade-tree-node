@@ -236,6 +236,8 @@ impl Error {
                     Explanation::new("no identity file is configured, so there is nothing to prove with", "run `shadenet init`, or pass `--identity <file>` to the identity a sponsor gave you")
                 } else if d.contains("passphrase") {
                     Explanation::new("the identity file is passphrase-protected and no passphrase was given", "set SHADENET_PASSPHRASE_FILE to an owner-only file holding it, or run `shadenet identity-unlock`")
+                } else if d.contains("bridge") {
+                    Explanation::new(format!("the Tor bridge settings could not be used: {detail}"), "bridges need a client built with `--features bridges` (`cargo build --release -p shadenet-cli --features bridges`), well-formed bridge lines and, for obfs4 or webtunnel lines, the helper program on PATH or named by SHADENET_BRIDGE_HELPER; unset SHADENET_BRIDGES to dial Tor directly")
                 } else if d.contains("network") || d.contains("deployment") || d.contains("record") {
                     Explanation::new(format!("the network record could not be used: {detail}"), "pass `--network sepolia` or the path to a deployment.json; `shadenet doctor` prints which record is in use")
                 } else {
@@ -274,7 +276,7 @@ impl Error {
             Self::Transport(detail) => {
                 let d = detail.to_ascii_lowercase();
                 if d.contains("bootstrap") || d.contains("directory") && d.contains("tor") {
-                    Explanation::new("embedded Tor could not bootstrap (no route to the Tor network, or a blocked egress)", "check outbound connectivity; `shadenet doctor` reports the Tor state; a corporate network may need a bridge")
+                    Explanation::new("embedded Tor could not bootstrap (no route to the Tor network, or a blocked egress)", "check outbound connectivity; `shadenet doctor` reports the Tor state. A network that blocks Tor needs a bridge: build the client with `--features bridges` and set SHADENET_BRIDGES to your bridge lines (docs/CLIENTS.md)")
                 } else if d.contains("permission") || d.contains("g-w") || d.contains("writable") {
                     Explanation::new("Arti refuses its state directory because it (or a parent) is group- or world-writable", "run `chmod g-w,o-w` on the directory `shadenet doctor` names (and its parents under $HOME), then retry")
                 } else if d.contains("timed out") || d.contains("timeout") {
@@ -473,5 +475,27 @@ mod tests {
         let rpc = samples[9].explain();
         assert!(rpc.cause.contains("incomplete member log"));
         assert!(samples[7].explain().cause.contains("onion descriptor"));
+    }
+
+    #[test]
+    fn a_tor_bootstrap_failure_names_the_bridges_feature() {
+        let blocked = Error::Transport("arti bootstrap timed out after 180s".into()).explain();
+        assert!(
+            blocked.cause.contains("could not bootstrap"),
+            "{}",
+            blocked.cause
+        );
+        assert!(
+            blocked.fix.contains("--features bridges"),
+            "{}",
+            blocked.fix
+        );
+        assert!(blocked.fix.contains("SHADENET_BRIDGES"), "{}", blocked.fix);
+        let config = Error::Config(format!(
+            "1 bridge line(s) are configured but {}",
+            crate::bridges::FEATURE_HINT
+        ))
+        .explain();
+        assert!(config.fix.contains("--features bridges"), "{}", config.fix);
     }
 }

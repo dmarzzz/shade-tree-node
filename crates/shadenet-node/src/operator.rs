@@ -314,6 +314,34 @@ fn check(probe: bool, as_json: bool) -> Result<bool, Error> {
             if knobs.pow && !info.pow {
                 findings.fail("pow: enabled but this Tor has no pow module; set SHADENET_POW=0 or use a Tor built with it");
             }
+            let bridges = match knobs.bridge_settings() {
+                Ok(bridges) => {
+                    if !bridges.is_empty() {
+                        let helpers: Vec<String> = bridges
+                            .helpers
+                            .iter()
+                            .map(|(transport, path)| format!("{transport} via {}", path.display()))
+                            .collect();
+                        findings.ok(format!(
+                            "bridges: {} line(s){}",
+                            bridges.lines.len(),
+                            if helpers.is_empty() {
+                                ", no pluggable transport".to_string()
+                            } else {
+                                format!(", {}", helpers.join(", "))
+                            }
+                        ));
+                    }
+                    bridges
+                }
+                Err(e) => {
+                    // a malformed line is already a knob error above; say the rest here
+                    if !resolved.errors.iter().any(|known| known.contains(&e)) {
+                        findings.fail(format!("bridges: {e}"));
+                    }
+                    shadenet::bridges::Settings::default()
+                }
+            };
             let torrc = knobs.state.join("torrc.check");
             let written = onion::make_private_dir(&knobs.state.join("tor")).and_then(|()| {
                 std::fs::write(
@@ -326,6 +354,7 @@ fn check(probe: bool, as_json: bool) -> Result<bool, Error> {
                         pow: knobs.pow && info.pow,
                         fleet_tally_port: None,
                         log_level: "notice",
+                        bridges: &bridges,
                     }),
                 )
                 .map_err(|e| format!("write {}: {e}", torrc.display()))
@@ -473,6 +502,8 @@ fn probe_elders(
             return;
         }
     };
+    // `check` already failed on bridge settings that do not resolve, and a failed check never probes
+    let bridges = knobs.bridge_settings().unwrap_or_default();
     runtime.block_on(async {
         let settings = tor::TorrcSettings {
             state_dir: &knobs.state,
@@ -482,6 +513,7 @@ fn probe_elders(
             pow: knobs.pow && info.pow,
             fleet_tally_port: None,
             log_level: "notice",
+            bridges: &bridges,
         };
         let mut tor = match tor::start(&settings, PROBE_TIMEOUT).await {
             Ok(tor) => tor,

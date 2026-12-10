@@ -55,8 +55,9 @@ LABEL org.opencontainers.image.title="shadenet-node" \
       org.opencontainers.image.revision="${COMMIT}"
 
 # Stock Debian tor (0.4.9 ships the pow module, so SHADENET_POW=1 works), curl for `docker exec` health peeks.
+# obfs4proxy is the helper Tor runs for obfs4 bridge lines (SHADENET_BRIDGES, docs/HOME-NODE.md).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends tor curl ca-certificates \
+    && apt-get install -y --no-install-recommends tor obfs4proxy curl ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && rm -f /etc/tor/torrc \
     && useradd --system --uid 1000 --create-home --shell /usr/sbin/nologin shadenet \

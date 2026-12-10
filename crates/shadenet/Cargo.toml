@@ -33,6 +33,9 @@ live = [
     "dep:tokio-rustls",
     "dep:webpki-roots",
 ]
+# Tor bridges and pluggable transports (#421) for a network that blocks Tor. Opt-in, so only the
+# people who need bridges compile Arti's bridge client and transport manager.
+bridges = ["live", "arti-client/bridge-client", "arti-client/pt-client"]
 # Session tickets (#103) are designed but OFF: the flag exists so economics (H2) can choose them
 # without an SDK release. Enabling it today only exposes the config knob; the wire is unchanged.
 session-tickets = []

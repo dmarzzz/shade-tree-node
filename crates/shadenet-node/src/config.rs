@@ -148,6 +148,8 @@ pub(crate) struct Operator {
     pub(crate) pow: bool,
     pub(crate) tor_log_level: String,
     pub(crate) register_own_node: bool,
+    /// `SHADENET_BRIDGES` with each transport's helper program found.
+    pub(crate) bridges: shadenet::bridges::Settings,
 }
 
 /// What the operator banner and the ready line say.
@@ -261,8 +263,13 @@ impl Config {
             })?;
             derived.insert("SHADE_TREE_GW_OPERATOR_KEY".into(), key);
         }
+        let bridges = knobs.bridge_settings().map_err(|message| Error::Setting {
+            name: "SHADENET_BRIDGES",
+            message,
+        })?;
         let mut config = Self::resolve(&Vars::Derived(derived))?;
         config.operator = Some(Operator {
+            bridges,
             state_dir: knobs.state.clone(),
             hs_dir,
             record_source,

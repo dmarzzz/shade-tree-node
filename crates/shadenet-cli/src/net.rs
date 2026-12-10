@@ -112,6 +112,14 @@ pub struct NetArgs {
     /// adds to SHADENET_AVOID_NODES, `avoid_nodes` in config.toml and the avoid-nodes file)
     #[arg(long, value_name = "ONION,...", help_heading = "Discovery")]
     pub avoid_nodes: Option<String>,
+    /// Reach Tor through this bridge line (repeatable); needs a build with --features bridges
+    /// [env: SHADENET_BRIDGES, comma-separated] [config.toml: bridges]
+    #[arg(long, value_name = "LINE", help_heading = "Discovery")]
+    pub bridge: Vec<String>,
+    /// Pluggable-transport program for obfs4 or webtunnel bridges (default: found on PATH)
+    /// [env: SHADENET_BRIDGE_HELPER]
+    #[arg(long, value_name = "PATH", help_heading = "Discovery")]
+    pub bridge_helper: Option<PathBuf>,
     /// Require nodes that egress to this port
     #[arg(long, help_heading = "Discovery")]
     pub port: Option<u64>,
@@ -417,6 +425,23 @@ impl NetArgs {
                     region: self.region.clone(),
                 });
 
+        // Tor bridges (#421): the flags, then SHADENET_BRIDGES / SHADENET_BRIDGE_HELPER, then
+        // config.toml. The SDK refuses them on a build without the `bridges` feature.
+        let bridges = if !self.bridge.is_empty() {
+            self.bridge.clone()
+        } else if let Some(list) = env("BRIDGES")? {
+            shadenet::bridges::split_list(&list)
+        } else {
+            ctx.file.bridges.clone().unwrap_or_default()
+        };
+        let bridge_helper = match &self.bridge_helper {
+            Some(path) => Some(path.clone()),
+            None => env("BRIDGE_HELPER")?
+                .map(PathBuf::from)
+                .or_else(|| ctx.file.bridge_helper.clone()),
+        };
+        builder = builder.bridges(bridges).bridge_helper(bridge_helper);
+
         // Timeouts and pool size.
         if let Some(secs) = shadenet::env::parse::<u64>("TOR_TIMEOUT_SECS").filter(|s| *s > 0) {
             builder = builder.tor_timeout(std::time::Duration::from_secs(secs));
@@ -444,6 +469,71 @@ mod tests {
             network: None,
             file: ConfigFile::default(),
         }
+    }
+
+    const BRIDGE: &str = "192.0.2.7:443 0123456789ABCDEF0123456789ABCDEF01234567";
+
+    #[test]
+    fn a_malformed_bridge_line_is_refused_from_the_flag_and_the_config_file() {
+        let args = NetArgs {
+            bridge: vec![format!("{BRIDGE}\nSocksPort 0.0.0.0:9050")],
+            ..NetArgs::default()
+        };
+        let error = args.to_config(&ctx(), false).unwrap_err();
+        assert!(
+            error.contains("bridge line 1 contains a control character"),
+            "{error}"
+        );
+        let mut context = ctx();
+        context.file.bridges = Some(vec![BRIDGE.into(), "nonsense".into()]);
+        let error = NetArgs::default().to_config(&context, false).unwrap_err();
+        assert!(error.contains("bridge line 2 "), "{error}");
+        assert!(NetArgs::default()
+            .to_config(&ctx(), false)
+            .unwrap()
+            .bridges
+            .is_empty());
+    }
+
+    #[cfg(not(feature = "bridges"))]
+    #[test]
+    fn bridge_lines_on_a_build_without_bridges_name_the_feature() {
+        let args = NetArgs {
+            bridge: vec![BRIDGE.into()],
+            ..NetArgs::default()
+        };
+        let error = args.to_config(&ctx(), false).unwrap_err();
+        assert!(error.contains("--features bridges"), "{error}");
+        let mut context = ctx();
+        context.file.bridges = Some(vec![BRIDGE.into()]);
+        let error = NetArgs::default().to_config(&context, false).unwrap_err();
+        assert!(error.contains("--features bridges"), "{error}");
+    }
+
+    #[cfg(feature = "bridges")]
+    #[test]
+    fn bridge_flags_win_over_the_config_file_and_reach_the_sdk_config() {
+        let mut context = ctx();
+        context.file.bridges = Some(vec![BRIDGE.into()]);
+        context.file.bridge_helper = Some("/usr/bin/obfs4proxy".into());
+        let config = NetArgs::default().to_config(&context, false).unwrap();
+        assert_eq!(config.bridges, vec![BRIDGE.to_string()]);
+        assert_eq!(
+            config.bridge_helper.as_deref(),
+            Some(std::path::Path::new("/usr/bin/obfs4proxy"))
+        );
+        let flag = "192.0.2.9:443 89ABCDEF0123456789ABCDEF0123456789ABCDEF";
+        let args = NetArgs {
+            bridge: vec![flag.into()],
+            bridge_helper: Some("/opt/pt/lyrebird".into()),
+            ..NetArgs::default()
+        };
+        let config = args.to_config(&context, false).unwrap();
+        assert_eq!(config.bridges, vec![flag.to_string()]);
+        assert_eq!(
+            config.bridge_helper.as_deref(),
+            Some(std::path::Path::new("/opt/pt/lyrebird"))
+        );
     }
 
     #[test]

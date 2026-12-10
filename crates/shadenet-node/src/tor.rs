@@ -7,6 +7,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use shadenet::bridges::Settings;
 use shadenet_service::onion;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -55,6 +56,35 @@ pub(crate) struct TorrcSettings<'a> {
     pub(crate) fleet_tally_port: Option<u16>,
     /// `notice` (the default) or `info` for the file log at `<state>/tor.log`.
     pub(crate) log_level: &'a str,
+    /// Bridge lines and their transports' helper programs (`SHADENET_BRIDGES`); empty for none.
+    pub(crate) bridges: &'a Settings,
+}
+
+/// `UseBridges 1`, one `ClientTransportPlugin` per helper program and one `Bridge` per line.
+/// Nothing when no bridge is configured, so the torrc stays what it always was.
+fn bridge_lines(bridges: &Settings) -> Vec<String> {
+    if bridges.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec!["UseBridges 1".to_string()];
+    let mut programs: Vec<(&Path, Vec<&str>)> = Vec::new();
+    for (transport, path) in &bridges.helpers {
+        match programs.iter_mut().find(|(program, _)| program == path) {
+            Some((_, transports)) => transports.push(transport),
+            None => programs.push((path, vec![transport])),
+        }
+    }
+    for (path, transports) in programs {
+        lines.push(format!(
+            "ClientTransportPlugin {} exec {}",
+            transports.join(","),
+            path.display()
+        ));
+    }
+    for line in &bridges.lines {
+        lines.push(format!("Bridge {}", line.as_str()));
+    }
+    lines
 }
 
 /// The `torrc` text, byte for byte what the JavaScript supervisor wrote.
@@ -88,6 +118,7 @@ pub(crate) fn render_torrc(settings: &TorrcSettings<'_>) -> String {
     ));
     lines.push(format!("HiddenServiceMaxStreams {MAX_STREAMS}"));
     lines.push("HiddenServiceMaxStreamsCloseCircuit 1".to_string());
+    lines.extend(bridge_lines(settings.bridges));
     format!("{}\n", lines.join("\n"))
 }
 
@@ -184,7 +215,7 @@ pub(crate) async fn start(settings: &TorrcSettings<'_>, timeout: Duration) -> Re
         }
         () = tokio::time::sleep(timeout) => {
             tor.stop().await;
-            return Err("tor did not bootstrap within the timeout (outbound to the Tor network blocked?)".into());
+            return Err("tor did not bootstrap within the timeout (outbound to the Tor network blocked? a network that blocks Tor needs SHADENET_BRIDGES, see docs/HOME-NODE.md)".into());
         }
     }
     Ok(tor)
@@ -233,6 +264,7 @@ mod tests {
             pow: false,
             fleet_tally_port: None,
             log_level: "notice",
+            bridges: &Settings::default(),
         });
         assert_eq!(
             text,
@@ -257,11 +289,163 @@ HiddenServiceMaxStreamsCloseCircuit 1\n"
             pow: true,
             fleet_tally_port: Some(8444),
             log_level: "info",
+            bridges: &Settings::default(),
         });
         assert!(with_tally.contains(
             "HiddenServicePort 8444 127.0.0.1:8444\nHiddenServicePoWDefensesEnabled 1\n"
         ));
         assert!(with_tally.contains("Log info file /state/tor.log\n"));
+    }
+
+    const FP: &str = "0123456789ABCDEF0123456789ABCDEF01234567";
+
+    fn torrc_with(bridges: &Settings) -> String {
+        render_torrc(&TorrcSettings {
+            state_dir: Path::new("/state"),
+            hs_dir: Path::new("/state/hs-gateway"),
+            gateway_port: 8443,
+            socks_port: 9050,
+            pow: false,
+            fleet_tally_port: None,
+            log_level: "notice",
+            bridges,
+        })
+    }
+
+    fn knobs_with(pairs: &[(&str, &str)]) -> crate::knobs::Resolved {
+        let mut all = vec![("SHADENET_RECORD", "/tmp/record.json")];
+        all.extend_from_slice(pairs);
+        crate::knobs::resolve(
+            &|name| {
+                all.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| (*v).to_string())
+            },
+            &std::collections::BTreeMap::new(),
+        )
+    }
+
+    #[test]
+    fn shadenet_bridges_writes_use_bridges_the_lines_and_the_transport_plugins() {
+        let none = torrc_with(&Settings::default());
+        assert!(!none.contains("Bridge") && !none.contains("ClientTransportPlugin"));
+
+        let value = format!(
+            "Bridge 192.0.2.7:443 {FP}, obfs4 192.0.2.8:9001 {FP} cert=AbC+/d iat-mode=0,webtunnel [2001:db8::1]:443 {FP} url=https://example.com/p"
+        );
+        let resolved = knobs_with(&[("SHADENET_BRIDGES", &value)]);
+        assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
+        let lines = shadenet::bridges::parse_list(&resolved.knobs.bridges).unwrap();
+        let find = |name: &str| match name {
+            "obfs4proxy" => Some(std::path::PathBuf::from("/usr/bin/obfs4proxy")),
+            "webtunnel-client" => Some(std::path::PathBuf::from("/usr/bin/webtunnel-client")),
+            _ => None,
+        };
+        let settings = Settings::resolve_with(lines.clone(), None, &find, &|_| true).unwrap();
+        let text = torrc_with(&settings);
+        assert!(
+            text.starts_with(&none),
+            "the bridge lines follow the unchanged torrc"
+        );
+        assert_eq!(
+            &text[none.len()..],
+            format!(
+                "UseBridges 1\n\
+ClientTransportPlugin obfs4 exec /usr/bin/obfs4proxy\n\
+ClientTransportPlugin webtunnel exec /usr/bin/webtunnel-client\n\
+Bridge 192.0.2.7:443 {FP}\n\
+Bridge obfs4 192.0.2.8:9001 {FP} cert=AbC+/d iat-mode=0\n\
+Bridge webtunnel [2001:db8::1]:443 {FP} url=https://example.com/p\n"
+            )
+        );
+
+        // one helper program for both transports is one plugin line
+        let lyrebird = Settings::resolve_with(
+            lines.clone(),
+            Some(Path::new("/usr/bin/lyrebird")),
+            &|_| None,
+            &|_| true,
+        )
+        .unwrap();
+        assert!(torrc_with(&lyrebird)
+            .contains("\nClientTransportPlugin obfs4,webtunnel exec /usr/bin/lyrebird\n"));
+
+        // a plain bridge needs no plugin line
+        let plain =
+            Settings::resolve_with(lines[..1].to_vec(), None, &|_| None, &|_| false).unwrap();
+        assert_eq!(
+            &torrc_with(&plain)[none.len()..],
+            format!("UseBridges 1\nBridge 192.0.2.7:443 {FP}\n")
+        );
+
+        // a transport whose helper program is not installed is named, not written
+        let missing = Settings::resolve_with(lines, None, &|_| None, &|_| true).unwrap_err();
+        assert!(
+            missing.contains("the obfs4 transport needs obfs4proxy or lyrebird on PATH"),
+            "{missing}"
+        );
+    }
+
+    #[test]
+    fn malformed_and_newline_injected_bridge_lines_never_reach_the_torrc() {
+        for (value, needle) in [
+            (
+                format!("192.0.2.7:443 {FP}\nSocksPort 0.0.0.0:9050"),
+                "bridges: bridge line 1 contains a control character",
+            ),
+            (
+                format!("192.0.2.7:443 {FP}\r\nHiddenServiceDir /tmp/x"),
+                "bridges: bridge line 1 contains a control character",
+            ),
+            (
+                format!("192.0.2.7:443 {FP},bridge.example.com:443 {FP}"),
+                "bridges: bridge line 2 must start with",
+            ),
+            (
+                "192.0.2.7:443".to_string(),
+                "bridges: bridge line 1 needs the bridge's 40-hex fingerprint",
+            ),
+            (
+                format!("192.0.2.7:443 {FP} cert=x"),
+                "bridges: bridge line 1 has key=value arguments but names no transport",
+            ),
+        ] {
+            let resolved = knobs_with(&[("SHADENET_BRIDGES", &value)]);
+            let text = resolved.errors.join("\n");
+            assert!(text.contains(needle), "{value:?}: {text}");
+            assert!(!text.contains(FP), "the error repeats the line: {text}");
+            assert!(
+                resolved.knobs.bridge_settings().is_err(),
+                "{value:?} resolves to settings"
+            );
+        }
+        for (helper, needle) in [
+            ("obfs4proxy", "bridge_helper: bridge helper \"obfs4proxy\" must be an absolute path"),
+            (
+                "/usr/bin/obfs4proxy\nSocksPort 0.0.0.0:9050",
+                "bridge_helper: bridge helper path must not contain whitespace or control characters",
+            ),
+        ] {
+            let line = format!("obfs4 192.0.2.8:9001 {FP} cert=x");
+            let resolved = knobs_with(&[
+                ("SHADENET_BRIDGES", &line),
+                ("SHADENET_BRIDGE_HELPER", helper),
+            ]);
+            let text = resolved.errors.join("\n");
+            assert!(text.contains(needle), "{helper:?}: {text}");
+            assert!(resolved.knobs.bridge_settings().is_err());
+        }
+        let alone = knobs_with(&[("SHADENET_BRIDGE_HELPER", "/usr/bin/obfs4proxy")]);
+        assert!(alone
+            .errors
+            .join("\n")
+            .contains("bridge_helper: set without bridges"));
+        // the knob table never prints a bridge line
+        let line = format!("192.0.2.7:443 {FP}");
+        let shown = knobs_with(&[("SHADENET_BRIDGES", &line)]);
+        let rows = shown.knobs.display_rows();
+        let row = rows.iter().find(|(key, _)| *key == "bridges").unwrap();
+        assert_eq!(row.1, "1 line(s), not shown");
     }
 
     #[test]

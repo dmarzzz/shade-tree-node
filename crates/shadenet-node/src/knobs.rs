@@ -49,6 +49,8 @@ pub(crate) const KNOBS: &[Knob] = &[
     Knob { key: "operator", env: "SHADENET_OPERATOR", what: "operator address, with operator_sig instead of a key on the box", default: None },
     Knob { key: "operator_sig", env: "SHADENET_OPERATOR_SIG", what: "operator signature over operatorAuthMessage(onion, operator)", default: None },
     Knob { key: "pow", env: "SHADENET_POW", what: "onion proof-of-work defense (needs a Tor built with the pow module)", default: Some("false") },
+    Knob { key: "bridges", env: "SHADENET_BRIDGES", what: "Tor bridge lines for a network that blocks Tor, comma-separated (obfs4, webtunnel or plain; docs/HOME-NODE.md)", default: Some("") },
+    Knob { key: "bridge_helper", env: "SHADENET_BRIDGE_HELPER", what: "absolute path of the pluggable-transport program for the bridges (default: obfs4proxy, webtunnel-client or lyrebird on PATH)", default: None },
 ];
 
 /// `/state` when it exists on Linux (the image), else `./shadenet-node`.
@@ -84,9 +86,19 @@ pub(crate) struct Knobs {
     pub(crate) operator: Option<String>,
     pub(crate) operator_sig: Option<String>,
     pub(crate) pow: bool,
+    /// `SHADENET_BRIDGES` as given: bridge lines separated by commas.
+    pub(crate) bridges: String,
+    pub(crate) bridge_helper: Option<String>,
 }
 
 impl Knobs {
+    /// The bridge lines with the helper program of each transport they name. Empty without
+    /// `bridges`; an error names the malformed line or the helper that is not installed.
+    pub(crate) fn bridge_settings(&self) -> Result<shadenet::bridges::Settings, String> {
+        let lines = shadenet::bridges::parse_list(&self.bridges)?;
+        shadenet::bridges::Settings::resolve(lines, self.bridge_helper.as_deref().map(Path::new))
+    }
+
     pub(crate) fn hs_dir(&self) -> PathBuf {
         self.state.join("hs-gateway")
     }
@@ -137,6 +149,13 @@ impl Knobs {
             self.operator_sig.as_ref().map(|_| "…".to_string()),
         );
         push("pow", Some(self.pow.to_string()));
+        // a private bridge line is a secret between the operator and the bridge: count, never print
+        let bridge_count = shadenet::bridges::split_list(&self.bridges).len();
+        push(
+            "bridges",
+            (bridge_count > 0).then(|| format!("{bridge_count} line(s), not shown")),
+        );
+        push("bridge_helper", self.bridge_helper.clone());
         rows
     }
 }
@@ -474,6 +493,28 @@ pub(crate) fn resolve(
         get("pow").to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
     );
+    let bridges = get("bridges");
+    let bridge_helper = optional("bridge_helper");
+    match shadenet::bridges::parse_list(&bridges) {
+        Err(problem) => errors.push(format!("bridges: {problem}")),
+        Ok(lines) if lines.is_empty() && bridge_helper.is_some() => errors.push(
+            "bridge_helper: set without bridges; a helper only runs for a bridge line".into(),
+        ),
+        Ok(lines) => {
+            // the path's shape only; whether the program is installed is `check`'s and `run`'s
+            // question, asked on the machine that will run it
+            if let Some(helper) = &bridge_helper {
+                if let Err(problem) = shadenet::bridges::Settings::resolve_with(
+                    lines,
+                    Some(Path::new(helper)),
+                    &|_| None,
+                    &|_| true,
+                ) {
+                    errors.push(format!("bridge_helper: {problem}"));
+                }
+            }
+        }
+    }
     let state = optional("state").map_or_else(default_state_dir, PathBuf::from);
     Resolved {
         knobs: Knobs {
@@ -498,6 +539,8 @@ pub(crate) fn resolve(
             operator,
             operator_sig: operator_sig.map(|s| s.trim().to_string()),
             pow,
+            bridges,
+            bridge_helper,
         },
         sources,
         errors,

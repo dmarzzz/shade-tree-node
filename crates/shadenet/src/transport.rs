@@ -245,12 +245,72 @@ struct ArtiShared {
     timeout: Duration,
     successful_bootstraps: AtomicUsize,
     directories: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    bridges: crate::bridges::Settings,
+}
+
+/// Put the bridge lines and their transports' helper programs into an Arti configuration.
+#[cfg(feature = "bridges")]
+fn apply_bridges(
+    builder: &mut TorClientConfigBuilder,
+    settings: &crate::bridges::Settings,
+) -> Result<(), String> {
+    use arti_client::config::pt::TransportConfigBuilder;
+    use arti_client::config::{BoolOrAuto, BridgeConfigBuilder, CfgPath};
+
+    for (index, line) in settings.lines.iter().enumerate() {
+        // Arti's own parser has the last word; its error is not repeated because it quotes
+        // words of the line, and a private bridge line is a secret.
+        let bridge: BridgeConfigBuilder = line
+            .as_str()
+            .parse()
+            .map_err(|_| format!("bridge line {} is not one Arti accepts", index + 1))?;
+        builder.bridges().bridges().push(bridge);
+    }
+    // one managed transport per helper program, speaking every protocol it was resolved for
+    let mut programs: Vec<(&std::path::Path, Vec<&str>)> = Vec::new();
+    for (transport, path) in &settings.helpers {
+        match programs.iter_mut().find(|(program, _)| program == path) {
+            Some((_, protocols)) => protocols.push(transport),
+            None => programs.push((path, vec![transport])),
+        }
+    }
+    for (path, protocols) in programs {
+        let protocols = protocols
+            .into_iter()
+            .map(|name| {
+                name.parse()
+                    .map_err(|e| format!("bridge transport {name}: {e}"))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let mut transport = TransportConfigBuilder::default();
+        transport
+            .protocols(protocols)
+            .path(CfgPath::new_literal(path))
+            .run_on_startup(false);
+        builder.bridges().transports().push(transport);
+    }
+    // never fall back to a direct connection when the bridges do not answer
+    builder.bridges().enabled(BoolOrAuto::Explicit(true));
+    Ok(())
+}
+
+#[cfg(not(feature = "bridges"))]
+fn apply_bridges(
+    _builder: &mut TorClientConfigBuilder,
+    _settings: &crate::bridges::Settings,
+) -> Result<(), String> {
+    // fail closed: a client asked to use bridges must not dial the Tor network directly
+    Err(format!(
+        "bridge lines are configured but {}",
+        crate::bridges::FEATURE_HINT
+    ))
 }
 
 impl ArtiDialer {
     fn new(
         timeout: Duration,
         directories: Option<(std::path::PathBuf, std::path::PathBuf)>,
+        bridges: crate::bridges::Settings,
     ) -> Self {
         Self {
             shared: Arc::new(ArtiShared {
@@ -258,6 +318,7 @@ impl ArtiDialer {
                 timeout,
                 successful_bootstraps: AtomicUsize::new(0),
                 directories,
+                bridges,
             }),
             isolated: None,
             stream_isolation: None,
@@ -265,7 +326,7 @@ impl ArtiDialer {
     }
 
     fn config(&self) -> Result<TorClientConfig, String> {
-        match &self.shared.directories {
+        let mut builder = match &self.shared.directories {
             // Our own state and cache directories, so ShadeNet never shares guard or directory
             // state with another Arti on the same host.
             Some((state, cache)) => {
@@ -276,11 +337,13 @@ impl ArtiDialer {
                     make_private(dir);
                 }
                 TorClientConfigBuilder::from_directories(state, cache)
-                    .build()
-                    .map_err(|e| format!("arti config: {e}"))
             }
-            None => Ok(TorClientConfig::default()),
+            None => TorClientConfig::builder(),
+        };
+        if !self.shared.bridges.is_empty() {
+            apply_bridges(&mut builder, &self.shared.bridges)?;
         }
+        builder.build().map_err(|e| format!("arti config: {e}"))
     }
 
     async fn tor(&self) -> Result<&Arc<TorClient<PreferredRuntime>>, String> {
@@ -508,8 +571,26 @@ impl Client {
         max_parallel_proofs: usize,
         directories: Option<(std::path::PathBuf, std::path::PathBuf)>,
     ) -> Self {
+        Self::with_tor_settings(
+            tor_timeout,
+            ack_timeout,
+            max_parallel_proofs,
+            directories,
+            crate::bridges::Settings::default(),
+        )
+    }
+
+    /// Like [`Client::with_tor_directories`], reaching Tor through `bridges` when it is not
+    /// empty (#421). A build without the `bridges` feature refuses to bootstrap with them.
+    pub fn with_tor_settings(
+        tor_timeout: Duration,
+        ack_timeout: Duration,
+        max_parallel_proofs: usize,
+        directories: Option<(std::path::PathBuf, std::path::PathBuf)>,
+        bridges: crate::bridges::Settings,
+    ) -> Self {
         Self {
-            dialer: Arc::new(ArtiDialer::new(tor_timeout, directories)),
+            dialer: Arc::new(ArtiDialer::new(tor_timeout, directories, bridges)),
             prover: Arc::new(BlockingProver::new(max_parallel_proofs)),
             ack_timeout,
         }
@@ -908,6 +989,101 @@ mod tests {
         std::fs::remove_dir_all(root).ok();
     }
     use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    const BRIDGE: &str = "192.0.2.7:443 0123456789ABCDEF0123456789ABCDEF01234567";
+    const OBFS4: &str = "obfs4 192.0.2.8:9001 0123456789ABCDEF0123456789ABCDEF01234567 cert=YXJlIGZyZXF1ZW50bHkgZnVsbCBvZiBsaXR0bGUgbWVzc2FnZXMgeW91IGNhbiBmaW5kLg iat-mode=0";
+
+    fn dialer_with(lines: &[&str], helpers: &[(&str, &str)]) -> ArtiDialer {
+        let settings = crate::bridges::Settings {
+            lines: crate::bridges::parse_lines(lines).unwrap(),
+            helpers: helpers
+                .iter()
+                .map(|(transport, path)| ((*transport).to_string(), (*path).into()))
+                .collect(),
+        };
+        ArtiDialer::new(Duration::from_secs(1), None, settings)
+    }
+
+    #[test]
+    fn no_bridge_lines_leave_the_arti_config_alone() {
+        assert!(dialer_with(&[], &[]).config().is_ok());
+    }
+
+    #[cfg(not(feature = "bridges"))]
+    #[test]
+    fn bridge_lines_without_the_feature_never_reach_a_direct_bootstrap() {
+        let error = dialer_with(&[BRIDGE], &[]).config().unwrap_err();
+        assert!(error.contains("--features bridges"), "{error}");
+        assert!(!error.contains("192.0.2.7"), "{error}");
+        let error = dialer_with(&[OBFS4], &[("obfs4", "/usr/bin/obfs4proxy")])
+            .config()
+            .unwrap_err();
+        assert!(error.contains("--features bridges"), "{error}");
+    }
+
+    #[cfg(feature = "bridges")]
+    #[test]
+    fn bridge_lines_and_transport_helpers_reach_the_arti_config() {
+        use arti_client::config::BoolOrAuto;
+        use arti_client::config::BridgesConfigBuilder;
+
+        fn bridges_of(dialer: &ArtiDialer) -> BridgesConfigBuilder {
+            let mut builder = TorClientConfig::builder();
+            apply_bridges(&mut builder, &dialer.shared.bridges).unwrap();
+            builder.bridges().clone()
+        }
+
+        let plain = dialer_with(&[BRIDGE], &[]);
+        plain.config().expect("a plain bridge configures Arti");
+        let section = bridges_of(&plain);
+        // `enabled` is explicit, so Arti never falls back to a direct connection
+        let mut expected = BridgesConfigBuilder::default();
+        expected.enabled(BoolOrAuto::Explicit(true));
+        expected
+            .bridges()
+            .push(BRIDGE.parse().expect("Arti parses the line"));
+        assert_eq!(format!("{section:?}"), format!("{expected:?}"));
+        assert_eq!(section.opt_bridges().as_ref().map(Vec::len), Some(1));
+        assert_eq!(section.opt_transports().as_ref().map_or(0, Vec::len), 0);
+
+        // an obfs4 line with no helper is refused by Arti itself, not dialled directly
+        let error = dialer_with(&[OBFS4], &[]).config().unwrap_err();
+        assert!(error.contains("pluggable transport"), "{error}");
+
+        // one program for two transports becomes one managed transport
+        let webtunnel = "webtunnel 192.0.2.9:443 0123456789ABCDEF0123456789ABCDEF01234567 url=https://example.com/path";
+        let both = dialer_with(
+            &[BRIDGE, OBFS4, webtunnel],
+            &[
+                ("obfs4", "/usr/bin/lyrebird"),
+                ("webtunnel", "/usr/bin/lyrebird"),
+            ],
+        );
+        both.config()
+            .expect("obfs4 and webtunnel bridges configure Arti");
+        let section = bridges_of(&both);
+        assert_eq!(section.opt_bridges().as_ref().map(Vec::len), Some(3));
+        let transports = section.opt_transports().clone().unwrap_or_default();
+        assert_eq!(transports.len(), 1);
+        assert_eq!(
+            transports[0].get_protocols().len(),
+            2,
+            "one lyrebird speaks both"
+        );
+
+        let split = dialer_with(
+            &[OBFS4, webtunnel],
+            &[
+                ("obfs4", "/usr/bin/obfs4proxy"),
+                ("webtunnel", "/usr/bin/webtunnel-client"),
+            ],
+        );
+        split.config().expect("two helper programs configure Arti");
+        assert_eq!(
+            bridges_of(&split).opt_transports().as_ref().map(Vec::len),
+            Some(2)
+        );
+    }
 
     fn built(target: String) -> BuiltEnvelope {
         BuiltEnvelope {

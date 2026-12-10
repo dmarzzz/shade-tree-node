@@ -159,6 +159,8 @@ fn the_front_door_commands_behave_like_the_javascript_ones() {
         "SHADENET_BANDWIDTH",
         "SHADENET_DENY_FILE",
         "SHADENET_CANARY",
+        "SHADENET_BRIDGES",
+        "SHADENET_BRIDGE_HELPER",
     ] {
         assert!(help.out.contains(knob), "{knob} missing from help");
     }

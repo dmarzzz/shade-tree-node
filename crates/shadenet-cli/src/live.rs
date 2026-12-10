@@ -1824,6 +1824,34 @@ fn doctor(args: DoctorArgs, ctx: &Context) -> ExitCode {
                 config.cache_dir.as_deref(),
             ));
         }
+        // Tor bridges (#421): only reported when some are configured.
+        let bridges = match &config {
+            Ok(config) if config.bridges.is_empty() => None,
+            Ok(config) => Some(config.bridge_settings().map_err(|e| e.to_string())),
+            Err(e) if e.contains("bridge") => Some(Err(e.clone())),
+            Err(_) => None,
+        };
+        match bridges {
+            Some(Ok(settings)) => checks.push(Check::ok(
+                "tor bridges",
+                format!(
+                    "{} line(s){}",
+                    settings.lines.len(),
+                    settings
+                        .helpers
+                        .iter()
+                        .map(|(transport, path)| format!(", {transport} via {}", path.display()))
+                        .collect::<String>()
+                ),
+            )),
+            Some(Err(e)) => checks.push(Check::fail(
+                "tor bridges",
+                e,
+                "the configured Tor bridges cannot be used, and the client never falls back to a direct connection",
+                "bridges need a build with `--features bridges`, well-formed lines and, for obfs4 or webtunnel, the helper program on PATH or in SHADENET_BRIDGE_HELPER",
+            )),
+            None => {}
+        }
     }
 
     // Network checks.

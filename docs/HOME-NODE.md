@@ -126,6 +126,45 @@ echo '<onion>' >> ~/.config/shadenet/avoid-nodes   # on the laptop
 `SHADENET_AVOID_NODES` does the same for one session. Selection fails closed with
 `only-own-nodes` rather than exit through a listed node.
 
+## If your network blocks Tor
+
+Some ISPs, campuses and countries block connections to the public Tor relays. The node then
+stops at `tor did not bootstrap within the timeout`. Give it bridge lines, which you get from
+[bridges.torproject.org](https://bridges.torproject.org/) or from someone who runs a bridge for
+you:
+
+```bash
+-e SHADENET_BRIDGES='obfs4 192.0.2.8:9001 <fingerprint> cert=<cert> iat-mode=0,obfs4 192.0.2.9:443 <fingerprint> cert=<cert> iat-mode=0'
+```
+
+or `bridges = ["obfs4 ...", "obfs4 ..."]` in `node.toml`. Lines are separated by commas, with or
+without the leading `Bridge` word. Each one needs a numeric `address:port` and the bridge's
+40-character fingerprint; anything else is refused at start. The node writes `UseBridges 1`, one
+`Bridge` line each and the `ClientTransportPlugin` line for each transport into its Tor
+configuration, and Tor then reaches the network through the bridges only. `shadenet-node check`
+reports the line count and the helper program it found, never the lines themselves.
+
+Which kind of bridge suits a node:
+
+- **obfs4** is the default choice. The traffic looks like random bytes, the bridges are
+  long-lived servers with capacity to spare, and the image ships the helper (`obfs4proxy`).
+- **WebTunnel** makes the traffic look like HTTPS to an ordinary website and gets through where
+  obfs4 is fingerprinted. The image does not ship its helper: install `webtunnel-client` (or
+  `lyrebird`, which speaks both) in a derived image and it is found on PATH, or point
+  `SHADENET_BRIDGE_HELPER` at its absolute path.
+- **A private bridge** (one you or a friend run, never published) is the most reliable: nobody
+  else is on it, and it is on no blocklist. A plain line with no transport name works when the
+  network blocks only the published relay addresses, and needs no helper.
+- **Snowflake is not for a node.** Its proxies are volunteers' browser tabs that come and go
+  within minutes and offer little bandwidth each. A person browsing rides that out; a node is a
+  long-running onion service that carries other people's tunnels, so every proxy that leaves
+  cuts them, and the node would hold capacity that volunteers give for people who have no other
+  way out. The image has no Snowflake helper and the node names none.
+
+A bridge sees your IP address and that you speak Tor to it, as a guard relay would. A bridge line
+is close to a secret: anyone who has it can use the bridge and can get it blocked, so keep it out
+of shared logs and screenshots.
+
 ## Pausing and stopping
 
 - **Pause** without losing the onion: create the drain flag. The node announces `draining`,

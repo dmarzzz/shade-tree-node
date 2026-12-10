@@ -33,6 +33,7 @@
 
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+pub mod bridges;
 pub mod capability;
 pub mod config;
 pub mod dircache;
