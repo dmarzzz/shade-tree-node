@@ -4,6 +4,24 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### Dependencies: the arti crates move together to 0.49 (#410)
+
+- `arti-client` and `tor-rtcompat` 0.46 -> 0.49 and `fs-mistrust` 0.15 -> 0.16 in
+  `crates/shadenet/Cargo.toml`, in one change. `Cargo.lock` has one copy of each arti crate
+  (`cargo tree -d` lists no `tor-*`, `arti-*` or `fs-mistrust` duplicate). No ShadeNet source
+  changed: the calls it makes into arti compile unchanged.
+- 0.49 and not 0.47, because the arti bump was also meant to clear RUSTSEC-2026-0459
+  (`libsqlite3-sys`, bundled SQLite CVE-2026-119375). `tor-dirmgr` 0.47 and 0.48 require
+  `rusqlite` `<0.41`, which still bundles an affected SQLite; 0.49 is the first release that
+  accepts the patched line (`<0.43`). The lock moves `rusqlite` 0.39.0 -> 0.42.0 and
+  `libsqlite3-sys` 0.37.0 -> 0.40.0, and the ignore is gone from `deny.toml` and
+  `.cargo/audit.toml`.
+- `tor-llcrypto` 0.49 is on `curve25519-dalek` 5, so the 4.1.3 copy that arrived through arti
+  leaves the lock.
+- Dependabot groups `arti-*`, `tor-*` and `fs-mistrust` into one PR, so the next arti release
+  does not arrive as three PRs that cannot build alone.
+- `THIRD-PARTY-NOTICES.md`: `equix` 0.8.2 and `hashx` 0.10.1, both still LGPL-3.0-only.
+
 ### `shadenet init --dir <relative path>` writes a config that loads (#436)
 
 - `init` wrote the `--dir` value into `config.toml` as given, while the loader resolves relative
