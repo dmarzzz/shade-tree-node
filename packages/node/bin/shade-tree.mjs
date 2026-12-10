@@ -104,7 +104,7 @@ const COMMANDS = {
   proxy:             { script: "packages/node/client/shim.mjs",           help: "run the local HTTP-CONNECT proxy", long: true },
   client:            { script: "packages/node/client/shim.mjs",           help: "legacy alias for `proxy`", long: true },
   shim:              { script: "packages/node/client/shim.mjs",           help: "legacy alias for `proxy`", long: true },
-  doctor:            { script: "scripts/doctor.mjs",        help: "check the local setup (node, tor, keys, deps)" },
+  doctor:            { script: "scripts/doctor.mjs",        help: "check the local setup (node, tor, keys, deps) and the Ethereum RPC in use" },
   // backup/restore share one script (scripts/backup.mjs); `prepend` selects the mode. The
   // passphrase is passed only via SHADE_TREE_BACKUP_PASSPHRASE (never on argv), inherited into the child.
   backup:            { script: "scripts/backup.mjs", prepend: ["backup"],  help: "encrypt & back up secret key material (onion seeds + signer key): shade-tree-node backup <srcDir> <outFile> (SHADE_TREE_BACKUP_PASSPHRASE)" },
@@ -208,7 +208,7 @@ function nodeHelp(command = "node") {
 
 function elderHelp(command = "elder") {
   console.log(`shade-tree ${command}: run the Elder Tree (the bootnode), the live node directory behind an onion\n`);
-  console.log("usage: shade-tree-node elder [--port N] [--admission open|stake] [--stake-mode onchain|mock] [--gateway-registry 0x..] [--rpc-url URL]\n");
+  console.log("usage: shade-tree-node elder [--port N] [--admission open|stake] [--stake-mode onchain|mock] [--gateway-registry 0x..] [--rpc-url URL[,URL...]]\n");
   console.log("The Elder is the Rust `shadenet-elder` binary (ADR 0015): a build in this checkout, else the one on PATH.");
   console.log("Every flag becomes its SHADE_TREE_BOOTNODE_* variable (docs/CONFIG.md); federation, probing and the");
   console.log("incident webhook are environment-only knobs (docs/BOOTNODE.md).");

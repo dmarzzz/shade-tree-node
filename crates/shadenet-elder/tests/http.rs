@@ -712,3 +712,234 @@ fn the_incident_feed_is_signed_and_the_webhook_needs_its_token() {
     assert_eq!(disabled.status, 404);
     assert_eq!(disabled.json()["err"], "incidents-webhook-disabled");
 }
+
+/// A stub JSON-RPC endpoint that answers every `eth_call` with `true` and counts the requests.
+fn staked_rpc() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = std::sync::Arc::clone(&hits);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut raw = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                let n = match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                raw.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&raw);
+                if let Some(head_end) = text.find("\r\n\r\n") {
+                    let length: usize = text
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= head_end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let text = String::from_utf8_lossy(&raw);
+            let request: Value =
+                serde_json::from_str(text.split("\r\n\r\n").nth(1).unwrap_or("{}"))
+                    .unwrap_or(Value::Null);
+            let reply = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":\"0x{:064x}\"}}",
+                request["id"], 1
+            );
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    (url, hits)
+}
+
+/// A loopback URL nothing listens on: a dead RPC endpoint.
+fn dead_rpc() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    format!("http://{}", listener.local_addr().expect("addr"))
+}
+
+const REGISTRY: &str = "0x94eced0c1c7a8793a5c901c8c1995c8e7039a868";
+
+/// Issue #478 (MN1): the Elder takes its RPC as a failover list. With the first endpoint down,
+/// a staked operator's announce is still admitted through the second.
+#[test]
+fn the_stake_check_fails_over_from_a_dead_rpc_to_the_next_in_the_list() {
+    let vectors: Value =
+        serde_json::from_str(include_str!("../../../testdata/vectors.json")).expect("vectors");
+    let operator = vectors["operatorAnnounce"]["operator"]
+        .as_str()
+        .expect("operator")
+        .to_ascii_lowercase();
+    let operator_sig = vectors["operatorAnnounce"]["operatorSig"]
+        .as_str()
+        .expect("operatorSig");
+    // the pinned operator signature authorizes the vector onion, whose seed is 0x22 repeated
+    let node = Node::new(0x22);
+    assert_eq!(node.onion, vectors["onion"].as_str().expect("onion"));
+
+    let (healthy, hits) = staked_rpc();
+    let list = format!("{}, {healthy}", dead_rpc());
+    let elder = Elder::spawn(&[
+        ("SHADE_TREE_BOOTNODE_ADMISSION", "stake"),
+        ("SHADE_TREE_GATEWAY_REGISTRY", REGISTRY),
+        ("SHADE_TREE_RPC_URL", &list),
+    ]);
+    let announce = node.announce(100, "s1");
+    let staked = format!(
+        "{},\"operator\":\"{operator}\",\"operatorSig\":\"{operator_sig}\"}}",
+        announce.strip_suffix('}').expect("a JSON object")
+    );
+    let accepted = elder.post("/announce", &staked);
+    assert_eq!(
+        accepted.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&accepted.body)
+    );
+    assert_eq!(accepted.json()["staked"], true);
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "the healthy endpoint answered the one stake read"
+    );
+}
+
+/// The list comes from `--rpc-url` (repeatable or comma-separated), else the environment under
+/// either prefix, else the record named by `SHADENET_NETWORK`; `check` prints which.
+#[test]
+fn the_rpc_list_comes_from_the_flag_the_environment_or_the_record() {
+    let dir = std::env::temp_dir().join(format!("shadenet-elder-rpc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let run = |args: &[&str], env: &[(&str, &str)]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_shadenet-elder"))
+            .args(args)
+            .env("SHADENET_STATE", &dir)
+            .env("SHADE_TREE_BOOTNODE_PORT", "0")
+            .env("SHADE_TREE_GATEWAY_REGISTRY", REGISTRY)
+            .envs(env.iter().copied())
+            .output()
+            .expect("run");
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).to_string(),
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        )
+    };
+    let stake_row = |text: &str| -> String {
+        text.lines()
+            .find(|l| l.starts_with("stake"))
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    // the environment, under either prefix: a comma list, API-key paths never printed
+    for name in ["SHADE_TREE_RPC_URL", "SHADENET_RPC_URL"] {
+        let (code, out, err) = run(
+            &["check"],
+            &[(
+                name,
+                "https://own.example/v1/secret-key , https://fallback.example",
+            )],
+        );
+        assert_eq!(code, Some(0), "{out}{err}");
+        assert!(
+            stake_row(&out).ends_with(&format!(
+                "onchain {REGISTRY} via https://own.example,https://fallback.example (2 endpoints from SHADE_TREE_RPC_URL)"
+            )),
+            "{name}: {out}"
+        );
+        assert!(!out.contains("secret-key"), "{out}");
+    }
+
+    // the flag wins over the environment, repeated or comma-separated
+    let (code, out, err) = run(
+        &[
+            "check",
+            "--rpc-url",
+            "http://127.0.0.1:8545",
+            "--rpc-url",
+            "https://b.example,https://c.example",
+        ],
+        &[("SHADE_TREE_RPC_URL", "https://env.example")],
+    );
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(
+        stake_row(&out).ends_with(
+            "via http://127.0.0.1:8545,https://b.example,https://c.example (3 endpoints from --rpc-url)"
+        ),
+        "{out}"
+    );
+
+    // nothing set: the record's failover list, when a record is named
+    let mut record: Value =
+        serde_json::from_str(include_str!("../../../network/sepolia/deployment.json"))
+            .expect("record");
+    record["admission"]["roots"]["staked"]["rpcUrl"] = Value::String("https://one.example".into());
+    record["admission"]["roots"]["staked"]["rpcUrls"] =
+        serde_json::json!(["https://one.example", "https://two.example"]);
+    let record_path = dir.join("deployment.json");
+    std::fs::write(&record_path, record.to_string()).expect("write record");
+    let (code, out, err) = run(
+        &["check"],
+        &[(
+            "SHADENET_NETWORK",
+            record_path.to_str().expect("utf-8 path"),
+        )],
+    );
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(
+        stake_row(&out).ends_with(
+            "via https://one.example,https://two.example (2 endpoints from record sepolia)"
+        ),
+        "{out}"
+    );
+    // an explicit list still wins over the record
+    let (_, out, _) = run(
+        &["check"],
+        &[
+            (
+                "SHADENET_NETWORK",
+                record_path.to_str().expect("utf-8 path"),
+            ),
+            ("SHADENET_RPC_URL", "http://127.0.0.1:8545"),
+        ],
+    );
+    assert!(
+        stake_row(&out).ends_with("via http://127.0.0.1:8545 (1 endpoint from SHADE_TREE_RPC_URL)"),
+        "{out}"
+    );
+    // no list and no record: the loopback default, as before
+    let (_, out, _) = run(&["check"], &[]);
+    assert!(
+        stake_row(&out).ends_with("via http://127.0.0.1:8545 (1 endpoint, the default)"),
+        "{out}"
+    );
+
+    // an entry that is not an http(s) URL is a config error that never echoes the entry
+    let (code, _, err) = run(
+        &["check"],
+        &[("SHADE_TREE_RPC_URL", "https://ok.example,ftp://secret-key")],
+    );
+    assert_eq!(code, Some(2), "{err}");
+    assert!(
+        err.contains("SHADE_TREE_RPC_URL: entry 2 is not an http(s) URL")
+            && !err.contains("secret-key"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

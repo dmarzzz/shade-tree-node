@@ -37,6 +37,11 @@ impl Mode {
     }
 }
 
+/// The storage key of `currentRoot`, as `eth_getProof` and `eth_getStorageAt` take it.
+pub(crate) fn root_slot_hex() -> String {
+    format!("0x{ROOT_SLOT:064x}")
+}
+
 /// A local Helios verifying JSON-RPC: its headers chain to a sync-committee-verified payload.
 pub(crate) struct Anchor {
     helios: Rpc,
@@ -193,7 +198,7 @@ impl Light {
         contract: &str,
         tag: &str,
     ) -> Result<Read, rpc::Error> {
-        let slot_hex = format!("0x{ROOT_SLOT:064x}");
+        let slot_hex = root_slot_hex();
         let (state_root, block) = match &self.anchor {
             Some(anchor) => {
                 let (state_root, number) = anchor.trusted_state_root(rpc, tag).await?;

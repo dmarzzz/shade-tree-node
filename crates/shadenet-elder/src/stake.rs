@@ -1,5 +1,6 @@
 //! The stake verifier (`packages/node/lib/gateway-registry.mjs`): is this operator address
-//! staked in `GatewayRegistry` right now? On chain through `eth_call isStaked(address)` at
+//! staked in `GatewayRegistry` right now? On chain through `eth_call isStaked(address)`, over
+//! the configured RPC list with failover to the next endpoint when one is down, at
 //! `latest` or at head minus the configured confirmations, with a short cache so a heartbeat
 //! storm is cheap; or the chainless mock for development.
 
@@ -38,12 +39,13 @@ impl Verifier {
         Ok(match source {
             StakeSource::Onchain {
                 registry,
-                rpc_url,
+                rpc_urls,
                 confirmations,
                 cache,
+                ..
             } => Self::Onchain(Onchain {
                 rpc: Rpc::new(
-                    vec![rpc_url.clone()],
+                    rpc_urls.clone(),
                     RPC_TIMEOUT,
                     rpc::DEFAULT_RETRIES,
                     Some(metrics),
@@ -189,7 +191,8 @@ mod tests {
         let verifier = Verifier::new(
             &StakeSource::Onchain {
                 registry: "0x94eced0c1c7a8793a5c901c8c1995c8e7039a868".into(),
-                rpc_url: format!("http://{addr}"),
+                rpc_urls: vec![format!("http://{addr}")],
+                rpc_source: "the default".into(),
                 confirmations: 0,
                 cache: Duration::from_secs(60),
             },

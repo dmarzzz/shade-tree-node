@@ -6,6 +6,8 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -57,10 +59,13 @@ fn cli(state: &Path, args: &[&str], env: &[(&str, &str)]) -> Run {
     }
 }
 
-/// A stub Sepolia RPC: chain id 11155111, a fixed head.
-fn stub_rpc() -> String {
+/// A stub JSON-RPC server: `answer` maps a method to the reply member (`"result":...` or
+/// `"error":...`), and every request is counted.
+fn stub(answer: fn(&str) -> String) -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&hits);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let mut stream = stream;
@@ -87,17 +92,14 @@ fn stub_rpc() -> String {
                     }
                 }
             }
+            seen.fetch_add(1, Ordering::Relaxed);
             let text = String::from_utf8_lossy(&raw);
             let body = text.split("\r\n\r\n").nth(1).unwrap_or("{}");
             let request: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-            let result = match request["method"].as_str() {
-                Some("eth_chainId") => "0xaa36a7",
-                Some("eth_blockNumber") => "0xb44f00",
-                _ => "null",
-            };
             let reply = format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":\"{result}\"}}",
-                request["id"]
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},{}}}",
+                request["id"],
+                answer(request["method"].as_str().unwrap_or(""))
             );
             let _ = stream.write_all(
                 format!(
@@ -108,7 +110,29 @@ fn stub_rpc() -> String {
             );
         }
     });
-    format!("http://127.0.0.1:{port}")
+    (format!("http://127.0.0.1:{port}"), hits)
+}
+
+/// An operator's own Sepolia node: chain id 11155111, a fixed head, the `finalized` tag and
+/// `eth_getProof` at that block.
+fn own_node(method: &str) -> String {
+    match method {
+        "eth_chainId" => "\"result\":\"0xaa36a7\"".into(),
+        "eth_blockNumber" => "\"result\":\"0xb44f00\"".into(),
+        "eth_getBlockByNumber" => "\"result\":{\"number\":\"0xb44ec0\"}".into(),
+        "eth_getProof" => "\"result\":{\"accountProof\":[],\"storageProof\":[]}".into(),
+        _ => "\"result\":null".into(),
+    }
+}
+
+/// A public pool: no `finalized` block, and proofs only near the head.
+fn shallow_node(method: &str) -> String {
+    match method {
+        "eth_chainId" => "\"result\":\"0xaa36a7\"".into(),
+        "eth_blockNumber" => "\"result\":\"0xb44f00\"".into(),
+        "eth_getBlockByNumber" => "\"result\":{\"number\":\"0xb44ec0\"}".into(),
+        _ => "\"error\":{\"code\":-32000,\"message\":\"distance to target block exceeds maximum proof window\"}".into(),
+    }
 }
 
 fn findings_text(report: &Value) -> String {
@@ -131,7 +155,7 @@ fn findings_text(report: &Value) -> String {
 fn the_front_door_commands_behave_like_the_javascript_ones() {
     let work = work();
     let state = &work.state;
-    let rpc_url = stub_rpc();
+    let rpc_url = stub(own_node).0;
     let staging: Value = serde_json::from_str(STAGING).unwrap();
     let production: Value = serde_json::from_str(PRODUCTION).unwrap();
     let mut record = staging.clone();
@@ -399,4 +423,141 @@ fn the_front_door_commands_behave_like_the_javascript_ones() {
     let unknown = cli(state, &["frobnicate"], &[]);
     assert_eq!(unknown.code, 2);
     assert!(unknown.err.contains("SHADENET_RECORD"), "{}", unknown.err);
+}
+
+/// Issue #478 (MN1): an operator who points the node at their own Ethereum node must have
+/// `check` test that endpoint, since it is the one the node will read through. The record's
+/// public list is not in use then and is never dialed.
+#[test]
+fn check_probes_the_rpc_in_use_not_the_records_list() {
+    let dir = std::env::temp_dir().join(format!("shadenet-check-rpc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = dir.join("state");
+    let (record_rpc, record_hits) = stub(own_node);
+    let (own_rpc, own_hits) = stub(own_node);
+    let mut record: Value = serde_json::from_str(STAGING).unwrap();
+    record["admission"]["roots"]["staked"]["rpcUrls"] = serde_json::json!([record_rpc]);
+    record["admission"]["roots"]["staked"]["rpcUrl"] = Value::String(record_rpc.clone());
+    let record_path = dir.join("record.json");
+    std::fs::write(&record_path, record.to_string()).unwrap();
+    let record_arg = record_path.display().to_string();
+    let check = |env: &[(&str, &str)]| -> (Value, String) {
+        let mut all = vec![("SHADENET_RECORD", record_arg.as_str())];
+        all.extend_from_slice(env);
+        let run = cli(&state, &["check", "--json"], &all);
+        let report: Value = serde_json::from_str(&run.out)
+            .unwrap_or_else(|e| panic!("{e}: {} / {}", run.out, run.err));
+        let text = findings_text(&report);
+        (report, text)
+    };
+
+    // either spelling of the override: only the operator's endpoint is dialed and reported
+    for name in ["SHADENET_RPC_URL", "SHADE_TREE_RPC_URL"] {
+        record_hits.store(0, Ordering::Relaxed);
+        own_hits.store(0, Ordering::Relaxed);
+        let (report, text) = check(&[(name, &own_rpc)]);
+        assert_eq!(
+            record_hits.load(Ordering::Relaxed),
+            0,
+            "{name}: the record's RPC is not in use and must not be dialed\n{text}"
+        );
+        assert!(own_hits.load(Ordering::Relaxed) > 0, "{name}: {text}");
+        assert!(
+            text.contains(&format!(
+                "ok rpc {own_rpc}: chain 11155111, head 11816704, finalized 11816640"
+            )),
+            "{name}: {text}"
+        );
+        assert!(
+            text.contains(&format!("ok rpc: 1 endpoint from {name} ")),
+            "{name}: {text}"
+        );
+        assert!(!text.contains(&record_rpc), "{name}: {text}");
+        assert_eq!(report["env"][name], own_rpc);
+    }
+
+    // no override: the record's list is what the node uses, so it is what check probes
+    record_hits.store(0, Ordering::Relaxed);
+    let (_, text) = check(&[]);
+    assert!(
+        text.contains(&format!(
+            "ok rpc {record_rpc}: chain 11155111, head 11816704, finalized 11816640"
+        )),
+        "{text}"
+    );
+    assert!(record_hits.load(Ordering::Relaxed) > 0);
+
+    // a list is probed entry by entry, in the order the node fails over
+    let down = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port())
+    };
+    record_hits.store(0, Ordering::Relaxed);
+    let list = format!("{down}, {own_rpc}");
+    let (report, text) = check(&[("SHADENET_RPC_URL", &list)]);
+    assert!(text.contains(&format!("warn rpc {down}: ")), "{text}");
+    assert!(text.contains(&format!("ok rpc {own_rpc}: chain")), "{text}");
+    assert!(
+        text.contains("ok rpc: 2 endpoints from SHADENET_RPC_URL "),
+        "{text}"
+    );
+    assert!(!text.contains("fail no usable RPC"), "{text}");
+    assert_eq!(report["env"]["SHADENET_RPC_URL"], list);
+
+    // the operator's endpoint down is a FAIL even while the record's public list answers
+    let (report, text) = check(&[("SHADENET_RPC_URL", &down)]);
+    assert!(
+        text.contains("fail no usable RPC in SHADENET_RPC_URL"),
+        "{text}"
+    );
+    assert_eq!(report["ok"], false);
+    assert_eq!(record_hits.load(Ordering::Relaxed), 0, "{text}");
+
+    // the light root provider needs eth_getProof at the finalized block
+    let (_, text) = check(&[
+        ("SHADENET_RPC_URL", &own_rpc),
+        ("SHADE_TREE_ROOT_PROVIDER", "light"),
+    ]);
+    assert!(
+        text.contains(&format!(
+            "ok rpc {own_rpc}: serves eth_getProof at finalized block 11816640"
+        )),
+        "{text}"
+    );
+    let (shallow, _) = stub(shallow_node);
+    let (_, text) = check(&[
+        ("SHADENET_RPC_URL", &shallow),
+        ("SHADE_TREE_ROOT_PROVIDER", "light"),
+    ]);
+    assert!(
+        text.contains(&format!(
+            "warn rpc {shallow}: no eth_getProof at finalized block 11816640"
+        )) && text.contains("maximum proof window")
+            && text.contains("fail no usable RPC in SHADENET_RPC_URL"),
+        "{text}"
+    );
+    // a node that reads head minus N never asks for the finalized tag
+    let (no_finalized, _) = stub(|method| match method {
+        "eth_chainId" => "\"result\":\"0xaa36a7\"".into(),
+        "eth_blockNumber" => "\"result\":\"0xb44f00\"".into(),
+        _ => "\"result\":null".into(),
+    });
+    let (_, text) = check(&[("SHADENET_RPC_URL", &no_finalized)]);
+    assert!(
+        text.contains(&format!("warn rpc {no_finalized}: no `finalized` block"))
+            && text.contains("fail no usable RPC in SHADENET_RPC_URL"),
+        "{text}"
+    );
+    let (_, text) = check(&[
+        ("SHADENET_RPC_URL", &no_finalized),
+        ("SHADE_TREE_CONFIRMATIONS", "6"),
+    ]);
+    assert!(
+        text.contains(&format!(
+            "ok rpc {no_finalized}: chain 11155111, head 11816704"
+        )) && !text.contains("finalized"),
+        "{text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

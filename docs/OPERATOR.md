@@ -775,7 +775,7 @@ Full surface: [CONFIG.md](CONFIG.md). The knobs an operator actually changes:
 | `SHADE_TREE_SLOT_STATE_DIR` | (none) | Proxy/SDK/Rust client state root for atomic RLN slot allocation. Defaults to the OS user-state directory and is namespaced by public member leaf. Empty/`off` is rejected; state corruption, unavailability, or a stale lock fails closed. |
 | `SHADE_TREE_TIERS` | (none) | Reputation-tier limits this gateway knows, e.g. `8,32` (T-FEAT-8). Only used to name the right leaf when slashing an over-spender (`resolveSlashLeaf`); proofs carry no tier. Default = `SHADE_TREE_SLOTS`. See "Reputation tiers" below. |
 | `SHADE_TREE_EPOCH_SECONDS` | `--epoch-seconds` | Epoch length (default 120). Must match client and gateway. |
-| `SHADE_TREE_RPC_URL` | `--rpc-url` | JSON-RPC endpoint for all on-chain reads/writes. For `SHADE_TREE_ROOT_PROVIDER=light` it must serve `eth_getProof` at the finalized block (own node / archive-capable provider; public RPCs' proof windows are ~32 blocks, shorter than finality). |
+| `SHADE_TREE_RPC_URL` | `--rpc-url` | JSON-RPC endpoint for all on-chain reads/writes; a comma-separated list (at most five) is tried in order. Set it (or `SHADENET_RPC_URL`) to use your own Ethereum node instead of the record's public list. For `SHADE_TREE_ROOT_PROVIDER=light` it must serve `eth_getProof` at the finalized block (own node / archive-capable provider; public RPCs' proof windows are ~32 blocks, shorter than finality). See "Use your own Ethereum node" below. |
 | `SHADE_TREE_ROOT_PROVIDER` | `--root-provider` | `node` (trusted node, event reconstruction; default) or `light` (EIP-1186 storage proof of the on-chain `currentRoot`). |
 | `SHADE_TREE_HELIOS_RPC_URL` | (none) | `light` only: local Helios verifying RPC (`http://127.0.0.1:8546` from `bootstrap.sh SHADE_TREE_HELIOS=1`). Set ⇒ the proof's block `stateRoot` is sync-committee verified and the RPC cannot lie about the root (only withhold); startup logs `stateRootSource: helios (sync-committee verified)`. Unset ⇒ `stateRootSource: rpc header (TRUSTED, …)`. See "Anchor the admission root to the sync committee" below and `docs/LIGHT-CLIENT.md`. |
 | `SHADE_TREE_HELIOS_CHAIN_ID` | (none) | Decimal chain id Helios must report; unset = must equal the RPC's `eth_chainId`. Mismatch ⇒ refuses to start reading roots. |
@@ -805,6 +805,69 @@ Full surface: [CONFIG.md](CONFIG.md). The knobs an operator actually changes:
 | `SHADE_TREE_MAX_CONNS` / `SHADE_TREE_MAX_CONNS_PER_NULLIFIER` | (none) | Gateway concurrent-connection caps: total (default 1024) and per nullifier (default 8). `0` = unlimited. |
 | `SHADE_TREE_BOOTNODE_ANNOUNCE_RATE` / `SHADE_TREE_BOOTNODE_ANNOUNCE_BURST` | (none) | Bootnode GLOBAL announce token bucket (default 66.7/s, burst 1000 — sized from `SHADE_TREE_BOOTNODE_MAX_ENTRIES` and `SHADE_TREE_BOOTNODE_HEARTBEAT`; `docs/BOOTNODE.md`). |
 | `SHADE_TREE_BOOTNODE_HEADERS_TIMEOUT_MS` / `_REQUEST_TIMEOUT_MS` / `_KEEPALIVE_TIMEOUT_MS` / `_MAX_HEADER_BYTES` | (none) | Bootnode HTTP slow-client limits (defaults 10 s / 30 s / 5 s / 8 KiB). |
+
+### Use your own Ethereum node
+
+The deployment record lists public RPC endpoints (`admission.roots.staked.rpcUrls`) so a node
+starts with no setup. Those endpoints see every read the node makes and can rate-limit or drop
+history. To read through an execution client you run, name it yourself; your list then replaces
+the record's list and the record's endpoints are not contacted:
+
+```bash
+SHADENET_RPC_URL=http://127.0.0.1:8545 shadenet-node check     # then the same variable for `run`
+SHADENET_RPC_URL=http://127.0.0.1:8545,https://<fallback> shadenet-node run
+```
+
+`SHADE_TREE_RPC_URL` is the same setting under the older prefix. The value is one URL or a
+comma-separated list of at most five, tried in order: a transport failure, a timeout or a
+retryable JSON-RPC error moves to the next entry, and the endpoint that last answered is tried
+first on the next request.
+
+What the endpoint must serve, by who reads it:
+
+| Reader | Calls | Requirement |
+|---|---|---|
+| Node, `SHADE_TREE_ROOT_PROVIDER=node` (default) | `eth_getBlockByNumber("finalized")`, `eth_getLogs` over `[deployBlock, finalized]`, `eth_call` (`nextIndex()`, `activeCount()`) at the finalized block number | The `finalized` block tag (a post-Merge execution client with a synced consensus client). Complete log history for the set contract from its deploy block (`admission.roots.staked.deployBlock` in the record) to the finalized block. Contract state at the finalized block. |
+| Node, `SHADE_TREE_ROOT_PROVIDER=light` | `eth_getBlockByNumber("finalized")`, `eth_getProof(set, [root slot], <finalized block number>)` | The `finalized` block tag and `eth_getProof` at the finalized block. Finalized is at least two epochs (64 slots) behind the head, so an endpoint that serves proofs only for the most recent blocks fails here. No log history is needed. With `SHADE_TREE_LIGHT_MODE=storageat` the read is `eth_getStorageAt` at that block instead. |
+| Node with `SHADE_TREE_SLASH_KEY` set | `eth_chainId`, `eth_call`, `eth_estimateGas`, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_getTransactionCount`, `eth_sendRawTransaction`, `eth_getTransactionReceipt` | An endpoint that accepts transactions. |
+| Elder Tree, stake admission | `eth_call` `isStaked(address)` at `latest` (with `SHADE_TREE_CONFIRMATIONS=N`, at head minus N after `eth_getBlockByNumber("latest")`) | Current state only: no `finalized` tag, no log history, no proofs. |
+
+Notes on the requirements:
+
+- **`finalized` tag.** With `SHADE_TREE_CONFIRMATIONS=0` (the default) the node reads the member
+  set at `finalized`. An endpoint that answers `null` or an error for that tag cannot serve the
+  node. `SHADE_TREE_CONFIRMATIONS=N` makes the node read head minus N instead and never ask for
+  the tag.
+- **Log history from the deploy block.** The `node` provider rebuilds the member tree from every
+  event of the set since its deploy block. The first read scans the whole range in
+  `SHADE_TREE_LOGS_CHUNK`-block pages; later finalized reads fetch only the new blocks. An
+  execution client that prunes logs or receipts older than the deploy block returns too few
+  events. The node detects this by comparing the replayed tree with the contract's `nextIndex()`
+  and `activeCount()` and refuses the read with `incomplete member log ... (the RPC dropped
+  logs)` instead of building a wrong tree. Keep log and receipt history back to the deploy block
+  on your node.
+- **`eth_getProof` at finalized.** The `light` provider proves the `currentRoot` storage slot
+  against the finalized block's `stateRoot`. The proof is requested by block number, so the
+  client must be able to produce a storage proof for a block about 64 to 100 blocks behind the
+  head. `docs/LIGHT-CLIENT.md` has the trust model and the Helios anchor.
+
+`shadenet-node check` tests the endpoints that are in use. When `SHADENET_RPC_URL` or
+`SHADE_TREE_RPC_URL` is set it prints `rpc: N endpoint(s) from <variable> (the record's list is
+not used)` and probes only those: `eth_chainId` against the record's chain, `eth_blockNumber`,
+the `finalized` block (skipped when `SHADE_TREE_CONFIRMATIONS` is above 0) and, for the `light`
+provider in its default `proof` mode, `eth_getProof` at that block. An endpoint that fails a
+probe is a `warn` line while another entry passes; `no usable RPC in <source>` is a `FAIL`.
+Overridden URLs are printed by origin only, since a path can hold an API key. `check` does not
+replay the log history: `shadenet doctor --rpc` with `SHADENET_RPC_URL` set does, and reports a
+pruned backend as partial history. `shade-tree-node doctor` (`scripts/doctor.mjs`) runs the same
+chain, head, `finalized` and `eth_getProof` probes against `--rpc-url`, else `SHADENET_RPC_URL` /
+`SHADE_TREE_RPC_URL`, else the list of the record that `SHADENET_NETWORK` names.
+
+The Elder Tree takes the same list for its stake check: `shadenet-elder run --rpc-url <url>`
+(repeatable or comma-separated), else `SHADENET_RPC_URL` / `SHADE_TREE_RPC_URL`, else the
+`rpcUrls` of the record that `SHADENET_NETWORK` names (a bundled name or a `deployment.json`
+path), else `http://127.0.0.1:8545`. `shadenet-elder check` prints the origins and where the
+list came from.
 
 ### Public RPC log-range caps (eth_getLogs)
 

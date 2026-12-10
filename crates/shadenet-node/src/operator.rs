@@ -11,11 +11,12 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use shadenet_service::torhttp::{self, Request, Socks};
-use shadenet_service::{clock, onion};
+use shadenet_service::{clock, onion, rpc};
 
 use crate::config::{self, Config};
 use crate::error::Error;
 use crate::knobs::{self, Knobs, GATEWAY_PORT, TOR_SOCKS_PORT};
+use crate::light;
 use crate::receipt::Signer;
 use crate::record::{self, Record};
 use crate::status;
@@ -130,7 +131,7 @@ pub(crate) fn register_own_node(onion: &str) -> Result<Option<PathBuf>, String> 
     Ok(Some(file))
 }
 
-fn rpc_call(url: &str, method: &str) -> Result<Value, String> {
+fn rpc_call(url: &str, method: &str, params: Value) -> Result<Value, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(RPC_TIMEOUT)
         .build()
@@ -139,7 +140,7 @@ fn rpc_call(url: &str, method: &str) -> Result<Value, String> {
     for attempt in 0..3_u64 {
         let outcome = client
             .post(url)
-            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": []}))
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
             .send()
             .map_err(|e| e.to_string())
             .and_then(|response| {
@@ -202,6 +203,134 @@ fn short(text: &str) -> String {
     text.chars().take(7).collect()
 }
 
+/// A derived setting the way the node reads it: `SHADENET_<name>`, else `SHADE_TREE_<name>`.
+fn setting<'a>(env: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
+    env.get(&format!("SHADENET_{name}"))
+        .or_else(|| env.get(&format!("SHADE_TREE_{name}")))
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+}
+
+/// The RPC endpoints the node will read through, in failover order, and where the list comes
+/// from: the operator's own `SHADENET_RPC_URL` / `SHADE_TREE_RPC_URL`, else the record.
+fn rpcs_in_use(
+    env: &BTreeMap<String, String>,
+    explicit: &BTreeMap<String, String>,
+) -> (Vec<String>, &'static str) {
+    let urls = setting(env, "RPC_URL")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string)
+        .take(rpc::MAX_URLS)
+        .collect();
+    let set = |name: &str| explicit.get(name).is_some_and(|v| !v.trim().is_empty());
+    let source = if set("SHADENET_RPC_URL") {
+        "SHADENET_RPC_URL"
+    } else if set("SHADE_TREE_RPC_URL") {
+        "SHADE_TREE_RPC_URL"
+    } else {
+        "the record"
+    };
+    (urls, source)
+}
+
+/// What the node asks of one endpoint, probed the way the node will use it: the chain, the
+/// head, the block tag it reads at and, for the light root provider, a storage proof there.
+/// Returns whether the node can read the member set through this endpoint.
+fn probe_rpc(
+    url: &str,
+    shown: &str,
+    record: &Record,
+    env: &BTreeMap<String, String>,
+    findings: &mut Findings,
+) -> bool {
+    let (chain, head) = match rpc_call(url, "eth_chainId", json!([]))
+        .and_then(|chain| rpc_call(url, "eth_blockNumber", json!([])).map(|head| (chain, head)))
+    {
+        Ok(answers) => answers,
+        Err(e) => {
+            findings.warn(format!(
+                "rpc {shown}: {e} (the node fails over to the next one)"
+            ));
+            return false;
+        }
+    };
+    let chain = hex_to_u64(&chain).unwrap_or(0);
+    let head = hex_to_u64(&head).unwrap_or(0);
+    if let Some(expected) = record.chain_id.filter(|expected| *expected != chain) {
+        findings.fail(format!(
+            "rpc {shown}: chain {chain}, record expects {expected}"
+        ));
+        return false;
+    }
+    let confirmations: u64 = setting(env, "CONFIRMATIONS")
+        .and_then(|raw| raw.parse().ok())
+        .unwrap_or(0);
+    // The node reads at `finalized` unless SHADE_TREE_CONFIRMATIONS moves it to head minus N.
+    let (block, tag) = if confirmations == 0 {
+        match rpc_call(url, "eth_getBlockByNumber", json!(["finalized", false])) {
+            Ok(found) => match hex_to_u64(&found["number"]) {
+                Some(number) => (number, format!("finalized block {number}")),
+                None => {
+                    findings.warn(format!(
+                        "rpc {shown}: no `finalized` block (the node reads the member set at the finalized tag; use an endpoint that serves it)"
+                    ));
+                    return false;
+                }
+            },
+            Err(e) => {
+                findings.warn(format!(
+                    "rpc {shown}: no `finalized` block: {e} (the node reads the member set at the finalized tag)"
+                ));
+                return false;
+            }
+        }
+    } else {
+        let block = head.saturating_sub(confirmations);
+        (block, format!("block {block} (head - {confirmations})"))
+    };
+    if confirmations == 0 {
+        findings.ok(format!(
+            "rpc {shown}: chain {chain}, head {head}, finalized {block}"
+        ));
+    } else {
+        findings.ok(format!("rpc {shown}: chain {chain}, head {head}"));
+    }
+    let light = setting(env, "ROOT_PROVIDER") == Some("light")
+        && setting(env, "LIGHT_MODE") != Some("storageat");
+    if light {
+        let proof = rpc_call(
+            url,
+            "eth_getProof",
+            json!([
+                record.contract,
+                [light::root_slot_hex()],
+                format!("0x{block:x}")
+            ]),
+        );
+        match proof {
+            Ok(proof) if proof.get("storageProof").is_some() => {
+                findings.ok(format!("rpc {shown}: serves eth_getProof at {tag}"));
+            }
+            Ok(_) => {
+                findings.warn(format!(
+                    "rpc {shown}: no eth_getProof at {tag}: the reply carries no storage proof (the light root provider needs it)"
+                ));
+                return false;
+            }
+            Err(e) => {
+                findings.warn(format!(
+                    "rpc {shown}: no eth_getProof at {tag}: {e} (the light root provider needs it; use your own node or an archive-capable endpoint)"
+                ));
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// `check [--probe] [--json]`: validate the record, RPCs, Tor, disk and ports; print the plan.
 /// Returns whether the node is ready to run.
 fn check(probe: bool, as_json: bool) -> Result<bool, Error> {
@@ -253,31 +382,35 @@ fn check(probe: bool, as_json: bool) -> Result<bool, Error> {
         } else {
             findings.ok(format!("build {} matches the record's pin", short(&commit)));
         }
+        // The endpoints the node will actually read through: the operator's own override when
+        // one is set, else the record's list. The record's list is not dialed when overridden.
+        let explicit = explicit_vars();
+        env = record::derive_env(knobs, record, &explicit, &hs_dir);
+        let (urls, source) = rpcs_in_use(&env, &explicit);
+        let overridden = source != "the record";
+        if overridden {
+            findings.ok(format!(
+                "rpc: {} endpoint{} from {source} (the record's list is not used)",
+                urls.len(),
+                if urls.len() == 1 { "" } else { "s" }
+            ));
+        }
         let mut good = 0;
-        for url in &record.rpc_urls {
-            match rpc_call(url, "eth_chainId")
-                .and_then(|chain| rpc_call(url, "eth_blockNumber").map(|head| (chain, head)))
-            {
-                Ok((chain, head)) => {
-                    let chain = hex_to_u64(&chain).unwrap_or(0);
-                    let head = hex_to_u64(&head).unwrap_or(0);
-                    match record.chain_id {
-                        Some(expected) if expected != chain => findings.fail(format!(
-                            "rpc {url}: chain {chain}, record expects {expected}"
-                        )),
-                        _ => {
-                            good += 1;
-                            findings.ok(format!("rpc {url}: chain {chain}, head {head}"));
-                        }
-                    }
-                }
-                Err(e) => findings.warn(format!(
-                    "rpc {url}: {e} (the node fails over to the next one)"
-                )),
+        for url in &urls {
+            // An operator's URL may carry an API key in its path: show the origin only.
+            let shown = if overridden {
+                rpc::origin(url)
+            } else {
+                url.clone()
+            };
+            if probe_rpc(url, &shown, record, &env, &mut findings) {
+                good += 1;
             }
         }
         if good == 0 {
-            findings.fail("no RPC in the record answers; the node cannot read the member set");
+            findings.fail(format!(
+                "no usable RPC in {source}; the node cannot read the member set"
+            ));
         }
         let builtin = verify::builtin_artifact_id();
         for artifact in &record.artifacts {
@@ -295,7 +428,6 @@ fn check(probe: bool, as_json: bool) -> Result<bool, Error> {
                 ));
             }
         }
-        env = record::derive_env(knobs, record, &explicit_vars(), &hs_dir);
     }
     let tor_info = tor::info();
     match &tor_info {

@@ -157,6 +157,10 @@ per-nullifier rate budget, slashing) is local. So the entire chain-trust questio
 reduces to: *how does the gateway learn the canonical root without trusting whoever
 served it?*
 
+The full list of what an own node must serve for each reader (the `finalized` tag, log history
+from the deploy block for the `node` provider, `eth_getProof` at finalized for this one), and how
+`shadenet-node check` tests it, is in `docs/OPERATOR.md` under "Use your own Ethereum node".
+
 ## Why not the obvious two
 
 - **Third-party RPC (Infura/Alchemy).** A lying RPC is not just a staleness problem: it

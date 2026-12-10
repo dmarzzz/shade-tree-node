@@ -1,0 +1,159 @@
+// Selftest for the RPC check of scripts/doctor.mjs (issue #478, MN1): doctor tests the RPC that
+// is in use. With an operator override the record's public list is never dialed. No network:
+// local JSON-RPC stubs stand in for the operator's node and for the record's endpoint.
+
+import assert from "node:assert/strict";
+import http from "node:http";
+import { spawn } from "node:child_process";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { checkRpcs, rpcOrigin, rpcsInUse } from "./doctor-rpc.mjs";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const CONTRACT = "0x" + "ab".repeat(20);
+
+// A stub endpoint: `answers` maps a method to a result, or to { error } for a JSON-RPC error.
+async function stub(answers) {
+  const calls = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      const request = JSON.parse(body);
+      calls.push(request);
+      const answer = answers[request.method];
+      const reply = answer && answer.error
+        ? { jsonrpc: "2.0", id: request.id, error: { code: -32000, message: answer.error } }
+        : { jsonrpc: "2.0", id: request.id, result: answer ?? null };
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(reply));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return { url: `http://127.0.0.1:${server.address().port}`, calls, close: () => server.close() };
+}
+const OWN_NODE = {
+  eth_chainId: "0xaa36a7",
+  eth_blockNumber: "0xb44f00",
+  eth_getBlockByNumber: { number: "0xb44ec0" },
+  eth_getProof: { accountProof: [], storageProof: [] },
+};
+
+function doctor(args, env) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [join(HERE, "doctor.mjs"), ...args], {
+      env: { PATH: process.env.PATH, HOME: process.env.HOME, ...env },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    child.stdout.on("data", (chunk) => { out += chunk; });
+    child.stderr.on("data", (chunk) => { out += chunk; });
+    child.on("close", (code) => resolve({ code, out }));
+  });
+}
+
+const record = await stub(OWN_NODE);
+const own = await stub(OWN_NODE);
+const shallow = await stub({ ...OWN_NODE, eth_getProof: { error: "distance to target block exceeds maximum proof window" } });
+const noFinalized = await stub({ ...OWN_NODE, eth_getBlockByNumber: null });
+const recordDefaults = (name) => {
+  assert.equal(name, "sepolia");
+  return { SHADE_TREE_RPC_URL: `${record.url},https://fallback.example`, SHADE_TREE_CHAIN_ID: "11155111", SHADE_TREE_GROUP_CONTRACT: CONTRACT };
+};
+
+try {
+  // --- which list is in use -------------------------------------------------------------------
+  const none = rpcsInUse({ env: {}, argv: [], recordDefaults });
+  assert.deepEqual(none.urls, [], "nothing configured: nothing to test");
+  const fromRecord = rpcsInUse({ env: { SHADE_TREE_NETWORK: "sepolia" }, recordDefaults });
+  assert.deepEqual(fromRecord.urls, [record.url, "https://fallback.example"]);
+  assert.equal(fromRecord.source, "record sepolia");
+  assert.equal(fromRecord.chainId, 11155111);
+  for (const name of ["SHADENET_RPC_URL", "SHADE_TREE_RPC_URL"]) {
+    const plan = rpcsInUse({ env: { SHADENET_NETWORK: "sepolia", [name]: ` ${own.url} , http://127.0.0.1:1 ` }, recordDefaults });
+    assert.deepEqual(plan.urls, [own.url, "http://127.0.0.1:1"], `${name} replaces the record's list`);
+    assert.equal(plan.source, name);
+    assert.equal(plan.chainId, 11155111, "the record still says which chain to expect");
+  }
+  const flag = rpcsInUse({ env: { SHADENET_RPC_URL: "https://env.example" }, argv: ["--rpc-url", own.url], recordDefaults });
+  assert.deepEqual([flag.urls, flag.source], [[own.url], "--rpc-url"], "the flag wins over the environment");
+  assert.equal(rpcsInUse({ env: {}, argv: [`--rpc-url=${own.url}`] }).urls[0], own.url);
+  assert.match(rpcsInUse({ env: { SHADENET_RPC_URL: "https://a.example", SHADE_TREE_RPC_URL: "https://b.example" } }).error, /both set to different values/);
+  // the launcher's copy of the record's list is the record, and an own SHADENET_RPC_URL beats it
+  const copied = `${record.url},https://fallback.example`;
+  const launcher = rpcsInUse({ env: { SHADE_TREE_NETWORK: "sepolia", SHADE_TREE_RPC_URL: copied }, recordDefaults });
+  assert.equal(launcher.source, "record sepolia");
+  const launcherOwn = rpcsInUse({ env: { SHADE_TREE_NETWORK: "sepolia", SHADE_TREE_RPC_URL: copied, SHADENET_RPC_URL: own.url }, recordDefaults });
+  assert.deepEqual([launcherOwn.urls, launcherOwn.source, launcherOwn.error], [[own.url], "SHADENET_RPC_URL", null]);
+  assert.equal(rpcOrigin("https://own.example/v2/secret-key"), "https://own.example", "an API key in the path is never printed");
+
+  // --- the override is tested and the record's endpoint is not dialed -------------------------
+  const overridden = await checkRpcs(rpcsInUse({ env: { SHADENET_NETWORK: "sepolia", SHADENET_RPC_URL: own.url }, recordDefaults }));
+  assert.equal(record.calls.length, 0, "the record's RPC is not in use and is not dialed");
+  assert.ok(own.calls.length > 0);
+  assert.deepEqual(overridden.map((l) => `${l.level} ${l.what}`), [
+    "ok rpc: testing 1 endpoint from SHADENET_RPC_URL, the list in use",
+    `ok rpc ${own.url}: chain 11155111, head 11816704, finalized 11816640`,
+  ]);
+  // without an override the record's list is the one in use
+  const viaRecord = await checkRpcs(rpcsInUse({ env: { SHADENET_NETWORK: "sepolia" }, recordDefaults: () => ({ SHADE_TREE_RPC_URL: record.url }) }));
+  assert.ok(record.calls.length > 0 && viaRecord.every((l) => l.level === "ok"));
+
+  // --- what an own node must serve ------------------------------------------------------------
+  const light = { SHADENET_RPC_URL: own.url, SHADE_TREE_ROOT_PROVIDER: "light", SHADE_TREE_GROUP_CONTRACT: CONTRACT };
+  const proven = await checkRpcs(rpcsInUse({ env: light }));
+  assert.ok(proven.some((l) => l.what === `rpc ${own.url}: serves eth_getProof at finalized block 11816640`), JSON.stringify(proven));
+  const proofCall = own.calls.find((c) => c.method === "eth_getProof");
+  assert.deepEqual(proofCall.params, [CONTRACT, ["0x" + "3".padStart(64, "0")], "0xb44ec0"], "the proof is asked for at the finalized block, for the root slot");
+  const tooShallow = await checkRpcs(rpcsInUse({ env: { ...light, SHADENET_RPC_URL: shallow.url } }));
+  assert.ok(tooShallow.some((l) => l.level === "warn" && /no eth_getProof at finalized block 11816640: .*maximum proof window/.test(l.what)), JSON.stringify(tooShallow));
+  assert.equal(tooShallow.at(-1).level, "fail");
+  const untagged = await checkRpcs(rpcsInUse({ env: { SHADENET_RPC_URL: noFinalized.url } }));
+  assert.ok(untagged.some((l) => l.level === "warn" && l.what.includes("no `finalized` block")) && untagged.at(-1).level === "fail", JSON.stringify(untagged));
+  const headMinusN = await checkRpcs(rpcsInUse({ env: { SHADENET_RPC_URL: noFinalized.url, SHADE_TREE_CONFIRMATIONS: "6" } }));
+  assert.ok(headMinusN.every((l) => l.level === "ok"), "head - N readers never ask for the finalized tag");
+  const wrongChain = await checkRpcs(rpcsInUse({ env: { SHADENET_RPC_URL: own.url, SHADE_TREE_CHAIN_ID: "1" } }));
+  assert.ok(wrongChain.some((l) => l.level === "fail" && l.what.endsWith("chain 11155111, expected 1")));
+  // a dead first endpoint is a warning while the next one works; all dead is a failure
+  const failover = await checkRpcs(rpcsInUse({ env: { SHADENET_RPC_URL: `http://127.0.0.1:1,${own.url}` } }), { timeoutMs: 2000 });
+  assert.deepEqual(failover.map((l) => l.level), ["ok", "warn", "ok"]);
+  const dead = await checkRpcs(rpcsInUse({ env: { SHADENET_RPC_URL: "http://127.0.0.1:1" } }), { timeoutMs: 2000 });
+  assert.equal(dead.at(-1).what, "rpc: no usable endpoint in SHADENET_RPC_URL; the member set cannot be read");
+
+  // --- the doctor command ---------------------------------------------------------------------
+  record.calls.length = 0;
+  own.calls.length = 0;
+  // SHADE_TREE_TOR_PORT=1: one closed port instead of four probes; Tor is not under test here.
+  const base = { SHADE_TREE_TOR_PORT: "1" };
+  const run = await doctor([], { ...base, SHADENET_NETWORK: "sepolia", SHADENET_RPC_URL: own.url });
+  assert.ok(run.out.includes(`  ok   rpc ${own.url}: chain 11155111, head 11816704, finalized 11816640`), run.out);
+  assert.ok(run.out.includes("from SHADENET_RPC_URL, the list in use"), run.out);
+  assert.ok(!/ethpandaops|publicnode/.test(run.out), `the bundled record's public RPCs are not tested when overridden:\n${run.out}`);
+  assert.ok(own.calls.length > 0, "doctor dialed the overridden RPC");
+  const legacy = await doctor([], { ...base, SHADE_TREE_RPC_URL: own.url });
+  assert.ok(legacy.out.includes(`  ok   rpc ${own.url}: chain 11155111`) && legacy.out.includes("from SHADE_TREE_RPC_URL"), legacy.out);
+  const flagged = await doctor(["--rpc-url", own.url], { ...base, SHADENET_RPC_URL: "http://127.0.0.1:1" });
+  assert.ok(flagged.out.includes(`  ok   rpc ${own.url}: chain 11155111`) && flagged.out.includes("from --rpc-url"), flagged.out);
+  const down = await doctor([], { ...base, SHADENET_RPC_URL: "http://127.0.0.1:1" });
+  assert.equal(down.code, 1, down.out);
+  assert.ok(down.out.includes("  FAIL rpc: no usable endpoint in SHADENET_RPC_URL"), down.out);
+  // through the launcher, which maps --rpc-url to the environment and fills the rest from the record
+  const cli = await new Promise((resolve) => {
+    const child = spawn(process.execPath, [join(HERE, "..", "packages", "node", "bin", "shade-tree.mjs"), "doctor", "--network", "sepolia", "--rpc-url", own.url], {
+      env: { PATH: process.env.PATH, HOME: process.env.HOME, ...base }, stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    child.stdout.on("data", (chunk) => { out += chunk; });
+    child.stderr.on("data", (chunk) => { out += chunk; });
+    child.on("close", (code) => resolve({ code, out }));
+  });
+  assert.ok(cli.out.includes(`  ok   rpc ${own.url}: chain 11155111, head 11816704, finalized 11816640`), cli.out);
+  assert.ok(!/  (ok|warn|FAIL) +rpc https:/.test(cli.out), `the record's public RPCs are not dialed:\n${cli.out}`);
+  const quiet = await doctor([], base);
+  assert.ok(quiet.out.includes("  ok   rpc: none configured, nothing to test"), quiet.out);
+  assert.equal(record.calls.length, 0, "the record stub was never dialed by doctor");
+
+  console.log("doctor selftest: ok");
+} finally {
+  for (const server of [record, own, shallow, noFinalized]) server.close();
+}
