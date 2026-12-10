@@ -96,6 +96,9 @@ pinned to a confirmation depth for reorg safety (`SHADE_TREE_CONFIRMATIONS`,
 default settings — that is an operator config. The **onion is never on chain**
 (`contracts/GatewayRegistry.sol`): only an operator *address* stakes, so the fleet stays
 un-enumerable and one stake can rotate across many onions.
+NOT trusted for the privacy of a member's own chain reads either: the client's JSON-RPC calls go
+to the RPC endpoint directly, not through Tor or a node, and the endpoint sees who asks what
+(§5, "Client chain reads").
 *Lever: the RPC lies about the admission root.* With `SHADE_TREE_ROOT_PROVIDER=node` the RPC is
 trusted for the root outright (event reconstruction; the solo-staker's own node). With
 `SHADE_TREE_ROOT_PROVIDER=light` the root's slot **value** is proven by EIP-1186 proofs, so the only
@@ -547,6 +550,65 @@ These are documented limitations, not new findings. Cross-referenced to `docs/hi
   tracked in roadmap [#369](https://github.com/dmarzzz/shade-tree-node/issues/369). Until it ships
   and is measured, a member whose threat includes a destination colluding with its network path, or
   whose model calls bypass ShadeNet, should assume that destination can link it.
+
+- **Client chain reads: in scope, NOT fixed today.** The client reaches Elders and nodes over
+  Tor (`crates/shadenet/src/client.rs:fetch_elder`). It does not reach the chain that way. Its
+  JSON-RPC clients are plain HTTP(S) clients with no Tor transport configured
+  (`crates/shadenet/src/leaves.rs:Rpc`, `crates/shadenet/src/member.rs:HttpRpc`,
+  `packages/node/lib/rpc-safety.mjs:jsonRpcCall` and `makeBoundedJsonRpcProvider`), so the RPC
+  endpoint sees the member's network address and the time of every call below. The endpoint is
+  the one the member configured (`--rpc-url`, `SHADENET_RPC_URL`), else the public endpoints
+  named in the network record (`admission.roots.staked.rpcUrls`). What the provider learns, by
+  call:
+  - **Member-set sync names the set, not the member.**
+    `crates/shadenet/src/leaves.rs:fetch_members` sends `eth_getBlockByNumber` for the block tag,
+    two `eth_call`s for `nextIndex()` and `activeCount()` (`contract_counters`), and paged
+    `eth_getLogs` over the set's whole history (`scan_logs`). The log filter is the contract
+    address plus the membership event topics (`ALL_TOPICS`); it carries no leaf. The Rust client
+    calls it from `crates/shadenet/src/client.rs:fetch_members` when it builds a proof and its
+    copy is older than `member_refresh` (default 30 s, `crates/shadenet/src/config.rs`), trying
+    each configured endpoint in order until one returns a complete set, and once more at
+    `latest` when its leaf is missing from a `finalized` read (`admitted_members`). `shadenet
+    leaves` and `crates/shadenet/src/doctor.rs:probe_rpc` make the same calls. The JS client
+    does the same through `packages/node/lib/root-provider.mjs:loadGroupFromContract`
+    (`contractCounters`, `fetchMemberLogs`), which
+    `packages/node/client/shade-tree-client.mjs:makeLeafSourceLoader` runs again each epoch
+    while tunnels are opened (`makeSlotPool` drops its cached group at every rollover). From
+    these calls the provider learns that this address runs a ShadeNet client against this set,
+    and when it is active. It does not learn which member.
+  - **Status and pre-check calls name the leaf.** `crates/shadenet/src/member.rs:member_state`
+    sends `eth_call`s for `members(leaf)` and `withdrawableAt(leaf)`; `shadenet member-status`,
+    `exit-member` and `withdraw-member` all run it. `register` and `funding_quote` send
+    `isActive(leaf)` (`register` also `limitOf(leaf)`), and `onchain_context` sends
+    `exitContext(leaf)` or `withdrawContext(leaf, recipient)` before an exit or withdraw proof
+    is built. The JS registration path (`group/register-onchain.mjs`) calls `isActive` with the
+    same leaf. Each of these ties the caller's network address to one leaf, and the withdraw
+    context adds the recipient address.
+  - **Registration and exit name the wallet, then the transaction.**
+    `crates/shadenet/src/member.rs:send_transaction` sends `eth_getTransactionCount`,
+    `eth_estimateGas` and `eth_getBalance` for the paying address, then
+    `eth_sendRawTransaction`, then polls `eth_getTransactionReceipt`. When no key is given,
+    `register-member` waits on a funding wallet: `funding_quote` repeats `isActive(leaf)` and
+    `eth_getBalance(funding address)` (`balance`) every 15 s until the wallet is funded, and
+    `balance_at` reads `eth_getBalance` once more at the stake's block. The JS path does the
+    same through `packages/node/lib/funding-wallet.mjs:waitForFunding` and `leftoverAtBlock`.
+    The link between the paying wallet and the commitment is public on chain in any case (§4.14c).
+    What the provider gains is the network address behind both, before the transaction is
+    broadcast, and the polling pattern that precedes it.
+
+  All of these normally go to one endpoint, so one provider can join them: the address that
+  funded and registered a leaf, the address that asks about that leaf, and the address that
+  later syncs the member set while the client is in use. This does not link a member to a
+  tunnel, a destination or a nullifier: the provider is not on the tunnel path and the proof
+  transcript stays unlinkable (§4.3). It does tell the provider which network address holds
+  which membership and when that address is using ShadeNet, and a provider that also operates
+  or colludes with a node can combine that with the timing the node sees. Nothing in the
+  default client prevents this today. A member who points `--rpc-url` at their own Ethereum
+  node, or proves from a local members file (`crates/shadenet/src/config.rs:Members::File`, no
+  chain read), removes the provider from the read path; the registration transaction still has
+  to reach the chain through some endpoint. Private and verified client reads (member-set reads
+  over Tor, leaf status answered from the local copy) are tracked as milestone MN2 of roadmap
+  [#478](https://github.com/dmarzzz/shade-tree-node/issues/478).
 
 - **Exiting through an unlisted node on the member's own connection — partly fixed.** A node exits
   from its own public IP; a member on the same home connection as a node that rotation picks exits

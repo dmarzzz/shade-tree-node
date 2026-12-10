@@ -46,7 +46,7 @@ import {WithdrawVerifier} from "../WithdrawVerifier.sol";
 ///                          (the rln-v4 Sepolia redeploy: the live registry stays as is)
 ///   SHADE_TREE_WITHDRAW_VERIFIER pre-deployed IWithdrawVerifier addr   (0 => deploy per below)
 ///   SHADE_TREE_DEPLOY_REAL_VERIFIER 1 = deploy REAL Groth16 verifier   (0 => deploy Mock)
-///                          (only when SHADE_TREE_WITHDRAW_VERIFIER unset; testnet-only VK)
+///                          (only when SHADE_TREE_WITHDRAW_VERIFIER unset; PSE ceremony VK)
 ///   SHADE_TREE_COMMITMENT_HASHER pre-deployed ICommitmentHasher addr   (0 => deploy RateCommitmentHasher)
 ///                          (must implement the TIERED commitmentOf(secret, limit); the
 ///                          rln-v3 hasher 0x08F9a754… pins K=8 and cannot be reused)
@@ -153,7 +153,8 @@ contract DeployRegistry is Cheats {
         // Opt-in: when no pre-deployed verifier address is given, deploy the REAL Groth16
         // exit-auth verifier (T-DEV-1) instead of the revealed-secret Mock. Default 0 keeps
         // the Mock so the local demo (scripts/demo-e2e.mjs, which authorizes by revealing the
-        // secret) still works. The REAL verifier is TESTNET-ONLY until T-HARD-1 (untrusted VK).
+        // secret) still works. The REAL verifier's VK comes from the adopted PSE RLN ceremony
+        // (T-HARD-1); the contracts themselves stay unaudited and testnet-only.
         bool realVerifier =
             vm.envOr("SHADE_TREE_DEPLOY_REAL_VERIFIER", publicStakeProfile ? uint256(1) : uint256(0)) != 0;
         if (publicStakeProfile) {
@@ -188,7 +189,7 @@ contract DeployRegistry is Cheats {
                 WithdrawVerifier realV = new WithdrawVerifier(groth16);
                 verifierAddr = address(realV);
                 console.log("deployed WithdrawVerifier (REAL Groth16 exit-auth)");
-                console.log("  WARNING: testnet-only VK (untrusted dev setup, T-HARD-1 pending)");
+                console.log("  NOTE: PSE RLN ceremony VK (T-HARD-1); contracts unaudited, testnet-only");
             } else {
                 MockWithdrawVerifier mockVerifier = new MockWithdrawVerifier(ICommitmentHasher(hasherAddr));
                 verifierAddr = address(mockVerifier);
