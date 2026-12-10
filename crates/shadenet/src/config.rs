@@ -259,6 +259,7 @@ impl Config {
 pub struct ConfigBuilder {
     config: Config,
     network_error: Option<String>,
+    cache_dir_explicit: bool,
 }
 
 impl Default for ConfigBuilder {
@@ -300,7 +301,7 @@ impl Default for ConfigBuilder {
                 rln_identifier: "1".into(),
                 slots: Slots::CrashSafe,
                 circuits_dir: None,
-                cache_dir: default_cache_dir(),
+                cache_dir: default_cache_dir_for_network(crate::profile::DEFAULT_NETWORK),
                 canopy_cache: None,
                 health_cache: None,
                 max_age: MaxAge {
@@ -326,6 +327,7 @@ impl Default for ConfigBuilder {
                 detect_own_nodes: true,
             },
             network_error,
+            cache_dir_explicit: false,
         }
     }
 }
@@ -346,6 +348,9 @@ impl ConfigBuilder {
         // The record decides the session-ticket default (H2 flips `sessionTickets`); an explicit
         // `session_tickets(..)` after this call still wins.
         self.config.session_tickets = network.deployment.session_tickets;
+        if !self.cache_dir_explicit {
+            self.config.cache_dir = default_cache_dir_for_network(&network.name);
+        }
         self.config.network = network;
         self.network_error = None;
         self
@@ -371,7 +376,12 @@ impl ConfigBuilder {
     setter!(rln_identifier: String);
     setter!(slots: Slots);
     setter!(circuits_dir: Option<PathBuf>);
-    setter!(cache_dir: Option<PathBuf>);
+
+    pub fn cache_dir(mut self, value: Option<PathBuf>) -> Self {
+        self.config.cache_dir = value;
+        self.cache_dir_explicit = true;
+        self
+    }
     setter!(canopy_cache: Option<PathBuf>);
     setter!(health_cache: Option<PathBuf>);
     setter!(max_age: MaxAge);
@@ -486,6 +496,14 @@ fn base_dir(env_key: &str, home_suffix: &[&str], windows_key: &str) -> Option<Pa
 /// `$XDG_CACHE_HOME/shadenet` (or the platform equivalent): canopy LKG and node health.
 pub fn default_cache_dir() -> Option<PathBuf> {
     base_dir("XDG_CACHE_HOME", &[".cache"], "LOCALAPPDATA").map(|base| base.join("shadenet"))
+}
+
+/// Network-keyed cache directory under [`default_cache_dir`], with legacy `sepolia` fallback.
+pub fn default_cache_dir_for_network(network: &str) -> Option<PathBuf> {
+    let base = default_cache_dir()?;
+    crate::state_paths::resolve_cache_dir(&base, network)
+        .ok()
+        .or(Some(base))
 }
 
 /// `$XDG_STATE_HOME/shadenet/arti` and `$XDG_CACHE_HOME/shadenet/arti`: Arti's own directories.

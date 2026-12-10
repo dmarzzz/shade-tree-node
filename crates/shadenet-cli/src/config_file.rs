@@ -94,12 +94,26 @@ pub fn parse(raw: &str, base: Option<&Path>) -> Result<ConfigFile, String> {
     Ok(file)
 }
 
-/// Load `explicit`, else `SHADENET_CONFIG`, else the default file when it exists.
+/// Network-keyed config directory under [`default_dir`] (with legacy `sepolia` fallback).
+pub fn default_dir_for_network(network: &str) -> Result<Option<PathBuf>, String> {
+    match default_dir() {
+        Some(base) => shadenet::state_paths::resolve_config_dir(&base, network).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Load `explicit`, else `SHADENET_CONFIG`, else the default file for `sepolia` when it exists.
 pub fn load(explicit: Option<&Path>) -> Result<ConfigFile, String> {
+    load_for_network(explicit, shadenet::profile::DEFAULT_NETWORK)
+}
+
+/// Load `explicit`, else `SHADENET_CONFIG`, else the network-keyed default `config.toml` when it
+/// exists.
+pub fn load_for_network(explicit: Option<&Path>, network: &str) -> Result<ConfigFile, String> {
     let from_env = shadenet::env::var("CONFIG")?.map(PathBuf::from);
     let (path, required) = match explicit.map(Path::to_path_buf).or(from_env) {
         Some(path) => (path, true),
-        None => match default_dir() {
+        None => match default_dir_for_network(network)? {
             Some(dir) => (dir.join("config.toml"), false),
             None => return Ok(ConfigFile::default()),
         },

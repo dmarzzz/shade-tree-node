@@ -20,6 +20,8 @@ mod mcp;
 #[cfg(feature = "live")]
 mod member;
 mod net;
+#[cfg(feature = "live")]
+pub(crate) mod network_state;
 mod offline;
 #[cfg(feature = "live")]
 mod passphrase;
@@ -493,7 +495,18 @@ pub fn main() -> ExitCode {
         }
     }
     init_logging(cli.log_level, cli.log_format);
-    let file = match config_file::load(cli.config.as_deref()) {
+    let requested_network = match cli
+        .network
+        .clone()
+        .or_else(|| shadenet::env::var_lenient("NETWORK"))
+    {
+        Some(spec) => match shadenet::state_paths::network_key_from_spec(Some(&spec)) {
+            Ok(key) => key,
+            Err(_) => shadenet::profile::DEFAULT_NETWORK.to_string(),
+        },
+        None => shadenet::profile::DEFAULT_NETWORK.to_string(),
+    };
+    let file = match config_file::load_for_network(cli.config.as_deref(), &requested_network) {
         Ok(file) => file,
         // `init --config <path>` names the file it is about to write (dogfood #238): a missing
         // explicit path is not an error there, it is the destination.

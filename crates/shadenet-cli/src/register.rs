@@ -387,9 +387,8 @@ fn funding_key_path(cli: &CliOptions) -> Result<PathBuf, String> {
             .unwrap_or_else(|| PathBuf::from("."));
         return Ok(dir.join(FUNDING_KEY_FILE));
     }
-    crate::config_file::default_dir()
-        .map(|dir| dir.join(FUNDING_KEY_FILE))
-        .ok_or_else(|| "no config directory for the funding wallet; pass --funding-key".into())
+    let network = crate::selected_network_name()?;
+    crate::network_state::default_funding_key_path_for_network(&network)
 }
 
 /// Load the funding wallet at `path`, or create it owner-only. The second value says whether it
@@ -662,6 +661,21 @@ pub fn cmd_register_member(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let target_network = match crate::selected_network_name() {
+        Ok(name) => name,
+        Err(error) => {
+            eprintln!("register-member: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(error) = crate::network_state::ensure_commitment_not_used_on_other_network(
+        &target_network,
+        &registration.registration.identity_commitment.to_string(),
+        &registration.registration.leaf.to_string(),
+    ) {
+        eprintln!("register-member: {error}");
+        return ExitCode::from(2);
+    }
     // Resolve and validate the key before the first network request. This keeps a
     // missing/malformed key from leaking any membership intent to a public RPC.
     let explicit = match wallet_for(&cli, &registration.set.rpc_url) {
@@ -716,6 +730,15 @@ pub fn cmd_register_member(args: &[String]) -> ExitCode {
                     wallet
                 }
                 Ok(None) => {
+                    if let Err(error) = crate::network_state::record_registered_commitment(
+                        &target_network,
+                        &registration.registration.identity_commitment.to_string(),
+                        &registration.registration.leaf.to_string(),
+                        &registration.set.contract.to_string(),
+                        registration.set.expected_chain_id,
+                    ) {
+                        eprintln!("register-member: warning: {error}");
+                    }
                     println!("member is already staked; nothing to do.");
                     return ExitCode::SUCCESS;
                 }
@@ -759,10 +782,28 @@ pub fn cmd_register_member(args: &[String]) -> ExitCode {
     );
     match result {
         Ok(RegisterOutcome::AlreadyActive) => {
+            if let Err(error) = crate::network_state::record_registered_commitment(
+                &target_network,
+                &reg.identity_commitment.to_string(),
+                &reg.leaf.to_string(),
+                &registration.set.contract.to_string(),
+                registration.set.expected_chain_id,
+            ) {
+                eprintln!("register-member: warning: {error}");
+            }
             println!("member is already staked; nothing to do.");
             ExitCode::SUCCESS
         }
         Ok(RegisterOutcome::Mined(mined)) => {
+            if let Err(error) = crate::network_state::record_registered_commitment(
+                &target_network,
+                &reg.identity_commitment.to_string(),
+                &reg.leaf.to_string(),
+                &registration.set.contract.to_string(),
+                registration.set.expected_chain_id,
+            ) {
+                eprintln!("register-member: warning: {error}");
+            }
             println!("  mined:    {} in block {}; member staked. Public admission begins after this block reaches finality.", mined.hash, mined.block);
             if let Some((path, chain_id)) = &funded_from {
                 leftover_note(&mut rpc, &wallet, &mined.block, path, *chain_id);

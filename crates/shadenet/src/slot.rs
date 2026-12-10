@@ -84,6 +84,56 @@ fn parent(path: &Path) -> &Path {
 /// 0, reuse a nullifier with a different signal and get the member slashed. `SHADENET_SLOT_STATE_DIR`
 /// and `SHADE_TREE_SLOT_STATE_DIR` are the same setting; setting both to different values fails
 /// closed.
+/// Base directory for RLN slot-state cursors (`SHADENET_SLOT_STATE_DIR` or platform default).
+pub fn default_root() -> Result<PathBuf, Error> {
+    let configured = crate::env::var("SLOT_STATE_DIR").map_err(Error::Unavailable)?;
+    default_root_with(
+        configured.as_deref(),
+        std::env::var("XDG_STATE_HOME").ok().as_deref(),
+        std::env::var("LOCALAPPDATA").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
+}
+
+/// [`default_root`] with its inputs made explicit, for tests.
+pub fn default_root_with(
+    configured: Option<&str>,
+    xdg_state_home: Option<&str>,
+    local_app_data: Option<&str>,
+    home: Option<&str>,
+) -> Result<PathBuf, Error> {
+    match configured {
+        Some(value) => {
+            let value = value.trim();
+            if value.is_empty() || value == "0" || value.eq_ignore_ascii_case("off") {
+                return Err(Error::Unavailable(
+                    "SHADENET_SLOT_STATE_DIR cannot disable safety".into(),
+                ));
+            }
+            Ok(PathBuf::from(value))
+        }
+        None => {
+            if let Some(xdg) = xdg_state_home.filter(|value| !value.is_empty()) {
+                Ok(PathBuf::from(xdg).join("shade-tree").join("rln-slots"))
+            } else if cfg!(windows) {
+                let local = local_app_data.ok_or_else(|| {
+                    Error::Unavailable("no slot state base directory is configured".into())
+                })?;
+                Ok(PathBuf::from(local).join("shade-tree").join("rln-slots"))
+            } else {
+                let home = home.ok_or_else(|| {
+                    Error::Unavailable("no slot state base directory is configured".into())
+                })?;
+                Ok(PathBuf::from(home)
+                    .join(".local")
+                    .join("state")
+                    .join("shade-tree")
+                    .join("rln-slots"))
+            }
+        }
+    }
+}
+
 pub fn default_path(key: &str) -> Result<PathBuf, Error> {
     let configured = crate::env::var("SLOT_STATE_DIR").map_err(Error::Unavailable)?;
     default_path_with(
@@ -108,37 +158,31 @@ pub fn default_path_with(
             "slot-state key is not a canonical decimal field element".into(),
         ));
     }
-    let root = match configured {
-        Some(value) => {
-            let value = value.trim();
-            if value.is_empty() || value == "0" || value.eq_ignore_ascii_case("off") {
-                return Err(Error::Unavailable(
-                    "SHADENET_SLOT_STATE_DIR cannot disable safety".into(),
-                ));
-            }
-            PathBuf::from(value)
-        }
-        None => {
-            if let Some(xdg) = xdg_state_home.filter(|value| !value.is_empty()) {
-                PathBuf::from(xdg).join("shade-tree").join("rln-slots")
-            } else if cfg!(windows) {
-                let local = local_app_data.ok_or_else(|| {
-                    Error::Unavailable("no slot state base directory is configured".into())
-                })?;
-                PathBuf::from(local).join("shade-tree").join("rln-slots")
-            } else {
-                let home = home.ok_or_else(|| {
-                    Error::Unavailable("no slot state base directory is configured".into())
-                })?;
-                PathBuf::from(home)
-                    .join(".local")
-                    .join("state")
-                    .join("shade-tree")
-                    .join("rln-slots")
-            }
-        }
-    };
+    let root = default_root_with(configured, xdg_state_home, local_app_data, home)?;
     Ok(root.join(format!("{key}.json")))
+}
+
+/// Network-keyed slot-state file for `key` under `network`.
+///
+/// Namespaces cursors under `<root>/networks/<network>/<key>.json`, preserving an existing
+/// legacy un-namespaced `<root>/<key>.json` for `sepolia` so a mid-epoch upgrade never resets
+/// the slot counter.
+pub fn default_path_for_network(key: &str, network: &str) -> Result<PathBuf, Error> {
+    let root = default_root()?;
+    crate::state_paths::resolve_slot_path(&root, key, network).map_err(Error::Unavailable)
+}
+
+/// [`default_path_for_network`] with its inputs made explicit, for tests.
+pub fn default_path_for_network_with(
+    key: &str,
+    network: &str,
+    configured: Option<&str>,
+    xdg_state_home: Option<&str>,
+    local_app_data: Option<&str>,
+    home: Option<&str>,
+) -> Result<PathBuf, Error> {
+    let root = default_root_with(configured, xdg_state_home, local_app_data, home)?;
+    crate::state_paths::resolve_slot_path(&root, key, network).map_err(Error::Unavailable)
 }
 
 /// Seed a per-commitment cursor from a legacy per-leaf cursor on first use (the migration from
@@ -555,6 +599,21 @@ mod tests {
         let leaf = "123";
         let xdg = default_path_with(leaf, None, Some("/state"), None, Some("/home/u")).unwrap();
         assert_eq!(xdg, PathBuf::from("/state/shade-tree/rln-slots/123.json"));
+        let sep_net =
+            default_path_for_network_with("123", "sepolia", None, Some("/state"), None, None)
+                .unwrap();
+        let main_net =
+            default_path_for_network_with("123", "mainnet", None, Some("/state"), None, None)
+                .unwrap();
+        assert_eq!(
+            sep_net,
+            PathBuf::from("/state/shade-tree/rln-slots/networks/sepolia/123.json")
+        );
+        assert_eq!(
+            main_net,
+            PathBuf::from("/state/shade-tree/rln-slots/networks/mainnet/123.json")
+        );
+        assert_ne!(sep_net, main_net);
         if !cfg!(windows) {
             let home = default_path_with(leaf, None, None, None, Some("/home/u")).unwrap();
             assert_eq!(
