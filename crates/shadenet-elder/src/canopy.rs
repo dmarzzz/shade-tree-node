@@ -108,10 +108,47 @@ impl Canopy {
     pub(crate) fn directory(&self, now: u64) -> Served {
         let down = self.down.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let prefix = format!("{{\"version\":{DIRECTORY_VERSION},\"issued\":{now},\"gateways\":[");
-        let signed: Vec<GatewayEntry> = self.registry.with_live(now, |live| {
-            live.iter()
+        // An ed25519 signature is always 64 bytes = 128 hex chars, so the suffix length is exact
+        // before signing. Everything runs inside a single `with_live` snapshot so the signed
+        // gateways and the serialized entries can never diverge under concurrent announces.
+        let suffix_len = format!(
+            "],\"signer\":\"{}\",\"signature\":\"{}\"}}",
+            self.signer.public_hex(),
+            "0".repeat(128)
+        )
+        .len();
+        let (entries, signed) = self.registry.with_live(now, |live| {
+            let signed: Vec<GatewayEntry> = live
+                .iter()
                 .map(|(onion, entry)| gateway_entry(onion, entry, &down))
-                .collect()
+                .collect();
+            let base: Vec<(String, Box<RawValue>)> = live
+                .iter()
+                .map(|(onion, entry)| (onion.clone(), entry_json(onion, entry, None, &down)))
+                .collect();
+            let base_gateways_len: usize = base
+                .iter()
+                .map(|(_, e)| e.get().len())
+                .sum::<usize>()
+                .saturating_add(base.len().saturating_sub(1));
+            let base_total = prefix
+                .len()
+                .saturating_add(base_gateways_len)
+                .saturating_add(suffix_len);
+            let remaining = MAX_DIRECTORY_RESPONSE_BYTES.saturating_sub(base_total);
+            let budget = MAX_LISTED_ANNOUNCES_TOTAL_BYTES.min(remaining);
+            if budget == 0 {
+                return (base, signed);
+            }
+            let listed = listed_within(live, budget);
+            let entries = live
+                .iter()
+                .map(|(onion, entry)| {
+                    let announce = entry.listed().filter(|_| listed.contains(onion.as_str()));
+                    (onion.clone(), entry_json(onion, entry, announce, &down))
+                })
+                .collect();
+            (entries, signed)
         });
         let directory = Directory {
             version: DIRECTORY_VERSION,
@@ -128,36 +165,7 @@ impl Canopy {
             "],\"signer\":\"{}\",\"signature\":\"{signature}\"}}",
             self.signer.public_hex()
         );
-        let entries = self.registry.with_live(now, |live| {
-            // Measure the base directory without announces first, so embedded announces can never
-            // push a readable response past MAX_DIRECTORY_RESPONSE_BYTES even when the base
-            // gateway list is already between 1 MiB and 2 MiB.
-            let base: Vec<(String, Box<RawValue>)> = live
-                .iter()
-                .map(|(onion, entry)| (onion.clone(), entry_json(onion, entry, None, &down)))
-                .collect();
-            let base_gateways_len: usize = base
-                .iter()
-                .map(|(_, e)| e.get().len())
-                .sum::<usize>()
-                .saturating_add(base.len().saturating_sub(1));
-            let base_total = prefix
-                .len()
-                .saturating_add(base_gateways_len)
-                .saturating_add(suffix.len());
-            let remaining = MAX_DIRECTORY_RESPONSE_BYTES.saturating_sub(base_total);
-            let budget = MAX_LISTED_ANNOUNCES_TOTAL_BYTES.min(remaining);
-            if budget == 0 {
-                return base;
-            }
-            let listed = listed_within(live, budget);
-            live.iter()
-                .map(|(onion, entry)| {
-                    let announce = entry.listed().filter(|_| listed.contains(onion.as_str()));
-                    (onion.clone(), entry_json(onion, entry, announce, &down))
-                })
-                .collect()
-        });
+        debug_assert_eq!(suffix.len(), suffix_len);
         let mut body = prefix;
         for (i, (_, entry)) in entries.iter().enumerate() {
             if i > 0 {
