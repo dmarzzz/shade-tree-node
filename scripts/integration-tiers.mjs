@@ -249,15 +249,12 @@ export async function runTierIntegration(opts) {
       check(ack.ok === true, `ALICE (tier 8) tunnel ${i + 1} at slot ${slot} accepted`);
     }
     // BOB at slot 20: a messageId only a tier-32 leaf can prove (>= 8, < 32). Built through the
-    // same client path as ALICE at K=32: drain the pool to slot 20 (it wraps at K, proves at 32).
-    const epoch = currentEpoch();
-    const poolB = makeSlotPool({ secret: B.seed, K: 32, loadGroupFn });
-    let bobEnv = null;
-    for (let s = 0; s <= 20; s++) {
-      const built = await buildEnvelope({ secret: B.seed, target: targets[0], pool: poolB });
-      if (built.slot === 20) { bobEnv = built; break; }
-    }
-    check(!!bobEnv && bobEnv.slot === 20, "BOB (tier 32) built a slot-20 proof (a budget tier 8 cannot have)");
+    // same client path as ALICE. Reserve the unused slots in one epoch without proving them.
+    const slotEpoch = currentEpoch();
+    const poolB = makeSlotPool({ secret: B.seed, K: 32, loadGroupFn, epochOf: () => slotEpoch });
+    for (let s = 0; s < 20; s++) poolB.nextSlot();
+    const bobEnv = await buildEnvelope({ secret: B.seed, target: targets[0], pool: poolB });
+    check(bobEnv.slot === 20, "BOB (tier 32) built a slot-20 proof (a budget tier 8 cannot have)");
     const ack20 = await sendEnvelope(bobEnv.envelope);
     log("bob", `slot 20 nullifier ${bobEnv.envelope.nullifier.slice(0, 12)}.. -> ${JSON.stringify(ack20)}`);
     check(ack20.ok === true, "BOB (tier 32) slot-20 tunnel accepted by the gateway");
@@ -265,6 +262,7 @@ export async function runTierIntegration(opts) {
     // 5. BOB over-spends slot 0: two distinct signals under one nullifier -> slash on chain.
     // The gateway recomputes signal = requestSignal(target, nonce), so each envelope carries its
     // nonce; distinct nonces => distinct signals (x) under the SAME nullifier (slot 0, this epoch).
+    const epoch = currentEpoch();
     const n1 = "b-n1-" + randomBytes(4).toString("hex");
     const e1 = await proveForSlot(B.seed, epoch, 0, requestSignal(targets[0], n1), { group: g, limit: 32 });
     // `artifact` as buildEnvelope sends it; a field-less envelope is read as the lock's retired previous set.

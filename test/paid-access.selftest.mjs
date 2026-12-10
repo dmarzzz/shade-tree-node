@@ -35,6 +35,8 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
 
+import { unavailable } from "./foundry-prerequisite.mjs";
+
 let failures = 0;
 const ok = (cond, msg) => { if (cond) console.log(`  ok   ${msg}`); else { console.log(`  FAIL ${msg}`); failures++; } };
 
@@ -81,10 +83,9 @@ async function waitFor(pred, ms, stepMs = 500) {
 
 async function main() {
   console.log("paid access, off-chain half (T-FEAT-7): union roots + slasher routing + leaf discovery on anvil:");
-  const anvilBin = spawnSync("which", ["anvil"], { encoding: "utf8" }).stdout.trim();
-  const forgeBin = spawnSync("which", ["forge"], { encoding: "utf8" }).stdout.trim();
-  if (!anvilBin || !forgeBin) { console.log("  SKIP anvil/forge not on PATH"); return; }
-  if (!(await portFree(8443))) { console.log("  SKIP tcp 127.0.0.1:8443 busy (the gateway's fixed listen port)"); return; }
+  const anvilBin = "anvil", forgeBin = "forge";
+  if ([anvilBin, forgeBin].some((bin) => spawnSync(bin, ["--version"]).status !== 0)) return unavailable("anvil/forge not on PATH");
+  if (!(await portFree(8443))) return unavailable("tcp 127.0.0.1:8443 busy (gateway listen port)");
 
   const port = 19545 + Math.floor(Math.random() * 1000);
   const url = `http://127.0.0.1:${port}`;
@@ -102,7 +103,7 @@ async function main() {
   try {
     let up = false;
     for (let i = 0; i < 100 && !up; i++) { try { await rpc(url, "eth_chainId"); up = true; } catch { await new Promise((r) => setTimeout(r, 100)); } }
-    if (!up) { console.log("  SKIP anvil did not come up"); return; }
+    if (!up || anvil.exitCode !== null) return unavailable("anvil did not come up");
 
     // ---- 1. contracts: the real staked set (tiers 8,32) + the real paid set (tiers 8,32) ----------
     const outJson = join(ROOT, "cache", `paid-selftest-${port}.local.json`);
@@ -289,7 +290,8 @@ async function main() {
   }
 }
 
-main().then(() => {
+main().then((result) => {
+  if (result === "skipped") return;
   console.log(`\n${failures === 0 ? "PASS" : "FAIL"}: paid-access selftest (${failures} failure${failures === 1 ? "" : "s"})`);
   process.exit(failures === 0 ? 0 : 1);
 }).catch((e) => {
