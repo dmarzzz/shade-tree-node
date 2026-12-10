@@ -496,7 +496,15 @@ pub fn main() -> ExitCode {
     }
     init_logging(cli.log_level, cli.log_format);
     let env_network = match shadenet::env::var("NETWORK") {
-        Ok(spec) => spec,
+        Ok(spec) => {
+            if let Some(ref s) = spec {
+                if let Err(message) = shadenet::state_paths::network_key_from_spec(Some(s)) {
+                    eprintln!("shadenet: {message}");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+            }
+            spec
+        }
         Err(message) => {
             eprintln!("shadenet: {message}");
             return ExitCode::from(EXIT_USAGE);

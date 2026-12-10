@@ -992,6 +992,36 @@ mod tests {
             1,
             "exactly one concurrent network reservation must win: r1={r1:?}, r2={r2:?}"
         );
+        let loser_err = r1.err().or_else(|| r2.err()).unwrap();
+        assert!(
+            loser_err.contains("already present under network"),
+            "loser must fail for cross-network conflict, got: {loser_err}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_other_network_dir_outside_networks_is_detected() {
+        let root = temp_dir("symlink-dir");
+        let external = root.join("external-sepolia");
+        fs::create_dir_all(&external).unwrap();
+        let xdg = root.join("xdg");
+        let shadenet_cfg = xdg.join("shadenet");
+        fs::create_dir_all(shadenet_cfg.join(NETWORKS_SUBDIR)).unwrap();
+        std::os::unix::fs::symlink(
+            &external,
+            shadenet_cfg.join(NETWORKS_SUBDIR).join("sepolia"),
+        )
+        .unwrap();
+        let prev = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", &xdg);
+        let res = is_other_network_config_dir(&external, "mainnet");
+        match prev {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        assert!(res.unwrap());
         let _ = fs::remove_dir_all(&root);
     }
 
