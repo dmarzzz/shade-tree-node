@@ -3943,13 +3943,36 @@ mod tests {
         let gateways: Vec<serde_json::Value> = dir
             .gateways
             .iter()
-            .map(|g| {
+            .zip(nodes.iter())
+            .map(|(g, node_seed)| {
                 let mut entry = serde_json::json!({
                     "onion": g.onion, "pubkey": g.pubkey, "weight": g.weight, "health": g.health,
                 });
                 if expired {
+                    let nonce = "00".repeat(16);
+                    let ann = shadenet_proto::Announce {
+                        v: 1,
+                        onion: g.onion.clone(),
+                        weight: g.weight,
+                        ts: 1,
+                        nonce: nonce.clone(),
+                        onion_sig: None,
+                        operator: None,
+                        operator_sig: None,
+                        caps: None,
+                        caps_sig: None,
+                    };
+                    let sig = shadenet_proto::ed25519_sign(
+                        &shadenet_proto::canonical_announce_bytes(&ann),
+                        &[*node_seed; 32],
+                    );
                     entry["announce"] = serde_json::json!({
-                        "v": 1, "onion": g.onion, "weight": 100, "ts": 1, "nonce": "00",
+                        "v": 1,
+                        "onion": g.onion,
+                        "weight": g.weight,
+                        "ts": 1,
+                        "nonce": nonce,
+                        "onionSig": hex::encode(sig),
                     });
                 }
                 entry

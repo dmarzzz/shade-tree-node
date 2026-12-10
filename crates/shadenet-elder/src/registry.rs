@@ -54,20 +54,34 @@ impl Entry {
     }
 }
 
+/// Byte overhead of adding `,"announce":` to a serialized gateway entry.
+pub(crate) const ANNOUNCE_FIELD_OVERHEAD: usize = r#","announce":"#.len();
+
 /// The onions whose announce a directory over `live` carries: the smallest announces first,
-/// until `budget` bytes are spent. A padded announce is the first to lose its copy, so
-/// padding cannot crowd out the announces of ordinary nodes. Ties keep onion order.
+/// until `budget` encoded bytes (including `,"announce":` overhead) are spent. A padded announce
+/// is the first to lose its copy, so padding cannot crowd out the announces of ordinary nodes.
+/// Ties keep onion order.
 pub(crate) fn listed_within(live: &BTreeMap<String, Entry>, budget: usize) -> HashSet<&str> {
+    if budget == 0 {
+        return HashSet::new();
+    }
     let mut sized: Vec<(usize, &str)> = live
         .iter()
-        .filter_map(|(onion, entry)| Some((entry.listed()?.get().len(), onion.as_str())))
+        .filter_map(|(onion, entry)| {
+            let cost = entry
+                .listed()?
+                .get()
+                .len()
+                .saturating_add(ANNOUNCE_FIELD_OVERHEAD);
+            Some((cost, onion.as_str()))
+        })
         .collect();
-    sized.sort_by_key(|(len, _)| *len);
+    sized.sort_by_key(|(cost, _)| *cost);
     let mut spent = 0_usize;
     sized
         .into_iter()
-        .take_while(|(len, _)| {
-            spent = spent.saturating_add(*len);
+        .take_while(|(cost, _)| {
+            spent = spent.saturating_add(*cost);
             spent <= budget
         })
         .map(|(_, onion)| onion)

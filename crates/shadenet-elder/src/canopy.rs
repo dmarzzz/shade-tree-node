@@ -19,6 +19,8 @@ use crate::registry::{listed_within, Entry, Registry, MAX_LISTED_ANNOUNCES_TOTAL
 use crate::signer::Signer;
 
 const DIRECTORY_VERSION: u64 = 1;
+/// Client HTTP response cap for `/directory` (matches `shadenet::dircache::MAX_HTTP_RESP`).
+const MAX_DIRECTORY_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 /// A served directory: its bytes, its ETag and what the delta protocol needs to remember.
 pub(crate) struct Served {
@@ -105,16 +107,11 @@ impl Canopy {
     /// The signed directory over the live set at `now`, recorded into the delta history.
     pub(crate) fn directory(&self, now: u64) -> Served {
         let down = self.down.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let (entries, signed) = self.registry.with_live(now, |live| {
-            let mut entries = Vec::with_capacity(live.len());
-            let mut signed = Vec::with_capacity(live.len());
-            let listed = listed_within(live, MAX_LISTED_ANNOUNCES_TOTAL_BYTES);
-            for (onion, entry) in live {
-                let announce = entry.listed().filter(|_| listed.contains(onion.as_str()));
-                entries.push((onion.clone(), entry_json(onion, entry, announce, &down)));
-                signed.push(gateway_entry(onion, entry, &down));
-            }
-            (entries, signed)
+        let prefix = format!("{{\"version\":{DIRECTORY_VERSION},\"issued\":{now},\"gateways\":[");
+        let signed: Vec<GatewayEntry> = self.registry.with_live(now, |live| {
+            live.iter()
+                .map(|(onion, entry)| gateway_entry(onion, entry, &down))
+                .collect()
         });
         let directory = Directory {
             version: DIRECTORY_VERSION,
@@ -127,17 +124,48 @@ impl Canopy {
             threshold: None,
         };
         let signature = self.signer.sign(&canonical_directory_bytes(&directory));
-        let mut body = format!("{{\"version\":{DIRECTORY_VERSION},\"issued\":{now},\"gateways\":[");
+        let suffix = format!(
+            "],\"signer\":\"{}\",\"signature\":\"{signature}\"}}",
+            self.signer.public_hex()
+        );
+        let entries = self.registry.with_live(now, |live| {
+            // Measure the base directory without announces first, so embedded announces can never
+            // push a readable response past MAX_DIRECTORY_RESPONSE_BYTES even when the base
+            // gateway list is already between 1 MiB and 2 MiB.
+            let base: Vec<(String, Box<RawValue>)> = live
+                .iter()
+                .map(|(onion, entry)| (onion.clone(), entry_json(onion, entry, None, &down)))
+                .collect();
+            let base_gateways_len: usize = base
+                .iter()
+                .map(|(_, e)| e.get().len())
+                .sum::<usize>()
+                .saturating_add(base.len().saturating_sub(1));
+            let base_total = prefix
+                .len()
+                .saturating_add(base_gateways_len)
+                .saturating_add(suffix.len());
+            let remaining = MAX_DIRECTORY_RESPONSE_BYTES.saturating_sub(base_total);
+            let budget = MAX_LISTED_ANNOUNCES_TOTAL_BYTES.min(remaining);
+            if budget == 0 {
+                return base;
+            }
+            let listed = listed_within(live, budget);
+            live.iter()
+                .map(|(onion, entry)| {
+                    let announce = entry.listed().filter(|_| listed.contains(onion.as_str()));
+                    (onion.clone(), entry_json(onion, entry, announce, &down))
+                })
+                .collect()
+        });
+        let mut body = prefix;
         for (i, (_, entry)) in entries.iter().enumerate() {
             if i > 0 {
                 body.push(',');
             }
             body.push_str(entry.get());
         }
-        body.push_str(&format!(
-            "],\"signer\":\"{}\",\"signature\":\"{signature}\"}}",
-            self.signer.public_hex()
-        ));
+        body.push_str(&suffix);
         let body = body.into_bytes();
         let etag = format!("\"{}\"", hex::encode(Sha256::digest(&body)));
         self.record_version(&etag, &entries);
@@ -510,7 +538,7 @@ mod tests {
             "{listed_bytes}"
         );
         assert!(
-            listed_bytes > MAX_LISTED_ANNOUNCES_TOTAL_BYTES - 4096,
+            listed_bytes > MAX_LISTED_ANNOUNCES_TOTAL_BYTES - 8192,
             "the budget is spent, not skipped: {listed_bytes}"
         );
         for node in &plain {
