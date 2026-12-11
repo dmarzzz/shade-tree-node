@@ -225,10 +225,10 @@ PIDS+=("$QUEUE_PROXY_PID")
 node "$HERE/wait-log.mjs" "$WORK/queue-proxy.log" "proxy listening on" 15000
 
 echo "== ${QUEUE_TUNNELS} concurrent CONNECTs at tier ${QUEUE_TIER}: two open now, two wait for the next ${QUEUE_EPOCH_SECONDS}s epoch =="
-node - "$QUEUE_PROXY_PORT" "$QUEUE_TARGET" "$PROXY_TOKEN" "$QUEUE_TUNNELS" "$QUEUE_TIER" <<'NODE'
+node - "$QUEUE_PROXY_PORT" "$QUEUE_TARGET" "$PROXY_TOKEN" "$QUEUE_TUNNELS" "$QUEUE_TIER" "$QUEUE_EPOCH_SECONDS" <<'NODE'
 const net = require("net");
 const http = require("http");
-const [port, target, token, count, tier] = process.argv.slice(2);
+const [port, target, token, count, tier, epochSeconds] = process.argv.slice(2);
 const credential = Buffer.from(`shadenet:${token}`).toString("base64");
 let queuedSeen = 0;
 function one(i) {
@@ -264,25 +264,33 @@ function status() {
     }).on("error", reject);
   });
 }
-const started = Date.now();
-const all = Promise.all(Array.from({ length: Number(count) }, (_, i) => one(i)));
-// While the batch runs, the queue must become visible: depth >= count - tier at some point.
-let peakDepth = 0;
-const poll = setInterval(async () => {
+async function runBatch() {
+  // Both processes use Unix time for epochs. Start in the first half so that requests held
+  // until the next reset stay queued long enough for the status endpoint to observe them.
+  const epochMs = Number(epochSeconds) * 1000;
+  const untilReset = epochMs - (Date.now() % epochMs);
+  if (untilReset < epochMs / 2) await new Promise((resolve) => setTimeout(resolve, untilReset));
+  const started = Date.now();
+  let peakDepth = 0;
+  const poll = setInterval(async () => {
+    try {
+      const s = await status();
+      peakDepth = Math.max(peakDepth, Number(s.queue?.depth ?? 0));
+      if (s.queue?.enabled !== true) { console.error("FAIL: status says the queue is not enabled"); process.exit(1); }
+    } catch {}
+  }, Math.min(2000, epochMs / 4));
   try {
-    const s = await status();
-    peakDepth = Math.max(peakDepth, Number(s.queue?.depth ?? 0));
-    if (s.queue?.enabled !== true) { console.error("FAIL: status says the queue is not enabled"); process.exit(1); }
-  } catch {}
-}, 2000);
-all.then(() => {
-  clearInterval(poll);
+    await Promise.all(Array.from({ length: Number(count) }, (_, i) => one(i)));
+  } finally {
+    clearInterval(poll);
+  }
   const elapsed = Date.now() - started;
   console.log(`all ${count} tunnels relayed in ${elapsed} ms; ${queuedSeen} carried X-ShadeNet-Queued; peak queue depth ${peakDepth}`);
   const want = Number(count) - Number(tier);
   if (queuedSeen < want) { console.error(`FAIL: expected at least ${want} queued tunnels, saw ${queuedSeen}`); process.exit(1); }
   if (peakDepth < 1) { console.error("FAIL: the status endpoint never showed a queued request"); process.exit(1); }
-}).catch((e) => { clearInterval(poll); console.error(`FAIL: ${e.message}`); process.exit(1); });
+}
+runBatch().catch((e) => { console.error(`FAIL: ${e.message}`); process.exit(1); });
 NODE
 
 echo "== status reports the queue and a plan =="
