@@ -221,7 +221,7 @@ with real Groth16 proofs **[measured: `node scripts/gas-snapshot.mjs`; the value
 | Registrations 3 to 24 | 950 058 to 1 024 845 | the cost depends on the leaf index: a path through tree nodes never written before costs more |
 | Exit, with a real Groth16 proof | 1 105 193 | leaf index 0; 1 100 921 and 1 100 911 at index 2 and 3 |
 | Withdraw, with a real Groth16 proof | 305 147 | to an address with no balance; 280 171 to an address that holds ETH |
-| Slash, active member | 954 193 | bounty to an address with no balance; 927 193 to one that holds ETH |
+| Slash, active member | 954 193 | leaf index 1, bounty to an address with no balance; 927 193 at leaf index 4 to one that holds ETH. Of the 27 000 between them, 25 000 is the receiver account that already exists and 2 000 is the leaf index |
 | Slash, member already exiting | 105 844 | the leaf already left the tree at exit |
 
 How to read the table:

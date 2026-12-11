@@ -6,7 +6,7 @@ before the audit) is open, and it decides which bytecode a reviewer reads. This 
 what exists today. It makes no recommendation about launching.
 
 Every statement carries its class: **[repo]** read in this repository at `e71a80e` (nothing under `contracts/`, `test/*.sol`,
-`deploy/v4/` or `circuits/` changed between that commit and `f00e032`, the base of the change
+`deploy/v4/` or `circuits/` changed between that commit and `d75a142`, the base of the change
 that adds this file),
 **[measured]** something run for this file on 2026-12-11 (the command or source is named),
 **[upstream]** read on the publisher's own page on 2026-12-11, **[map]** taken from the mainnet
@@ -135,7 +135,8 @@ api repos/Rate-Limiting-Nullifier/circom-rln/compare/<base>...17f0fed`]**:
   the subject of the first medium finding; the signal was renamed in `17f0fed7`), and the
   last line rewritten with a newline at the end of the file. The other changes are README
   and docs.
-- From `10437bc2` (the Veridise commit): 13 commits. Circuit changes: `rln.circom` +1 -2,
+- From `10437bc2` (the Veridise commit): 13 commits. Circuit changes: `rln-diff.circom`
+  renamed to `rln.circom` with +1 -2,
   `utils.circom` +2 -3, `withdraw.circom` +4 -1, and `rln-same.circom` removed.
 
 Neither review covered Solidity **[upstream for Veridise; map for yAcademy]**. None of the
