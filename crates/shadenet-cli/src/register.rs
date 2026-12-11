@@ -418,10 +418,24 @@ fn wallet_for(cli: &CliOptions) -> Result<Option<Wallet>, String> {
 /// reports chain id 31337. The host alone used to select it, and a node of one's own for
 /// mainnet or Sepolia is on 127.0.0.1 too; there `None` hands the stake to the funding wallet.
 /// A remote RPC is never asked.
-fn dev_wallet<R: member::Rpc>(rpc_url: &str, rpc: &mut R) -> Result<Option<Wallet>, String> {
-    if !member::is_dev_chain(rpc_url, rpc)? {
+fn dev_wallet<R: member::Rpc>(
+    set: &mut member::StakingSet,
+    rpc: &mut R,
+) -> Result<Option<Wallet>, String> {
+    if !member::is_dev_chain(&set.rpc_url, rpc)? {
         return Ok(None);
     }
+    if let Some(expected) = set
+        .expected_chain_id
+        .filter(|id| *id != member::DEV_CHAIN_ID)
+    {
+        return Err(format!(
+            "staking RPC chainId {} does not match configured chainId {expected}; refusing the development key",
+            member::DEV_CHAIN_ID
+        ));
+    }
+    // Registration checks this chain again before signing, even for a legacy set without one.
+    set.expected_chain_id = Some(member::DEV_CHAIN_ID);
     Wallet::from_hex(ANVIL_KEY_0).map(Some)
 }
 
@@ -707,7 +721,7 @@ pub fn cmd_register_member(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let registration = match resolve_registration(&cli) {
+    let mut registration = match resolve_registration(&cli) {
         Ok(registration) => registration,
         Err(error) => {
             eprintln!("register-member: {error}");
@@ -727,8 +741,9 @@ pub fn cmd_register_member(args: &[String]) -> ExitCode {
     let explicit = match explicit {
         Some(wallet) => Some(wallet),
         None => {
-            let rpc_url = &registration.set.rpc_url;
-            match http_rpc(rpc_url).and_then(|mut rpc| dev_wallet(rpc_url, &mut rpc)) {
+            match http_rpc(&registration.set.rpc_url)
+                .and_then(|mut rpc| dev_wallet(&mut registration.set, &mut rpc))
+            {
                 Ok(wallet) => wallet,
                 Err(error) => {
                     eprintln!("register-member: {error}");
@@ -931,28 +946,40 @@ mod tests {
     fn missing_key_means_the_funding_wallet_pays_except_on_a_development_chain() {
         // No key given: `None` from both is the funding wallet.
         assert!(wallet_for(&CliOptions::default()).unwrap().is_none());
-        let loopback = "http://127.0.0.1:8545";
+        let mut set = member::StakingSet {
+            rpc_url: "http://127.0.0.1:8545".into(),
+            contract: Address([0; 20]),
+            expected_chain_id: None,
+        };
         let anvil = Wallet::from_hex(ANVIL_KEY_0).unwrap().address;
         // A local Anvil: the public development key, as before.
         let mut rpc = ChainRpc("0x7a69", 0);
         assert_eq!(
-            dev_wallet(loopback, &mut rpc).unwrap().unwrap().address,
+            dev_wallet(&mut set, &mut rpc).unwrap().unwrap().address,
             anvil
         );
+        assert_eq!(set.expected_chain_id, Some(member::DEV_CHAIN_ID));
+        // A named chain stays authoritative when a local RPC reports Anvil.
+        for expected in [1, 11_155_111] {
+            set.expected_chain_id = Some(expected);
+            assert!(dev_wallet(&mut set, &mut ChainRpc("0x7a69", 0)).is_err());
+            assert_eq!(set.expected_chain_id, Some(expected));
+        }
+        set.expected_chain_id = None;
         // A node of one's own on loopback for mainnet, Sepolia or Holesky: the funding wallet.
         for chain in ["0x1", "0xaa36a7", "0x4268"] {
             let mut rpc = ChainRpc(chain, 0);
-            assert!(dev_wallet(loopback, &mut rpc).unwrap().is_none(), "{chain}");
+            assert!(dev_wallet(&mut set, &mut rpc).unwrap().is_none(), "{chain}");
             assert_eq!(rpc.1, 1);
         }
         // A remote RPC is never asked, whatever it would claim.
         let mut remote = ChainRpc("0x7a69", 0);
-        assert!(dev_wallet("https://rpc.sepolia.example", &mut remote)
-            .unwrap()
-            .is_none());
+        set.rpc_url = "https://rpc.sepolia.example".into();
+        assert!(dev_wallet(&mut set, &mut remote).unwrap().is_none());
         assert_eq!(remote.1, 0);
         // An answer that is no chain id stops the command; it does not fall through to a key.
-        assert!(dev_wallet(loopback, &mut ChainRpc("anvil", 0)).is_err());
+        set.rpc_url = "http://127.0.0.1:8545".into();
+        assert!(dev_wallet(&mut set, &mut ChainRpc("anvil", 0)).is_err());
     }
 
     #[test]
