@@ -1,0 +1,123 @@
+name: contract assurance
+
+# Evidence for the mainnet contract review (issue #478, milestone MN3). NOT a required check:
+# it runs on pull requests that touch the contracts, their tests or the files below, on main,
+# and on demand.
+#   slither      -- Slither over contracts/ (slither.config.json), then scripts/slither-gate.mjs.
+#                   The job fails on a High or Medium finding that is not classified in
+#                   docs/audit/slither-triage.json, and on nothing else: Low, Informational and
+#                   Optimization findings are printed and never fail it.
+#   gas snapshot -- the two libraries, the four contracts and one member lifecycle on anvil with
+#                   real Groth16 proofs; every receipt must match docs/audit/gas-snapshot.json.
+#
+# Tool versions are pinned to the ones the committed results were made with (2026-12-11):
+# slither-analyzer 0.11.4 with crytic-compile 0.3.11, and Foundry v1.3.2. The contracts job in
+# ci.yml stays on Foundry `stable`; this workflow pins because a Slither report and a gas figure
+# are only comparable with what is on file when the tool is the same. Bump a pin together with
+# the file it produced (docs/audit/slither-report.json and slither-triage.json, or
+# docs/audit/gas-snapshot.json).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "contracts/**"
+      - "test/**/*.sol"
+      - "circuits/rln/**"
+      - "foundry.toml"
+      - "slither.config.json"
+      - "package-lock.json"
+      - "docs/audit/**"
+      - "docs/CONTRACTS-AUDIT.md"
+      - "docs/ECONOMICS.md"
+      - "scripts/slither-gate.mjs"
+      - "scripts/slither-gate.selftest.mjs"
+      - "scripts/gas-snapshot.mjs"
+      - "scripts/gas-snapshot.selftest.mjs"
+      - ".github/workflows/contract-assurance.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  FOUNDRY_VERSION: v1.3.2
+  SLITHER_VERSION: 0.11.4
+  CRYTIC_COMPILE_VERSION: 0.3.11
+
+jobs:
+  slither:
+    name: slither (new high or medium only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Foundry (Slither compiles through forge)
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
+        with:
+          version: ${{ env.FOUNDRY_VERSION }}
+
+      - name: Install Slither
+        run: python -m pip install "slither-analyzer==${SLITHER_VERSION}" "crytic-compile==${CRYTIC_COMPILE_VERSION}"
+
+      # --fail-none: Slither's own exit code then only reports a crash. What fails the job is
+      # decided by the gate below, from the JSON report.
+      - name: Run Slither
+        run: slither . --fail-none --json slither.json
+
+      - name: Gate on untriaged High or Medium findings
+        run: node scripts/slither-gate.mjs slither.json
+
+      - name: Upload the full Slither report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: slither-${{ github.run_id }}
+          path: slither.json
+          if-no-files-found: warn
+
+  gas-snapshot:
+    name: gas snapshot (anvil, real proofs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
+        with:
+          version: ${{ env.FOUNDRY_VERSION }}
+
+      # SHADENET_REQUIRE_FOUNDRY=1 turns the selftest's "anvil/forge not on PATH" SKIP into a failure.
+      - name: Measure gas per step and compare with the snapshot
+        env:
+          SHADENET_REQUIRE_FOUNDRY: "1"
+        run: node scripts/gas-snapshot.selftest.mjs
