@@ -19,7 +19,10 @@
 //       a chain the bytecode manifest pins no Poseidon libraries for: create PoseidonT2 and
 //       PoseidonT3 there, hold their runtime to the manifest's hashes and report the gas. With
 //       --broadcast it writes the pair into the manifest under the chain id and writes
-//       network/<net>/libraries-deploy.json. Once per chain, before the four contracts.
+//       network/<net>/libraries-deploy.json. Once per chain, before the four contracts. Every
+//       creation is written to network/<net>/libraries-checkpoint.json as it happens; a run that
+//       stopped between the two is finished by running the same command again, which verifies
+//       and adopts what the checkpoint records and creates only what remains.
 //
 // Per-network inputs (nothing is taken from another network's files):
 //   network/<net>/economics.json   tiers, bonds, unbonding, slash split, and
@@ -542,6 +545,67 @@ export async function gatewayRegistryProblem(address, { call }) {
   return problem ? `${what} ${problem}` : null;
 }
 
+// ---- the library checkpoint -----------------------------------------------------------------
+
+// network/<net>/libraries-checkpoint.json: what a library deploy has sent so far. The pair is
+// only pinned in the manifest once both creations are confirmed, so without this a run that
+// stopped after the first one left a paid creation with no trace but a line on a screen, and the
+// next run created the first library again. An entry is written when its transaction is sent
+// (address and block null) and completed when the receipt is in; a later run reads the file,
+// verifies every entry on chain and creates only what is missing.
+//   { "schemaVersion": 1, "network": "<net>", "chainId": <id>,
+//     "creations": [{ "name": "PoseidonT2", "hash": "0x..", "address": "0x..", "block": 123 }] }
+export const libraryCheckpointPath = (netDir) => join(netDir, "libraries-checkpoint.json");
+export function libraryCheckpointProblems(checkpoint, { network, chainId }) {
+  if (!isObject(checkpoint)) return ["must be a JSON object"];
+  const problems = [];
+  if (checkpoint.schemaVersion !== 1) problems.push("schemaVersion must be 1");
+  if (checkpoint.network !== network) problems.push(`network must be "${network}" (it says ${JSON.stringify(checkpoint.network) ?? "nothing"})`);
+  if (checkpoint.chainId !== chainId) problems.push(`chainId must be ${chainId}, this network's chain (it says ${JSON.stringify(checkpoint.chainId) ?? "nothing"})`);
+  const creations = checkpoint.creations;
+  if (!Array.isArray(creations) || creations.length === 0 || creations.length > LIBRARY_NAMES.length) {
+    return [...problems, `creations must list ${LIBRARY_NAMES.join(" then ")}, as far as they were sent`];
+  }
+  creations.forEach((creation, i) => {
+    const at = `creations[${i}]`;
+    if (!isObject(creation) || creation.name !== LIBRARY_NAMES[i]) { problems.push(`${at} must be ${LIBRARY_NAMES[i]}: the libraries are created in that order`); return; }
+    if (typeof creation.hash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(creation.hash)) problems.push(`${at}.hash must be a transaction hash`);
+    const confirmed = creation.address != null || creation.block != null;
+    if (confirmed && (typeof creation.address !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(creation.address))) problems.push(`${at}.address must be a 20-byte hex address`);
+    if (confirmed && (!Number.isSafeInteger(creation.block) || creation.block < 0)) problems.push(`${at}.block must be a block number`);
+    if (!confirmed && i < creations.length - 1) problems.push(`${at} has no address, yet a later creation follows it`);
+  });
+  return problems;
+}
+
+// Every entry of a well-formed checkpoint held to the chain: the transaction has a successful
+// receipt that created a contract, at the address and block the entry names when it names them,
+// and the code there normalizes to the manifest's hash for that library. `call(method, params)`
+// is the deploy RPC, already held to the network's chain. Returns what verified and every
+// problem; the caller adopts only when there is none.
+export async function adoptLibraryCheckpoint(checkpoint, { call, manifest }) {
+  const adopted = [];
+  const problems = [];
+  for (const creation of checkpoint.creations) {
+    const { name, hash } = creation;
+    try {
+      const receipt = await call("eth_getTransactionReceipt", [hash]);
+      if (!receipt) { problems.push(`${name}: transaction ${hash} has no receipt on this chain${creation.address == null ? " (it was sent and never seen confirmed: wait for it or look it up before anything else is sent)" : ""}`); continue; }
+      if (BigInt(receipt.status ?? 0) !== 1n) { problems.push(`${name}: transaction ${hash} did not succeed`); continue; }
+      if (receipt.to != null || !/^0x[0-9a-fA-F]{40}$/.test(receipt.contractAddress || "")) { problems.push(`${name}: transaction ${hash} created no contract`); continue; }
+      const address = getAddress(receipt.contractAddress);
+      const block = Number(BigInt(receipt.blockNumber));
+      if (creation.address != null && creation.address.toLowerCase() !== address.toLowerCase()) { problems.push(`${name}: the checkpoint names ${creation.address}, but ${hash} created ${address}`); continue; }
+      if (creation.block != null && creation.block !== block) { problems.push(`${name}: the checkpoint names block ${creation.block}, but ${hash} is in block ${block}`); continue; }
+      try { normalizedRuntime(await call("eth_getCode", [address, "latest"]), manifest.libraries[name]); } catch (error) { problems.push(`${name}: the code at ${address} ${error.message}`); continue; }
+      adopted.push({ name, address, hash, block, gasUsed: BigInt(receipt.gasUsed), deployer: receipt.from ? getAddress(receipt.from) : null });
+    } catch (error) {
+      problems.push(`${name}: ${String(error?.message || error).split("\n")[0]}`);
+    }
+  }
+  return { adopted, problems };
+}
+
 // ---- chain helpers --------------------------------------------------------------------------
 
 async function rpc(url, method, params = []) {
@@ -617,10 +681,11 @@ function libraryArtifacts(manifest) {
   });
 }
 
-// Create both libraries from `key`, wait for each, and hold the code that landed to the manifest.
-// Each address is printed as soon as it is mined, so a run that stops between the two still
-// leaves the first on the operator's screen.
-async function createLibraries(url, key, manifest, artifacts, { fresh }) {
+// Create the libraries in `artifacts` from `key`, wait for each, and hold the code that landed
+// to the manifest. `onSent` and `onConfirmed` are how a real deploy keeps its checkpoint: the
+// first runs as soon as a creation is handed to the node, the second as soon as its receipt is
+// in, both before anything else is checked or sent.
+async function createLibraries(url, key, manifest, artifacts, { fresh, onSent = null, onConfirmed = null }) {
   const provider = new JsonRpcProvider(url);
   provider.pollingInterval = 1000;
   try {
@@ -633,12 +698,14 @@ async function createLibraries(url, key, manifest, artifacts, { fresh }) {
     for (const { name, creation } of artifacts) {
       const gasLimit = ((await provider.estimateGas({ from: wallet.address, data: creation })) * 13n) / 10n;
       const tx = await wallet.sendTransaction({ data: creation, gasLimit, nonce: nonce++ });
+      onSent?.({ name, hash: tx.hash });
       const receipt = await tx.wait();
       if (!receipt || receipt.status !== 1 || !receipt.contractAddress) fail(`${name}: creation ${tx.hash} did not succeed`);
       const address = getAddress(receipt.contractAddress);
+      onConfirmed?.({ name, hash: tx.hash, address, block: receipt.blockNumber });
       console.log(`  ${name} created at ${address} (tx ${tx.hash}, ${receipt.gasUsed} gas)`);
       await requireLibraryCode(url, name, address, manifest.libraries[name], { attempts: fresh ? 6 : 1 });
-      created.push({ name, address, hash: tx.hash, gasUsed: receipt.gasUsed, deployer: wallet.address });
+      created.push({ name, address, hash: tx.hash, block: receipt.blockNumber, gasUsed: receipt.gasUsed, deployer: wallet.address });
     }
     return created;
   } finally {
@@ -650,24 +717,55 @@ const pairOf = (created) => Object.fromEntries(created.map(({ name, address }) =
 
 async function deployLibraries({ opts, econ, lock, chainId, manifest, rpcUrls, netDir, econPath, launchApproval }) {
   if (libraryAddressesFor(manifest, chainId)) fail(`${shown(opts.manifestPath)} already pins the Poseidon libraries for chain ${chainId}; there is nothing to deploy`);
+  // What an earlier run of this stage left behind, read before anything is built or asked.
+  const checkpointFile = libraryCheckpointPath(netDir);
+  let checkpoint = null;
+  if (existsSync(checkpointFile)) {
+    try { checkpoint = JSON.parse(readFileSync(checkpointFile, "utf8")); } catch (error) { fail(`${shown(checkpointFile)}: ${error.message}. It records creations an earlier run sent; nothing was sent now`); }
+    const malformed = libraryCheckpointProblems(checkpoint, { network: opts.network, chainId });
+    if (malformed.length) fail(`${shown(checkpointFile)} is not a checkpoint of this network's library deploy, so nothing was sent:\n  ${malformed.join("\n  ")}`);
+  }
   const artifacts = libraryArtifacts(manifest);
   const fork = opts.fork ? await startFork(rpcUrls[0]) : null;
   const url = fork ? fork.url : rpcUrls[0];
   try {
     await requireChain(url, chainId);
+    // A checkpoint is adopted whole or not at all. One that does not verify is a refusal, never
+    // a reason to create the library again: the earlier creation was paid for and may be there.
+    let adopted = [];
+    if (checkpoint) {
+      const read = await adoptLibraryCheckpoint(checkpoint, { call: (method, params) => rpc(url, method, params), manifest });
+      if (read.problems.length) fail(`${shown(checkpointFile)} does not verify on chain ${chainId}, so nothing was sent:\n  ${read.problems.join("\n  ")}\n  The file records creations an earlier run sent. Look them up before changing or removing it: removing it makes the next run create both libraries again.`);
+      adopted = read.adopted;
+      for (const { name, address, hash, block } of adopted) console.log(`  ${name} adopted from ${shown(checkpointFile)}: ${address} (tx ${hash}, block ${block}), code matches the pinned manifest`);
+    }
+    const remaining = artifacts.filter(({ name }) => !adopted.some((done) => done.name === name));
     const key = deployerKey(opts);
     const deployer = new Wallet(key).address;
     if (fork) await rpc(url, "anvil_setBalance", [deployer, "0x21e19e0c9bab2400000"]);
-    else {
+    else if (remaining.length) {
       const estimates = [];
-      for (const { creation } of artifacts) estimates.push(BigInt(await rpc(url, "eth_estimateGas", [{ from: deployer, data: creation }])));
+      for (const { creation } of remaining) estimates.push(BigInt(await rpc(url, "eth_estimateGas", [{ from: deployer, data: creation }])));
       const [balanceWei, gasPriceWei] = [BigInt(await rpc(url, "eth_getBalance", [deployer, "latest"])), BigInt(await rpc(url, "eth_gasPrice"))];
-      const short = gasGate({ balanceWei, gasPriceWei, gas: libraryDeployGas(estimates), creations: "six creations (the two Poseidon libraries now, the four contracts after them)" });
+      const creations = remaining.length === LIBRARY_NAMES.length
+        ? "six creations (the two Poseidon libraries now, the four contracts after them)"
+        : `five creations (${remaining.map(({ name }) => name).join(", ")} now, the four contracts after it)`;
+      const short = gasGate({ balanceWei, gasPriceWei, gas: libraryDeployGas(estimates), creations });
       if (short) fail(short);
       console.log(`  deployer ${deployer} holds ${ethString(balanceWei)} ETH; gas price ${gasPriceWei} wei`);
     }
     console.log(`deploy-contracts: ${opts.network}: the Poseidon libraries on ${fork ? `an anvil fork of chain ${chainId}` : `chain ${chainId}`}`);
-    const created = await createLibraries(url, key, manifest, artifacts, { fresh: !fork });
+    // The checkpoint is rewritten whole at every step. A fork writes nothing.
+    const entries = adopted.map(({ name, hash, address, block }) => ({ name, hash, address, block }));
+    const save = () => {
+      mkdirSync(netDir, { recursive: true });
+      writeFileSync(checkpointFile, JSON.stringify({ schemaVersion: 1, network: opts.network, chainId, creations: entries }, null, 2) + "\n");
+    };
+    const hooks = fork ? {} : {
+      onSent: ({ name, hash }) => { entries.push({ name, hash, address: null, block: null }); save(); },
+      onConfirmed: ({ address, block }) => { Object.assign(entries[entries.length - 1], { address, block }); save(); },
+    };
+    const created = [...adopted, ...await createLibraries(url, key, manifest, remaining, { fresh: !fork, ...hooks })];
     console.log(`  both libraries match the pinned manifest; ${created.reduce((sum, { gasUsed }) => sum + gasUsed, 0n)} gas in total`);
     if (fork) { console.log("deploy-contracts: library fork rehearsal passed; nothing written"); return; }
 
@@ -682,11 +780,14 @@ async function deployLibraries({ opts, econ, lock, chainId, manifest, rpcUrls, n
       artifactsLockSha256: sha256File(join(ROOT, "testdata/zk-artifacts.lock.json")),
       ceremonyStatus: lock.ceremony?.status ?? null,
       deployer,
-      transactions: created.map(({ name, address, hash, gasUsed }) => ({ contract: name, address, hash, gasUsed: gasUsed.toString() })),
+      transactions: created.map(({ name, address, hash, block, gasUsed }) => ({ contract: name, address, hash, block, gasUsed: gasUsed.toString() })),
       ...(launchApproval ? { launchApprovalSha256: launchApproval.sha256 } : {}),
+      ...(adopted.length ? { note: `${adopted.map(({ name }) => name).join(" and ")} came from an earlier run of this stage that stopped; this run verified ${adopted.length === 1 ? "it" : "them"} from libraries-checkpoint.json${remaining.length ? " and created only what remained" : " and sent nothing"}` } : {}),
     };
     mkdirSync(netDir, { recursive: true });
     writeFileSync(join(netDir, "libraries-deploy.json"), JSON.stringify(audit, null, 2) + "\n");
+    // The pair is pinned and the audit file holds every transaction: the checkpoint is done.
+    rmSync(checkpointFile, { force: true });
     console.log(`  wrote the chain ${chainId} pair into ${shown(opts.manifestPath)} and ${shown(join(netDir, "libraries-deploy.json"))}; commit both before deploying the contracts`);
     if (opts.verify) await verifySources(chainId, created.map(({ name, address, hash }) => ({ name, address, hash, constructorArgs: null })), []);
   } finally {

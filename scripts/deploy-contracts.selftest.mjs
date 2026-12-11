@@ -14,8 +14,8 @@ import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  DEPLOY_GAS, GAS_PRICE_HEADROOM, LAUNCH_STAGES, LIBRARY_GAS, RECORD_READ_BACK, REGISTRY_PROBE, buildRecord, deployEnv, deployRpcUrls,
-  deployedFromBroadcast, draftRecordErrors, expectedChainId, gasGate, gatewayRegistryProblem, launchApprovalProblem, launchGate,
+  DEPLOY_GAS, GAS_PRICE_HEADROOM, LAUNCH_STAGES, LIBRARY_GAS, RECORD_READ_BACK, REGISTRY_PROBE, adoptLibraryCheckpoint, buildRecord, deployEnv, deployRpcUrls,
+  deployedFromBroadcast, draftRecordErrors, expectedChainId, gasGate, gatewayRegistryProblem, launchApprovalProblem, launchGate, libraryCheckpointProblems,
   libraryDeployGas, parseArgs, productionGate, recordEndpointName, recordEndpointProblems, recordEndpointReadBack, recordRpcUrlsFor, registryAnswerProblem,
   sourcifyVerifyUrl, stakedRoot, templateProblems, validateEconomics,
 } from "./deploy-contracts.mjs";
@@ -304,6 +304,68 @@ ok(/isStaked\(address\) answered with no data$/.test(await gatewayRegistryProble
   ok(at("await gatewayRegistryProblem(gatewayRegistry") > 0 && at("if (notARegistry) fail(") > at("await gatewayRegistryProblem(gatewayRegistry") && at("if (notARegistry) fail(") < at('spawnSync("forge", ["script"') && /if \(template\.elder\.admission === "stake"\) \{\n\s+const notARegistry = await gatewayRegistryProblem/.test(mainText), "main makes that call for a stake-admission template and stops on a problem before the forge script runs");
 }
 ok(liveSepolia.elder.admission === "stake" && JSON.parse(readFileSync(join(ROOT, "network/sepolia-staging/deployment.json"), "utf8")).elder.admission === "stake" && pending.elder.admission === "stake", "the committed records, and this file's mainnet template, admit Elders by stake");
+
+// ---- the library checkpoint ----
+// The pair is pinned only when both creations are in. Until this file existed a run that stopped
+// after the first left nothing to recover from.
+console.log("the library checkpoint:");
+const T2 = { name: "PoseidonT2", hash: "0x" + "a1".repeat(32), address: "0x" + "c1".repeat(20), block: 7 };
+const T3 = { name: "PoseidonT3", hash: "0x" + "a2".repeat(32), address: "0x" + "c2".repeat(20), block: 8 };
+const checkpointOf = (...creations) => ({ schemaVersion: 1, network: "mainnet", chainId: MAINNET_ID, creations: copy(creations) });
+const shape = (checkpoint, where = { network: "mainnet", chainId: MAINNET_ID }) => libraryCheckpointProblems(checkpoint, where);
+ok(shape(checkpointOf(T2)).length === 0 && shape(checkpointOf(T2, T3)).length === 0, "one confirmed creation, or both, is a well-formed checkpoint");
+ok(shape(checkpointOf({ ...T2, address: null, block: null })).length === 0 && shape(checkpointOf(T2, { ...T3, address: null, block: null })).length === 0, "the last entry may be a creation that was sent and not yet seen confirmed");
+ok(shape(checkpointOf(T2), { network: "mainnet", chainId: SEPOLIA_ID }).some((problem) => /chainId must be 11155111/.test(problem)) && shape({ ...checkpointOf(T2), chainId: SEPOLIA_ID }).some((problem) => /chainId must be 1, this network's chain \(it says 11155111\)/.test(problem)) && shape({ ...checkpointOf(T2), chainId: "1" }).length > 0, "a checkpoint from another chain is refused, in both directions and by type");
+ok(shape({ ...checkpointOf(T2), network: "sepolia" }).some((problem) => /network must be "mainnet"/.test(problem)) && shape({ ...checkpointOf(T2), schemaVersion: 2 }).some((problem) => /schemaVersion/.test(problem)), "so is one from another network or another schema");
+const badCheckpoints = [
+  ["no creations", { ...checkpointOf(), creations: [] }],
+  ["creations that are not a list", { ...checkpointOf(T2), creations: { PoseidonT2: T2 } }],
+  ["three creations", checkpointOf(T2, T3, T3)],
+  ["PoseidonT3 first", checkpointOf(T3)],
+  ["PoseidonT2 twice", checkpointOf(T2, T2)],
+  ["an unknown library", checkpointOf({ ...T2, name: "PoseidonT4" })],
+  ["a hash that is not one", checkpointOf({ ...T2, hash: "0x1234" })],
+  ["an address that is not one", checkpointOf({ ...T2, address: "0x1234" })],
+  ["an address and no block", checkpointOf({ ...T2, block: null })],
+  ["a block and no address", checkpointOf({ ...T2, address: null })],
+  ["a negative block", checkpointOf({ ...T2, block: -1 })],
+  ["an unconfirmed first creation followed by a second", checkpointOf({ ...T2, address: null, block: null }, T3)],
+];
+for (const [name, checkpoint] of badCheckpoints) ok(shape(checkpoint).length > 0, `a checkpoint with ${name} is refused`);
+for (const garbage of [null, undefined, [], "x", 1]) ok(!throws(() => shape(garbage)) && shape(garbage).length > 0, `checkpoint ${JSON.stringify(garbage) ?? "undefined"} is refused without throwing`);
+
+// Held to the chain. The runtime check is the preflight's own; a real library's code is on the
+// Anvil run, here the stub chain has none, so every path up to and including that check is seen.
+const committedManifest = JSON.parse(readFileSync(join(ROOT, "deploy/v4/public-stake-v1-bytecode.json"), "utf8"));
+const receiptOf = (creation, extra = {}) => ({ transactionHash: creation.hash, status: "0x1", to: null, contractAddress: creation.address, blockNumber: "0x" + creation.block.toString(16), gasUsed: "0x5208", from: "0x" + "d1".repeat(20), ...extra });
+const chainWith = (receipts, code = {}) => async (method, params) => {
+  if (method === "eth_getTransactionReceipt") { const receipt = receipts[params[0]]; if (receipt instanceof Error) throw receipt; return receipt ?? null; }
+  if (method === "eth_getCode") return code[params[0].toLowerCase()] ?? "0x";
+  throw new Error(`unexpected ${method}`);
+};
+const adopt = (checkpoint, call) => adoptLibraryCheckpoint(checkpoint, { call, manifest: committedManifest });
+const onlyProblem = async (checkpoint, call, pattern) => { const read = await adopt(checkpoint, call); return read.adopted.length === 0 && read.problems.length === 1 && pattern.test(read.problems[0]); };
+ok(await onlyProblem(checkpointOf(T2), chainWith({}), /^PoseidonT2: transaction 0xa1a1.* has no receipt on this chain$/), "a recorded creation the chain has no receipt for does not verify");
+ok(await onlyProblem(checkpointOf({ ...T2, address: null, block: null }), chainWith({}), /sent and never seen confirmed: wait for it or look it up/), "one that was only ever sent says to wait or look, not to send again");
+ok(await onlyProblem(checkpointOf(T2), chainWith({ [T2.hash]: receiptOf(T2, { status: "0x0" }) }), /did not succeed/), "a reverted creation does not verify");
+ok(await onlyProblem(checkpointOf(T2), chainWith({ [T2.hash]: receiptOf(T2, { to: "0x" + "ee".repeat(20), contractAddress: null }) }), /created no contract/), "a transaction that created nothing does not verify");
+ok(await onlyProblem(checkpointOf(T2), chainWith({ [T2.hash]: receiptOf(T2, { contractAddress: T3.address }) }), /the checkpoint names 0xc1c1.*, but 0xa1a1.* created 0x[Cc]2[Cc]2/), "an address that is not the one the transaction created does not verify");
+ok(await onlyProblem(checkpointOf(T2), chainWith({ [T2.hash]: receiptOf(T2, { blockNumber: "0x9" }) }), /names block 7, but .* is in block 9/), "nor does a block that is not the receipt's");
+ok(await onlyProblem(checkpointOf(T2), chainWith({ [T2.hash]: receiptOf(T2) }), /^PoseidonT2: the code at 0x[0-9a-fA-F]{40} /), "a creation whose address holds no code does not verify");
+ok(await onlyProblem(checkpointOf(T2), chainWith({ [T2.hash]: receiptOf(T2) }, { [T2.address]: "0x6001600055" }), /^PoseidonT2: the code at 0x[0-9a-fA-F]{40} /), "nor one whose address holds code that is not the pinned library");
+ok(await onlyProblem(checkpointOf(T2), chainWith({ [T2.hash]: new Error("eth_getTransactionReceipt: upstream timeout") }), /^PoseidonT2: eth_getTransactionReceipt: upstream timeout$/), "an RPC failure while verifying is a problem, not an adoption");
+const both = await adopt(checkpointOf(T2, T3), chainWith({ [T2.hash]: receiptOf(T2, { status: "0x0" }) }));
+ok(both.adopted.length === 0 && both.problems.length === 2 && /^PoseidonT2/.test(both.problems[0]) && /^PoseidonT3/.test(both.problems[1]), "every entry is verified and every problem reported");
+{
+  const librariesText = SOURCE.slice(SOURCE.indexOf("async function deployLibraries("), SOURCE.indexOf("// ---- main"));
+  const at = (needle) => librariesText.indexOf(needle);
+  ok(at("await adoptLibraryCheckpoint(checkpoint") > 0 && at("if (read.problems.length) fail(") > at("await adoptLibraryCheckpoint(checkpoint") && at("if (read.problems.length) fail(") < at("await createLibraries(") && at("if (malformed.length) fail(") < at("await createLibraries(") && at("if (malformed.length) fail(") > 0, "the library stage verifies a checkpoint, and stops on one that does not verify, before it creates anything");
+  ok(at("const remaining = artifacts.filter(") > 0 && at("await createLibraries(url, key, manifest, remaining") > at("const remaining = artifacts.filter(") && at("rmSync(checkpointFile") > at("writeFileSync(opts.manifestPath"), "it creates only what the checkpoint does not hold, and removes the checkpoint after the pair is pinned");
+  ok(/\n  if \(existsSync\(checkpointFile\)\) \{\n\s+try \{ checkpoint = JSON\.parse\(readFileSync\(checkpointFile, "utf8"\)\); \}/.test(librariesText) && /\n    if \(checkpoint\) \{\n\s+const read = await adoptLibraryCheckpoint\(/.test(librariesText), "a checkpoint file in the network directory is always read");
+  ok(/const hooks = fork \? \{\} : \{\n\s+onSent: \(\{ name, hash \}\) => \{ entries\.push\(\{ name, hash, address: null, block: null \}\); save\(\); \},\n\s+onConfirmed: \(\{ address, block \}\) => \{ Object\.assign\(entries\[entries\.length - 1\], \{ address, block \}\); save\(\); \},/.test(librariesText) && /await createLibraries\(url, key, manifest, remaining, \{ fresh: !fork, \.\.\.hooks \}\)/.test(librariesText), "a real library deploy saves the checkpoint at every send and every confirmation; a fork saves nothing");
+  const createText = SOURCE.slice(SOURCE.indexOf("async function createLibraries("), SOURCE.indexOf("const pairOf"));
+  ok(createText.indexOf("onSent?.(") > createText.indexOf("wallet.sendTransaction(") && createText.indexOf("onSent?.(") < createText.indexOf("await tx.wait()") && createText.indexOf("onConfirmed?.(") > createText.indexOf("await tx.wait()") && createText.indexOf("onConfirmed?.(") < createText.indexOf("await requireLibraryCode("), "a creation is written down when it is sent and again when it is confirmed, before the next thing is asked of the chain");
+}
 
 // ---- the record's endpoints are asked, not only written ----
 // Before this check the chain id and the read-back went through the deploy RPC alone, so a typo
