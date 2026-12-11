@@ -10,6 +10,17 @@
 # end-to-end check that the ethers-core replacement produces transactions a real chain accepts.
 set -euo pipefail
 
+for tool in anvil forge; do
+  if ! "$tool" --version >/dev/null 2>&1; then
+    if [ "${SHADENET_REQUIRE_FOUNDRY:-}" = 1 ]; then
+      echo "FAIL: SHADENET_REQUIRE_FOUNDRY=1 requires a working $tool on PATH" >&2
+      exit 1
+    fi
+    echo "SKIP: $tool unavailable on PATH"
+    exit 0
+  fi
+done
+
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../../.." && pwd)"
 WORK="$(mktemp -d)"
@@ -27,8 +38,6 @@ cleanup() {
   rm -rf "$WORK"
 }
 trap cleanup EXIT INT TERM HUP PIPE
-
-command -v anvil >/dev/null && command -v forge >/dev/null || { echo "SKIP: anvil/forge not on PATH"; exit 0; }
 
 if [ -n "${SHADE_TREE_RUST_BIN:-}" ]; then
   SHADENET="$SHADE_TREE_RUST_BIN"

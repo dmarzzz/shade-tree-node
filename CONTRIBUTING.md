@@ -32,7 +32,8 @@ with its reason, not `PASS`, and the summary names every skipped suite
 exit code does not change), but it is not coverage: put `~/.foundry/bin` on `PATH`
 before you claim the on-chain paths were exercised. The required Rust workspace job sets
 `SHADENET_REQUIRE_FOUNDRY=1` so an unavailable `anvil`, `forge` or `cast` fails the node
-on-chain test. Set the same variable locally to require that test to run. A suite that skips part of its
+on-chain test. The member lifecycle script uses the same setting for its two prerequisites,
+`anvil` and `forge`. Set it locally to require those checks. A suite that skips part of its
 work should print its own `SKIP <reason>` line at the start of a line so the
 runner can see it (`scripts/suite-skips.mjs`).
 
