@@ -807,6 +807,28 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_backup_endpoint_is_asked_for_its_chain_before_any_read_falls_to_it() {
+        // the endpoint in use is on the record's chain and never fails, so no read falls over
+        // to the two behind it; they are asked for their chain all the same, at startup
+        let (mainnet, mainnet_log) = stub_rpc(one_member_set("0x1")).await;
+        let (sepolia, sepolia_log) = stub_rpc(one_member_set("0xaa36a7")).await;
+        let (spare, spare_log) = stub_rpc(one_member_set("0x1")).await;
+        let source = reader(vec![mainnet, sepolia, spare], Some(1));
+        assert_eq!(source.refresh().await, 1);
+        assert_eq!(asked(&sepolia_log), ["eth_chainId"]);
+        assert_eq!(asked(&spare_log), ["eth_chainId"]);
+        assert_eq!(source.refresh().await, 1);
+        assert_eq!(asked(&sepolia_log), ["eth_chainId"], "asked once");
+        assert_eq!(asked(&spare_log), ["eth_chainId"], "asked once");
+        let mainnet_asked = asked(&mainnet_log);
+        assert_eq!(mainnet_asked[0], "eth_chainId", "{mainnet_asked:?}");
+        assert!(
+            mainnet_asked.contains(&"eth_getLogs".to_string()),
+            "{mainnet_asked:?}"
+        );
+    }
+
     #[test]
     fn the_ring_keeps_superseded_roots_for_the_freshness_window() {
         let mut ring = Ring::new();
