@@ -98,6 +98,11 @@ No contract source and no deployed bytecode changes.
 - The Foundry job runs both gateway selftests against local contracts. Set
   `SHADENET_REQUIRE_FOUNDRY=1` locally to fail instead of skipping unavailable prerequisites.
 
+### Incident response for the immutable staking set
+
+The [operator playbook](docs/INCIDENT.md#9-immutable-staking-contract-incident) covers
+containment, member exits and announcing a replacement contract.
+
 ### Registration: the Anvil key needs chain id 31337, and the chain is checked everywhere (#478, MN1)
 
 - The public Anvil development key was selected for any loopback RPC. A mainnet or Sepolia node of
