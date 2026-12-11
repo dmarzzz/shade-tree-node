@@ -130,11 +130,7 @@ impl Network {
             .map_err(|e| Error::Config(format!("read {}: {e}", path.display())))?;
         let value: serde_json::Value = serde_json::from_str(&raw)
             .map_err(|e| Error::Config(format!("{} is not JSON: {e}", path.display())))?;
-        let name = value
-            .get("network")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| path.display().to_string());
+        let name = crate::state_paths::record_network_key(path, &value).map_err(Error::Config)?;
         Self::from_json(&name, &raw)
     }
 

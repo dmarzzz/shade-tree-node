@@ -373,9 +373,22 @@ fn wallet_for(cli: &CliOptions, rpc_url: &str) -> Result<Option<Wallet>, String>
     Wallet::from_hex(&key).map(Some)
 }
 
-/// Where the funding wallet's key lives: `--funding-key`, else next to the identity file, else
-/// the config directory.
+/// Where the funding wallet's key lives: `--funding-key`, else next to the identity file (when
+/// that directory does not belong to a different network's managed state), else the network's
+/// config directory.
 fn funding_key_path(cli: &CliOptions) -> Result<PathBuf, String> {
+    funding_key_path_with(
+        cli,
+        &crate::selected_network_name()?,
+        crate::config_file::default_dir().as_deref(),
+    )
+}
+
+fn funding_key_path_with(
+    cli: &CliOptions,
+    network: &str,
+    base: Option<&Path>,
+) -> Result<PathBuf, String> {
     if let Some(path) = &cli.funding_key {
         return Ok(path.clone());
     }
@@ -385,11 +398,11 @@ fn funding_key_path(cli: &CliOptions) -> Result<PathBuf, String> {
             .filter(|parent| !parent.as_os_str().is_empty())
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
-        return Ok(dir.join(FUNDING_KEY_FILE));
+        if !crate::network_state::is_other_network_config_dir(base, &dir, network)? {
+            return Ok(dir.join(FUNDING_KEY_FILE));
+        }
     }
-    crate::config_file::default_dir()
-        .map(|dir| dir.join(FUNDING_KEY_FILE))
-        .ok_or_else(|| "no config directory for the funding wallet; pass --funding-key".into())
+    crate::network_state::default_funding_key_path_for_network(network)
 }
 
 /// Load the funding wallet at `path`, or create it owner-only. The second value says whether it
@@ -662,6 +675,23 @@ pub fn cmd_register_member(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let target_network = match crate::selected_network_name() {
+        Ok(name) => name,
+        Err(error) => {
+            eprintln!("register-member: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(error) = crate::network_state::reserve_commitment_for_network(
+        &target_network,
+        &registration.registration.identity_commitment.to_string(),
+        &registration.registration.leaf.to_string(),
+        &registration.set.contract.to_string(),
+        registration.set.expected_chain_id,
+    ) {
+        eprintln!("register-member: {error}");
+        return ExitCode::from(2);
+    }
     // Resolve and validate the key before the first network request. This keeps a
     // missing/malformed key from leaking any membership intent to a public RPC.
     let explicit = match wallet_for(&cli, &registration.set.rpc_url) {
@@ -716,6 +746,15 @@ pub fn cmd_register_member(args: &[String]) -> ExitCode {
                     wallet
                 }
                 Ok(None) => {
+                    if let Err(error) = crate::network_state::record_registered_commitment(
+                        &target_network,
+                        &registration.registration.identity_commitment.to_string(),
+                        &registration.registration.leaf.to_string(),
+                        &registration.set.contract.to_string(),
+                        registration.set.expected_chain_id,
+                    ) {
+                        eprintln!("register-member: warning: {error}");
+                    }
                     println!("member is already staked; nothing to do.");
                     return ExitCode::SUCCESS;
                 }
@@ -759,10 +798,28 @@ pub fn cmd_register_member(args: &[String]) -> ExitCode {
     );
     match result {
         Ok(RegisterOutcome::AlreadyActive) => {
+            if let Err(error) = crate::network_state::record_registered_commitment(
+                &target_network,
+                &reg.identity_commitment.to_string(),
+                &reg.leaf.to_string(),
+                &registration.set.contract.to_string(),
+                registration.set.expected_chain_id,
+            ) {
+                eprintln!("register-member: warning: {error}");
+            }
             println!("member is already staked; nothing to do.");
             ExitCode::SUCCESS
         }
         Ok(RegisterOutcome::Mined(mined)) => {
+            if let Err(error) = crate::network_state::record_registered_commitment(
+                &target_network,
+                &reg.identity_commitment.to_string(),
+                &reg.leaf.to_string(),
+                &registration.set.contract.to_string(),
+                registration.set.expected_chain_id,
+            ) {
+                eprintln!("register-member: warning: {error}");
+            }
             println!("  mined:    {} in block {}; member staked. Public admission begins after this block reaches finality.", mined.hash, mined.block);
             if let Some((path, chain_id)) = &funded_from {
                 leftover_note(&mut rpc, &wallet, &mined.block, path, *chain_id);
@@ -829,23 +886,35 @@ mod tests {
 
     #[test]
     fn funding_key_sits_next_to_the_identity_unless_told_otherwise() {
-        let beside = funding_key_path(&CliOptions {
-            identity: Some(PathBuf::from("/srv/agent/identity.json")),
-            ..CliOptions::default()
-        })
+        let beside = funding_key_path_with(
+            &CliOptions {
+                identity: Some(std::env::temp_dir().join("identity.json")),
+                ..CliOptions::default()
+            },
+            "sepolia",
+            None,
+        )
         .unwrap();
-        assert_eq!(beside, PathBuf::from("/srv/agent/funding.key"));
-        let explicit = funding_key_path(&CliOptions {
-            identity: Some(PathBuf::from("/srv/agent/identity.json")),
-            funding_key: Some(PathBuf::from("/elsewhere/gas.key")),
-            ..CliOptions::default()
-        })
+        assert_eq!(beside, std::env::temp_dir().join("funding.key"));
+        let explicit = funding_key_path_with(
+            &CliOptions {
+                identity: Some(std::env::temp_dir().join("identity.json")),
+                funding_key: Some(PathBuf::from("/elsewhere/gas.key")),
+                ..CliOptions::default()
+            },
+            "sepolia",
+            None,
+        )
         .unwrap();
         assert_eq!(explicit, PathBuf::from("/elsewhere/gas.key"));
-        let bare = funding_key_path(&CliOptions {
-            identity: Some(PathBuf::from("identity.json")),
-            ..CliOptions::default()
-        })
+        let bare = funding_key_path_with(
+            &CliOptions {
+                identity: Some(PathBuf::from("identity.json")),
+                ..CliOptions::default()
+            },
+            "sepolia",
+            None,
+        )
         .unwrap();
         assert_eq!(bare, PathBuf::from("./funding.key"));
     }

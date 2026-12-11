@@ -64,6 +64,10 @@ pub(crate) mod compat {
             .map_err(|e| e.to_string())
     }
 
+    pub fn selected_network_name() -> Result<String, String> {
+        Ok(super::selected_network()?.name.clone())
+    }
+
     pub fn identity_creation_limit_setting(
         flag: Option<&str>,
         env: Option<&str>,
@@ -1246,12 +1250,17 @@ fn config_network_value(spec: &str) -> String {
 }
 
 fn init(args: InitArgs, ctx: &Context) -> ExitCode {
-    let Some(dir) = args.dir.clone().or_else(config_file::default_dir) else {
-        return usage("init", "no config directory; pass --dir");
-    };
     let network = match ctx.network() {
         Ok(network) => network,
         Err(message) => return usage("init", message),
+    };
+    let dir = match args.dir.clone() {
+        Some(dir) => dir,
+        None => match config_file::default_dir_for_network(&network.name) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => return usage("init", "no config directory; pass --dir"),
+            Err(message) => return usage("init", message),
+        },
     };
     let identity_path = dir.join("identity.json");
     let token_path = dir.join("proxy-token");
@@ -1779,8 +1788,12 @@ fn doctor(args: DoctorArgs, ctx: &Context) -> ExitCode {
         });
         // Slot state.
         if let Some(leaf) = &leaf {
+            let slot_network = network
+                .as_ref()
+                .map(|n| n.name.as_str())
+                .unwrap_or(shadenet::profile::DEFAULT_NETWORK);
             checks.push(
-                match shadenet::slot::default_path(leaf)
+                match shadenet::slot::default_path_for_network(leaf, slot_network)
                     .map_err(|e| e.to_string())
                     .and_then(|path| {
                         let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();

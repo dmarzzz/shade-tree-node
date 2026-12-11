@@ -2,6 +2,10 @@
 
 Every configuration value is an `SHADE_TREE_*` environment variable. Most also have a `--flag` on the `shade-tree` CLI (see `docs/CLI.md`); the flag just sets the same env var and overrides it. Tables below give the default, what the variable controls, which component reads it, and the `--flag` alias where one exists.
 
+The Rust `shadenet` client keeps Sepolia config and keys in `~/.config/shadenet/` and caches in
+`~/.cache/shadenet/` (or the corresponding XDG roots). Only non-default networks add
+`networks/<key>/`. RLN slot cursors remain shared. See [local state and upgrades](../crates/README.md#local-state-and-upgrades).
+
 ## Operator front door (`shadenet-node`)
 
 Running a node needs one value, the deployment record, and at most these knobs. They are

@@ -42,13 +42,27 @@ export const FUNDING_PRIVACY = [
 
 const KEY_RE = /^0x[0-9a-fA-F]{64}$/;
 
+function normalizeNetworkSegment(network) {
+  const key = String(network).trim().toLowerCase();
+  if (!key || key === "." || key === ".." || key.startsWith(".") || key.endsWith(".") || !/^[a-z0-9._-]+$/.test(key)) {
+    throw new Error(`invalid network name: ${JSON.stringify(network)}`);
+  }
+  return key;
+}
+
 /// Where the funding wallet lives by default: the user's shade-tree config directory, so the same
 /// wallet is found from any working directory (`$XDG_CONFIG_HOME/shade-tree/funding.key`,
 /// `%APPDATA%\shade-tree\funding.key` on Windows, else `~/.config/shade-tree/funding.key`).
-export function defaultFundingKeyPath(env = process.env) {
-  if (env.XDG_CONFIG_HOME) return join(env.XDG_CONFIG_HOME, "shade-tree", "funding.key");
-  if (process.platform === "win32" && env.APPDATA) return join(env.APPDATA, "shade-tree", "funding.key");
-  return join(env.HOME || homedir(), ".config", "shade-tree", "funding.key");
+/// When `network` is provided, namespaces under `networks/<network>/funding.key`.
+export function defaultFundingKeyPath(env = process.env, network = null) {
+  let base;
+  if (env.XDG_CONFIG_HOME) base = join(env.XDG_CONFIG_HOME, "shade-tree");
+  else if (process.platform === "win32" && env.APPDATA) base = join(env.APPDATA, "shade-tree");
+  else base = join(env.HOME || homedir(), ".config", "shade-tree");
+  if (network !== null && network !== undefined && String(network).trim() !== "") {
+    return join(base, "networks", normalizeNetworkSegment(network), "funding.key");
+  }
+  return join(base, "funding.key");
 }
 
 function toBigInt(value, label) {

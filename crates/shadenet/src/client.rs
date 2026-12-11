@@ -575,8 +575,9 @@ impl Client {
         match &self.config.slots {
             Slots::CrashSafe => {
                 let to_slot = |e: String| Error::Slot(e);
+                let network = &self.config.network.name;
                 if identity.secret.is_empty() {
-                    return slot::default_path(&identity.leaf)
+                    return slot::default_path_for_network(&identity.leaf, network)
                         .map(Some)
                         .map_err(|e| to_slot(e.to_string()));
                 }
@@ -584,9 +585,10 @@ impl Client {
                     &identity.secret,
                 )
                 .map_err(to_slot)?;
-                let path = slot::default_path(&commitment).map_err(|e| to_slot(e.to_string()))?;
-                let legacy =
-                    slot::default_path(&identity.leaf).map_err(|e| to_slot(e.to_string()))?;
+                let path = slot::default_path_for_network(&commitment, network)
+                    .map_err(|e| to_slot(e.to_string()))?;
+                let legacy = slot::default_path_for_network(&identity.leaf, network)
+                    .map_err(|e| to_slot(e.to_string()))?;
                 slot::migrate_leaf_cursor(&path, &legacy).map_err(|e| to_slot(e.to_string()))?;
                 Ok(Some(path))
             }

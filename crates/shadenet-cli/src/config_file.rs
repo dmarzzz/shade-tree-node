@@ -94,12 +94,57 @@ pub fn parse(raw: &str, base: Option<&Path>) -> Result<ConfigFile, String> {
     Ok(file)
 }
 
-/// Load `explicit`, else `SHADENET_CONFIG`, else the default file when it exists.
+pub(crate) fn legacy_network(base: &Path) -> Result<String, String> {
+    let path = base.join("config.toml");
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(shadenet::profile::DEFAULT_NETWORK.into())
+        }
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
+    let cfg =
+        parse(&raw, Some(base)).map_err(|e| format!("legacy config {}: {e}", path.display()))?;
+    shadenet::state_paths::network_key_from_spec(cfg.network.as_deref()).map_err(|e| {
+        format!(
+            "legacy config {}: {e}; correct the network setting or restore its deployment record",
+            path.display()
+        )
+    })
+}
+
+/// Network-keyed config directory under [`default_dir`] (flat for `sepolia`).
+pub fn default_dir_for_network(network: &str) -> Result<Option<PathBuf>, String> {
+    match default_dir() {
+        Some(base) => {
+            let key = shadenet::state_paths::normalize_network_key(network)?;
+            let dir = shadenet::state_paths::resolve_config_dir(&base, &key)?;
+            let legacy = base.join("config.toml");
+            let source = legacy_network(&base)?;
+            if source != shadenet::profile::DEFAULT_NETWORK
+                && (source == key || key == shadenet::profile::DEFAULT_NETWORK)
+            {
+                let dest = shadenet::state_paths::resolve_config_dir(&base, &source)?;
+                return Err(format!("legacy config {} selects {source}; migrate this network's config, identity, proxy-token, funding.key and registration records to {} before continuing", legacy.display(), dest.display()));
+            }
+            Ok(Some(dir))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Load `explicit`, else `SHADENET_CONFIG`, else the default file for `sepolia` when it exists.
 pub fn load(explicit: Option<&Path>) -> Result<ConfigFile, String> {
+    load_for_network(explicit, shadenet::profile::DEFAULT_NETWORK)
+}
+
+/// Load `explicit`, else `SHADENET_CONFIG`, else the network-keyed default `config.toml` when it
+/// exists.
+pub fn load_for_network(explicit: Option<&Path>, network: &str) -> Result<ConfigFile, String> {
     let from_env = shadenet::env::var("CONFIG")?.map(PathBuf::from);
     let (path, required) = match explicit.map(Path::to_path_buf).or(from_env) {
         Some(path) => (path, true),
-        None => match default_dir() {
+        None => match default_dir_for_network(network)? {
             Some(dir) => (dir.join("config.toml"), false),
             None => return Ok(ConfigFile::default()),
         },

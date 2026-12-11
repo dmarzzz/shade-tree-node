@@ -20,6 +20,8 @@ mod mcp;
 #[cfg(feature = "live")]
 mod member;
 mod net;
+#[cfg(feature = "live")]
+pub(crate) mod network_state;
 mod offline;
 #[cfg(feature = "live")]
 mod passphrase;
@@ -493,7 +495,33 @@ pub fn main() -> ExitCode {
         }
     }
     init_logging(cli.log_level, cli.log_format);
-    let file = match config_file::load(cli.config.as_deref()) {
+    let env_network = match shadenet::env::var("NETWORK") {
+        Ok(spec) => {
+            if let Some(ref s) = spec {
+                if let Err(message) = shadenet::state_paths::network_key_from_spec(Some(s)) {
+                    eprintln!("shadenet: {message}");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+            }
+            spec
+        }
+        Err(message) => {
+            eprintln!("shadenet: {message}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    let requested_spec = cli.network.clone().or(env_network);
+    let requested_network = match requested_spec {
+        Some(spec) => match shadenet::state_paths::network_key_from_spec(Some(&spec)) {
+            Ok(key) => key,
+            Err(message) => {
+                eprintln!("shadenet: {message}");
+                return ExitCode::from(EXIT_USAGE);
+            }
+        },
+        None => shadenet::profile::DEFAULT_NETWORK.to_string(),
+    };
+    let file = match config_file::load_for_network(cli.config.as_deref(), &requested_network) {
         Ok(file) => file,
         // `init --config <path>` names the file it is about to write (dogfood #238): a missing
         // explicit path is not an error there, it is the destination.
