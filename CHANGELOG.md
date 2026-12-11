@@ -4,6 +4,54 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### The member lifecycle on a fork of mainnet, in CI (#478 MN1, the last exit criterion)
+
+No contract source and no deployed bytecode changes. Nothing is sent to mainnet by anything here.
+
+- `scripts/fork-lifecycle.mjs` runs stake, prove, slash, exit and withdraw on an Anvil fork of
+  Ethereum mainnet with chain id 1 kept, from a record called `mainnet-fork`, with the Rust client
+  (`shadenet --network <record>` on every call) and the Rust node. The mainnet endpoint is read
+  through a loopback gate that passes on a fixed list of read methods, pins the chain at one
+  finalized block and refuses and counts everything else; one refused write fails the run. The
+  endpoint is `MAINNET_FORK_RPC_URL`, or with `SHADENET_REQUIRE_FORK=1` also the keyless public
+  endpoints `eth.drpc.org`, `eth-mainnet.public.blastapi.io` and `mainnet.gateway.tenderly.co`,
+  each of which must report chain id 1 and serve state 1024 blocks behind its finalized block.
+  With none named the run prints `SKIP`. Exit code 3 and `FORK SOURCE UNAVAILABLE` mean the
+  endpoint, exit code 1 means the deploy or a step.
+- `scripts/deploy-contracts.mjs --fork` takes `--fork-out <dir> -- <command>`: after the deploy,
+  the read-back and the smoke it writes the record a real deploy would have written into `<dir>`
+  (network `<name>-fork`, the fork's loopback URL as its only endpoint, with the audit file and
+  the fork's library addresses), runs the command while the fork is up and exits with its code.
+  The flags are a usage error with `--broadcast` or `--from-broadcast`, the directory may not lie
+  in or around `network/`, `deploy/` or the bytecode manifest, and the fork must be the loopback
+  Anvil the script started. Neither gate changed, and there is no `network/mainnet-fork/`.
+- `crates/shadenet-rln/interop/member-lifecycle-run.sh --record <deployment.json>` is the same
+  lifecycle script the required Rust job runs on a plain Anvil, now also able to run from a
+  record: it adds a second member, a Rust node that admits a real proof and relays a payload,
+  an over-spend that the node slashes on chain (checked against the record's slash split from
+  the `SlashPayout` event and two balances), and the withdrawal after the record's unbonding
+  period. On the record's chain it also checks that the client offers a funding wallet and
+  never Anvil's published key when no key is named. The run fails if anything it or the node
+  prints names Sepolia or chain id 11155111. With `SHADENET_REQUIRE_NETNS=1` it runs in a network
+  namespace with loopback only (`loopback-only.sh`), where a client with no record given must
+  fail.
+- The Rust node reads `SHADE_TREE_CHAIN_ID` when it is started without a deployment record: every
+  RPC endpoint must report that chain before it serves a block, a log or a slash. Before, only a
+  node started from `SHADENET_RECORD` (which also starts Tor) was bound to a chain; a node given
+  `SHADE_TREE_GROUP_CONTRACT` and `SHADE_TREE_RPC_URL` read whichever chain the RPC served and
+  signed slashes for it. With a record the record's chain is used, as before. The node's on-chain
+  test now sets the variable for its Anvil.
+- A new workflow, `mainnet fork lifecycle`, runs it on pull requests that touch its inputs, on
+  main, daily and by hand, with the repository secret `MAINNET_FORK_RPC_URL` when there is one. It
+  is not a required check: an outage of a mainnet endpoint must not block a merge. What needs no
+  outside endpoint is in required checks: `scripts/fork-lifecycle.selftest.mjs` in the Node suite
+  and `scripts/fork-lifecycle.anvil.selftest.mjs` (the driver against a local Anvil standing in
+  for mainnet) in the Foundry job.
+- Not covered: the onion path, Elder Trees and session tickets (the client dials the node over
+  plain TCP), the node's own record reader (it starts Tor), finalized reads (an Anvil fork never
+  finalizes a new block), and any decision about mainnet: the economics are the placeholder's,
+  the Elder in the fork's record is a stand-in and the GatewayRegistry is one made on the fork.
+
 ### Contract assurance prep for the mainnet review: Slither, behaviour pins, gas snapshot, audit scope (#478 MN3)
 
 No contract source and no deployed bytecode changes.

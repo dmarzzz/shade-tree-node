@@ -33,7 +33,11 @@ exit code does not change), but it is not coverage: put `~/.foundry/bin` on `PAT
 before you claim the on-chain paths were exercised. The required Rust workspace job sets
 `SHADENET_REQUIRE_FOUNDRY=1` so an unavailable `anvil`, `forge` or `cast` fails the node
 on-chain test. The member lifecycle script uses the same setting for its two prerequisites,
-`anvil` and `forge`. Set it locally to require those checks. A suite that skips part of its
+`anvil` and `forge`. Set it locally to require those checks. The mainnet fork lifecycle
+(`scripts/fork-lifecycle.mjs`, see `docs/ONCHAIN-DEPLOY.md`) also needs a mainnet RPC endpoint:
+with none named it prints `SKIP`; `SHADENET_REQUIRE_FORK=1` makes it try the public endpoints and
+fail where it would have skipped, and `SHADENET_REQUIRE_NETNS=1` makes it fail unless the
+lifecycle can run with every network but loopback taken away. Its workflow sets all three. A suite that skips part of its
 work should print its own `SKIP <reason>` line at the start of a line so the
 runner can see it (`scripts/suite-skips.mjs`).
 

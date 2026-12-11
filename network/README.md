@@ -72,6 +72,28 @@ exactly the record's chain.
 numbers, no decision behind them). There is no mainnet record and nothing is deployed there; the
 deploy script refuses to broadcast from a placeholder.
 
+### `mainnet-fork`: a record that is never in this directory
+
+There is no `network/mainnet-fork/`, and there must not be one. `mainnet-fork` is the name of a
+record written for one run by `scripts/fork-lifecycle.mjs`, into a directory the caller owns,
+outside the repository's `network/` and `deploy/`. It is made from
+`network/mainnet/economics.json` at run time, so the fork always rehearses the economics the
+mainnet network would deploy with, and there is no second file to keep in step.
+
+```sh
+MAINNET_FORK_RPC_URL=<your node or provider> node scripts/fork-lifecycle.mjs
+```
+
+That forks Ethereum mainnet on an Anvil it starts on 127.0.0.1 (chain id 1 kept, the mainnet
+endpoint only read from), deploys the staking contracts there, writes the `mainnet-fork` record
+with the fork's own loopback URL as its only endpoint, and runs stake, prove, slash, exit and
+withdraw with the Rust client and the Rust node, each given that record. With no endpoint named
+it prints `SKIP`. A `mainnet-fork` record can be read by a client or a node on the machine that
+made it and nowhere else: its endpoint is a loopback `http` URL, which the fleet preflight refuses,
+and the chain it describes is gone when the run ends. What the run proves and what it leaves
+out is in [`docs/ONCHAIN-DEPLOY.md`](../docs/ONCHAIN-DEPLOY.md), "The lifecycle on a mainnet
+fork".
+
 ### Launch approval (`launch-approval.json`)
 
 On a chain where ETH has a price (Ethereum mainnet; the `realValue` field of the chain's row in
