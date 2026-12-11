@@ -65,6 +65,15 @@
 // "rehearsal": true AND whose chain allows rehearsals (testnets). The gate never reads the
 // network's name: a network called mainnet, or anything else, is gated.
 //
+// The launch approval: on a chain where ETH has a price (the chain's row in
+// packages/node/lib/stake-profiles.mjs; Ethereum mainnet today) every --broadcast and
+// --from-broadcast also needs network/<net>/launch-approval.json:
+//   { "schemaVersion": 1, "network": "<net>", "chainId": <the chain>, "status": "approved",
+//     "decisionRef": "who approved what, and where that is recorded",
+//     "covers": ["libraries", "contracts"] }
+// `covers` names the stages it approves, so the libraries can be approved on their own. Final
+// economics and ceremony keys do not stand in for it. A --fork run needs none.
+//
 // The deployer key comes from SHADE_TREE_DEPLOYER_KEY (hex) or, with --key-from-sops <file>, from
 // the sops-encrypted vault_shadenet_deployer_key (agent-devops secrets/shadenet/deployer.sops.yml;
 // SOPS_AGE_KEY_FILE must be set). It is passed to forge through the environment, never argv.
@@ -79,7 +88,7 @@ import { JsonRpcProvider, Wallet, getAddress } from "ethers";
 import { validateDeploymentRecord as validateClientRecord } from "../packages/node/lib/network-record.mjs";
 import { jsonRpcCall, rpcOrigin } from "../packages/node/lib/rpc-safety.mjs";
 import {
-  forgeLibraryArgs, isRehearsalChain, libraryAddressProblems, libraryAddressesFor, manifestText, parseChainId,
+  forgeLibraryArgs, isRealValueChain, isRehearsalChain, libraryAddressProblems, libraryAddressesFor, manifestText, parseChainId,
   stakeProfileAllowsChain, stakeProfileChains, withLibraryAddresses,
 } from "../packages/node/lib/stake-profiles.mjs";
 import { normalizedRuntime, validateDeploymentRecord as preflightRecord, validatePublicStakeOnchain } from "../deploy/v4/preflight.mjs";
@@ -218,6 +227,48 @@ export function productionGate(opts, econ, lock, chainId) {
     return `${why} deploys only with ceremony keys (H3); testdata/zk-artifacts.lock.json still records the dev setup`;
   }
   return null;
+}
+
+// The second gate, on a chain where ETH has a price (isRealValueChain: a property of the chain's
+// row in stake-profiles.mjs, not a chain id written here). The production gate above says the
+// numbers and the keys are decided. It does not say anyone decided to spend real ETH: the
+// committed lock already records a complete ceremony, so the day a mainnet bond was set to
+// final, `--deploy-libraries --broadcast` would have sent two creations with no launch decision
+// on file, before a record template or an operator authorization was even read. That decision is
+// a file the owner writes, network/<net>/launch-approval.json, and it names the stages it
+// covers so the libraries can be approved before the contracts are.
+export const LAUNCH_STAGES = Object.freeze(["libraries", "contracts"]);
+export const launchStage = (opts) => (opts.deployLibraries ? "libraries" : "contracts");
+
+// Why `approval` (the parsed file; undefined when there is none) does not approve `stage` of
+// this network on this chain, or null when it does. One reason at a time, the first that holds.
+export function launchApprovalProblem(approval, { network, chainId, stage }) {
+  if (approval === undefined) return "the file does not exist";
+  if (!isObject(approval)) return "it must be a JSON object";
+  if (approval.schemaVersion !== 1) return "schemaVersion must be 1";
+  if (approval.network !== network) return `network must be "${network}" (it says ${JSON.stringify(approval.network) ?? "nothing"})`;
+  if (approval.chainId !== chainId) return `chainId must be ${chainId}, the chain this network deploys to (it says ${JSON.stringify(approval.chainId) ?? "nothing"})`;
+  if (approval.status !== "approved") return `status must be "approved" (it says ${JSON.stringify(approval.status) ?? "nothing"})`;
+  if (!nonEmpty(approval.decisionRef)) return "decisionRef must say who approved what, and where that is recorded";
+  const covers = approval.covers;
+  if (!Array.isArray(covers) || covers.length === 0 || covers.some((name) => !LAUNCH_STAGES.includes(name)) || new Set(covers).size !== covers.length) {
+    return `covers must list the stages it approves, each once, from: ${LAUNCH_STAGES.join(", ")}`;
+  }
+  if (!covers.includes(stage)) return `it covers ${covers.join(", ")} and not the ${stage} stage`;
+  return null;
+}
+
+// Null when this run may go on, else the refusal. `file` is how the approval file is shown.
+export function launchGate(opts, chainId, approval, file = `network/${opts.network}/launch-approval.json`) {
+  if (!(opts.broadcast || opts.fromBroadcast) || !isRealValueChain(chainId)) return null;
+  const stage = launchStage(opts);
+  const problem = launchApprovalProblem(approval, { network: opts.network, chainId, stage });
+  if (problem === null) return null;
+  const head = `chain ${chainId} is a real-value chain, so the ${stage} stage of network "${opts.network}" needs a recorded launch approval`;
+  if (approval === undefined) {
+    return `${head}, and ${file} does not exist. Final economics (H2) and ceremony keys (H3) settle the numbers and the keys; they do not approve spending real ETH. The owner records that decision in ${file}: schemaVersion 1, network, chainId, status "approved", decisionRef, and covers (${LAUNCH_STAGES.join(", ")}). Nothing was sent.`;
+  }
+  return `${head}, and ${file} does not give one: ${problem}. Nothing was sent.`;
 }
 
 export function deployEnv(econ, { gatewayRegistry, deployOut, rpcUrl, chainId }) {
@@ -567,7 +618,7 @@ async function createLibraries(url, key, manifest, artifacts, { fresh }) {
 
 const pairOf = (created) => Object.fromEntries(created.map(({ name, address }) => [name, address]));
 
-async function deployLibraries({ opts, econ, lock, chainId, manifest, rpcUrls, netDir, econPath }) {
+async function deployLibraries({ opts, econ, lock, chainId, manifest, rpcUrls, netDir, econPath, launchApproval }) {
   if (libraryAddressesFor(manifest, chainId)) fail(`${shown(opts.manifestPath)} already pins the Poseidon libraries for chain ${chainId}; there is nothing to deploy`);
   const artifacts = libraryArtifacts(manifest);
   const fork = opts.fork ? await startFork(rpcUrls[0]) : null;
@@ -602,6 +653,7 @@ async function deployLibraries({ opts, econ, lock, chainId, manifest, rpcUrls, n
       ceremonyStatus: lock.ceremony?.status ?? null,
       deployer,
       transactions: created.map(({ name, address, hash, gasUsed }) => ({ contract: name, address, hash, gasUsed: gasUsed.toString() })),
+      ...(launchApproval ? { launchApprovalSha256: launchApproval.sha256 } : {}),
     };
     mkdirSync(netDir, { recursive: true });
     writeFileSync(join(netDir, "libraries-deploy.json"), JSON.stringify(audit, null, 2) + "\n");
@@ -640,11 +692,27 @@ async function main() {
   const lock = JSON.parse(readFileSync(join(ROOT, "testdata/zk-artifacts.lock.json"), "utf8"));
   const gate = productionGate(opts, econ, lock, chainId);
   if (gate) fail(gate);
+  // The launch approval, read only where it is needed: a real-value chain, a real broadcast. It
+  // sits before the library branch and before the first RPC call of either stage.
+  let launchApproval = null;
+  if ((opts.broadcast || opts.fromBroadcast) && isRealValueChain(chainId)) {
+    const approvalPath = join(netDir, "launch-approval.json");
+    let approval;
+    if (existsSync(approvalPath)) {
+      try { approval = JSON.parse(readFileSync(approvalPath, "utf8")); } catch (error) { fail(`${shown(approvalPath)} is not JSON (${error.message}), so it approves nothing. Nothing was sent.`); }
+    }
+    const closed = launchGate(opts, chainId, approval, shown(approvalPath));
+    if (closed) fail(closed);
+    launchApproval = { sha256: sha256File(approvalPath) };
+    console.log(`  launch approval: ${shown(approvalPath)} covers the ${launchStage(opts)} stage (${approval.decisionRef.trim()})`);
+    // Shown, not enforced: how much outside verification a launch waits for is the owner's call.
+    console.log(`  the ceremony's independent verifier statement is "${lock.ceremony?.independentVerifierStatement?.status ?? "not recorded"}" in testdata/zk-artifacts.lock.json`);
+  }
 
   const manifest = JSON.parse(readFileSync(opts.manifestPath, "utf8"));
   const manifestProblems = libraryAddressProblems(manifest);
   if (manifestProblems.length) fail(`${shown(opts.manifestPath)}: ${manifestProblems.join("; ")}`);
-  if (opts.deployLibraries) return deployLibraries({ opts, econ, lock, chainId, manifest, rpcUrls, netDir, econPath });
+  if (opts.deployLibraries) return deployLibraries({ opts, econ, lock, chainId, manifest, rpcUrls, netDir, econPath, launchApproval });
 
   const template = loadTemplate(opts, netDir);
   const gatewayRegistry = opts.gatewayRegistry || template.elder.gatewayRegistry;
@@ -762,6 +830,7 @@ async function main() {
       ceremonyStatus: lock.ceremony?.status ?? null,
       deployer: run.transactions[0]?.transaction?.from ?? null,
       transactions: creations.map((tx) => ({ contract: tx.contractName, address: tx.contractAddress, hash: tx.hash })),
+      ...(launchApproval ? { launchApprovalSha256: launchApproval.sha256 } : {}),
       ...(opts.fromBroadcast ? { note: "recorded with --from-broadcast: the creations were already on chain (the --broadcast run stopped before the record was written) and this run sent nothing" } : {}),
     };
 

@@ -1,20 +1,23 @@
 // scripts/deploy-contracts.mjs unit checks (fast lane, no chain): economics validation, the
 // network's chain id and RPC, the env handed to DeployRegistry.s.sol, argument parsing, the
-// production gate, the record template, the questions asked of the record's own endpoints (against
-// stubs and a loopback HTTP server) and the gas gates. The end-to-end run on a chain id 1
+// production gate, the launch approval, the record template, the registry's interface, the library
+// checkpoint, the questions asked of the record's own endpoints (against stubs and a loopback
+// HTTP server) and the gas gates. The end-to-end run on a chain id 1
 // Anvil is scripts/deploy-contracts.anvil.selftest.mjs; the `--fork` rehearsal needs an RPC of
 // the network's chain and runs by hand or in the staging workflow.
 //
 //   node scripts/deploy-contracts.selftest.mjs
 
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  DEPLOY_GAS, GAS_PRICE_HEADROOM, LIBRARY_GAS, RECORD_READ_BACK, buildRecord, deployEnv, deployRpcUrls, deployedFromBroadcast, draftRecordErrors, expectedChainId,
-  gasGate, libraryDeployGas, parseArgs, productionGate, recordEndpointName, recordEndpointProblems, recordEndpointReadBack, recordRpcUrlsFor, sourcifyVerifyUrl,
-  stakedRoot, templateProblems, validateEconomics,
+  DEPLOY_GAS, GAS_PRICE_HEADROOM, LAUNCH_STAGES, LIBRARY_GAS, RECORD_READ_BACK, buildRecord, deployEnv, deployRpcUrls,
+  deployedFromBroadcast, draftRecordErrors, expectedChainId, gasGate, launchApprovalProblem, launchGate,
+  libraryDeployGas, parseArgs, productionGate, recordEndpointName, recordEndpointProblems, recordEndpointReadBack, recordRpcUrlsFor,
+  sourcifyVerifyUrl, stakedRoot, templateProblems, validateEconomics,
 } from "./deploy-contracts.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -136,6 +139,74 @@ for (const rehearsal of ["true", 1, "yes", {}, [true], null, false]) {
 ok(/does not allow/.test(productionGate({ network: "mainnet", broadcast: true }, { ...copy(mainnetEcon), rehearsal: true }, doneLock, MAINNET_ID) || ""), "marking a chain id 1 network as a rehearsal exempts nothing: rehearsals are for testnets");
 for (const chainId of [undefined, null, "11155111", 31337]) {
   ok(productionGate({ network: "staging", broadcast: true }, { ...unmarked, rehearsal: true }, doneLock, chainId) !== null, `a rehearsal on chain ${JSON.stringify(chainId) ?? "undefined"} is gated`);
+}
+
+// ---- the launch approval: a real-value chain needs the owner's recorded decision ----
+// Final economics and ceremony keys used to be enough on every chain. The committed lock already
+// says the ceremony is complete, so the day the mainnet bond became final both stages would have
+// broadcast with no launch decision on file.
+console.log("the launch approval:");
+const finalMainnet = { ...copy(mainnetEcon), status: "final" };
+const approved = { schemaVersion: 1, network: "mainnet", chainId: MAINNET_ID, status: "approved", decisionRef: "selftest: owner approval, issue and date", covers: ["libraries", "contracts"] };
+const contractsRun = { network: "mainnet", broadcast: true };
+const librariesRun = { network: "mainnet", broadcast: true, deployLibraries: true };
+const recordingRun = { network: "mainnet", fromBroadcast: "run-latest.json" };
+ok(realLock.ceremony.status === "complete" && realLock.trust !== "UNTRUSTED-TESTNET" && productionGate(contractsRun, finalMainnet, realLock, MAINNET_ID) === null && productionGate(librariesRun, finalMainnet, realLock, MAINNET_ID) === null, "with a final bond the production gate is open on mainnet today: the committed lock already records a complete ceremony");
+for (const [stage, run] of [["contracts", contractsRun], ["libraries", librariesRun], ["contracts", recordingRun]]) {
+  const refusal = launchGate(run, MAINNET_ID, undefined) || "";
+  ok(/real-value chain/.test(refusal) && refusal.includes(`the ${stage} stage`) && /network\/mainnet\/launch-approval\.json does not exist/.test(refusal) && /Nothing was sent/.test(refusal), `final economics, a complete ceremony and no approval: ${run.fromBroadcast ? "recording" : "broadcasting"} the ${stage} stage on chain 1 is refused, and the refusal names the missing file`);
+}
+ok(launchGate(contractsRun, MAINNET_ID, approved) === null && launchGate(librariesRun, MAINNET_ID, approved) === null && launchGate(recordingRun, MAINNET_ID, approved) === null, "an approval that covers both stages opens both");
+const malformedApprovals = [
+  ["a JSON array", () => [approved], /must be a JSON object/],
+  ["null", () => null, /must be a JSON object/],
+  ["a string", () => "approved", /must be a JSON object/],
+  ["no schemaVersion", (a) => { delete a.schemaVersion; return a; }, /schemaVersion must be 1/],
+  ["schemaVersion 2", (a) => { a.schemaVersion = 2; return a; }, /schemaVersion must be 1/],
+  ["another network's name", (a) => { a.network = "sepolia"; return a; }, /network must be "mainnet" \(it says "sepolia"\)/],
+  ["no network", (a) => { delete a.network; return a; }, /network must be "mainnet"/],
+  ["Sepolia's chain id", (a) => { a.chainId = SEPOLIA_ID; return a; }, /chainId must be 1, the chain this network deploys to \(it says 11155111\)/],
+  ["the chain id as a string", (a) => { a.chainId = "1"; return a; }, /chainId must be 1/],
+  ["no chain id", (a) => { delete a.chainId; return a; }, /chainId must be 1/],
+  ["status pending", (a) => { a.status = "pending"; return a; }, /status must be "approved" \(it says "pending"\)/],
+  ["status true", (a) => { a.status = true; return a; }, /status must be "approved"/],
+  ["no status", (a) => { delete a.status; return a; }, /status must be "approved"/],
+  ["an empty decisionRef", (a) => { a.decisionRef = ""; return a; }, /decisionRef must say/],
+  ["a blank decisionRef", (a) => { a.decisionRef = "   "; return a; }, /decisionRef must say/],
+  ["no decisionRef", (a) => { delete a.decisionRef; return a; }, /decisionRef must say/],
+  ["a decisionRef that is not text", (a) => { a.decisionRef = { by: "someone" }; return a; }, /decisionRef must say/],
+  ["no covers", (a) => { delete a.covers; return a; }, /covers must list/],
+  ["empty covers", (a) => { a.covers = []; return a; }, /covers must list/],
+  ["covers as a string", (a) => { a.covers = "contracts"; return a; }, /covers must list/],
+  ["an unknown stage in covers", (a) => { a.covers = ["contracts", "everything"]; return a; }, /covers must list/],
+  ["a stage named twice", (a) => { a.covers = ["contracts", "contracts"]; return a; }, /covers must list/],
+];
+for (const [name, mutate, pattern] of malformedApprovals) {
+  const approval = mutate(copy(approved));
+  const refusals = [contractsRun, librariesRun, recordingRun].map((run) => launchGate(run, MAINNET_ID, approval) || "");
+  ok(refusals.every((refusal) => pattern.test(refusal) && /does not give one/.test(refusal)), `an approval with ${name} approves nothing, and the refusal says which field (${(refusals[0].match(/does not give one: (.*)\. Nothing/) || [])[1]})`);
+}
+const librariesOnly = { ...copy(approved), covers: ["libraries"] };
+const contractsOnly = { ...copy(approved), covers: ["contracts"] };
+ok(launchGate(librariesRun, MAINNET_ID, librariesOnly) === null && /covers libraries and not the contracts stage/.test(launchGate(contractsRun, MAINNET_ID, librariesOnly) || "") && /not the contracts stage/.test(launchGate(recordingRun, MAINNET_ID, librariesOnly) || ""), "an approval that covers only the libraries lets the libraries through and still refuses the contracts");
+ok(launchGate(contractsRun, MAINNET_ID, contractsOnly) === null && /covers contracts and not the libraries stage/.test(launchGate(librariesRun, MAINNET_ID, contractsOnly) || ""), "and one that covers only the contracts does not approve the libraries");
+ok(LAUNCH_STAGES.join() === "libraries,contracts" && launchApprovalProblem(approved, { network: "mainnet", chainId: MAINNET_ID, stage: "verify" }) !== null, "the stages are the libraries and the contracts; an approval covers nothing else");
+ok(launchGate({ network: "mainnet", fork: true }, MAINNET_ID, undefined) === null && launchGate({ network: "mainnet", fork: true, deployLibraries: true }, MAINNET_ID, undefined) === null, "a fork rehearsal on chain 1 needs no approval, for either stage");
+for (const network of ["sepolia", "sepolia-staging"]) {
+  ok([{ network, broadcast: true }, { network, broadcast: true, deployLibraries: true }, { network, fromBroadcast: "run.json" }, { network, fork: true }].every((run) => launchGate(run, SEPOLIA_ID, undefined) === null), `${network} on Sepolia needs no launch approval: its flow is as it was`);
+}
+ok(productionGate({ network: "sepolia-staging", broadcast: true }, stagingEcon, realLock, SEPOLIA_ID) === null && productionGate({ network: "sepolia", broadcast: true }, finalEcon, doneLock, SEPOLIA_ID) === null && /H2/.test(productionGate({ network: "sepolia", broadcast: true }, placeholderEcon, doneLock, SEPOLIA_ID) || ""), "and the production gate there decides as before");
+for (const chainId of [31337, 17000, "1", undefined, null]) {
+  ok(launchGate({ network: "x", broadcast: true }, chainId, undefined) !== null, `a chain with no row that says otherwise (${JSON.stringify(chainId) ?? "undefined"}) is treated as real value`);
+}
+ok(launchGate({ network: "mainnet", broadcast: true }, MAINNET_ID, { ...copy(approved), network: "mainnet-staging" }) !== null && launchGate({ network: "mainnet-staging", broadcast: true }, MAINNET_ID, approved, "x/launch-approval.json").includes("x/launch-approval.json"), "an approval is for one network; the refusal names the file as the caller shows it");
+ok(!/launch-approval/.test(spawnSync("git", ["ls-files", "network"], { cwd: ROOT, encoding: "utf8" }).stdout), "no launch approval is committed for any network: the real-value gate is closed on this tree");
+{
+  const mainText = SOURCE.slice(SOURCE.indexOf("async function main()"));
+  const at = (needle) => mainText.indexOf(needle);
+  ok(at("const closed = launchGate(opts, chainId, approval") > 0 && at("if (closed) fail(closed);") > at("const closed = launchGate(") && at("if (closed) fail(closed);") < at("if (opts.deployLibraries) return deployLibraries(") && at("if (closed) fail(closed);") < at("await startFork(") && at("if (closed) fail(closed);") < at("await requireChain("), "main closes the launch gate before the library branch and before the first RPC call");
+  ok(/\n  if \(\(opts\.broadcast \|\| opts\.fromBroadcast\) && isRealValueChain\(chainId\)\) \{\n    const approvalPath = join\(netDir, "launch-approval\.json"\);/.test(mainText) && /if \(existsSync\(approvalPath\)\) \{\n\s+try \{ approval = JSON\.parse\(readFileSync\(approvalPath, "utf8"\)\); \}/.test(mainText), "it reads the approval from the network directory for every broadcast and recording on a real-value chain");
+  ok(!/isRealValueChain\([^)]*\b1\b/.test(SOURCE) && !/chainId === 1\b/.test(SOURCE), "the script names no real-value chain itself: it asks the chain's row");
 }
 
 // --from-broadcast: forge's broadcast file stands in for the script's own output.
