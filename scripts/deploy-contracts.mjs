@@ -1,29 +1,67 @@
 #!/usr/bin/env node
 // Deploy the ShadeNet staking contracts for one network from its economics file, read every
 // value back from the chain, and write the network's deployment record. This is the one script
-// the staging rehearsal (M7) and the production launch (M8) run; between them only
-// network/<net>/economics.json (H2) and the ceremony's verifier (H3) change.
+// a rehearsal and a production launch run, on any chain the public-stake-v1 profile allows
+// (packages/node/lib/stake-profiles.mjs: Sepolia and Ethereum mainnet). Between two networks
+// only their own inputs differ: network/<net>/economics.json and the network's record template.
 //
 //   node scripts/deploy-contracts.mjs --network sepolia-staging --fork
-//       rehearse on an anvil fork of Sepolia: deploy, read back, then run the staking smoke
-//       (register -> exit -> 24 h -> withdraw -> slash) with time warped; writes nothing under network/
+//       rehearse on an anvil fork of the network's chain: deploy, read back, then run the staking
+//       smoke (register -> exit -> 24 h -> withdraw -> slash) with time warped; writes nothing
+//       under network/
 //   node scripts/deploy-contracts.mjs --network sepolia-staging --broadcast [--verify]
 //       deploy for real; writes network/<net>/deployment.json and network/<net>/contracts-deploy.json
 //   node scripts/deploy-contracts.mjs --network sepolia-staging --from-broadcast <run-latest.json> [--verify]
 //       the creations are already on chain (a broadcast that stopped before the record was written):
 //       send nothing, take addresses and hashes from forge's broadcast file, then read back, write
 //       the record and verify exactly as --broadcast does
+//   node scripts/deploy-contracts.mjs --network <net> --deploy-libraries --fork | --broadcast [--verify]
+//       a chain the bytecode manifest pins no Poseidon libraries for: create PoseidonT2 and
+//       PoseidonT3 there, hold their runtime to the manifest's hashes and report the gas. With
+//       --broadcast it writes the pair into the manifest under the chain id and writes
+//       network/<net>/libraries-deploy.json. Once per chain, before the four contracts.
+//
+// Per-network inputs (nothing is taken from another network's files):
+//   network/<net>/economics.json   tiers, bonds, unbonding, slash split, and
+//                                  "chainId": the chain the network is on
+//                                  "rehearsal": true marks a rehearsal network (see the gate below)
+//   the record template            network/<net>/deployment.json when it exists (a hand-written
+//                                  pending record, or the live record on a redeploy), else
+//                                  --record-template <file>. It must carry this network's own
+//                                  security block (proofArtifacts, scope, decisionRef) and
+//                                  admission.operatorAuthorization.
 //
 // Options:
 //   --network <name>         network/<name>/economics.json is the input            (required)
-//   --rpc-url <url>          Sepolia RPC (also the fork source)   (SHADE_TREE_RPC_URL, else public)
+//   --chain-id <id>          the network's chain when economics.json names none; when both name
+//                            one they must agree. Checked against the profile's allowlist, and the
+//                            RPC must report exactly this id.
+//   --rpc-url <url[,url]>    the RPC to deploy through, also the fork source (SHADE_TREE_RPC_URL).
+//                            Only Sepolia has a public default; any other chain needs one named.
+//   --record-rpc-url <url[,url]>
+//                            the public endpoints written into the record. On Sepolia the
+//                            default is the deploy RPC; on any other chain a real deploy must pass
+//                            it. The deploy RPC may be your own node or carry a key; the record is
+//                            public and takes credential-free https URLs only.
+//   --record-template <file> the record to build on, for a network with no deployment.json yet
 //   --gateway-registry <0x>  GatewayRegistry to record (reused, never redeployed)
-//                            (default: network/sepolia/deployment.json elder.gatewayRegistry)
+//                            (default: the template's elder.gatewayRegistry). It must have code
+//                            on the network's chain.
 //   --fork | --broadcast | --from-broadcast <file>
 //                            rehearse on a fork, send real transactions, or record transactions
 //                            already sent (exactly one)
+//   --deploy-libraries       deploy the two Poseidon libraries (with --fork or --broadcast)
 //   --verify                 after --broadcast or --from-broadcast: source-verify on Sourcify, and
 //                            on Etherscan when ETHERSCAN_API_KEY is set
+//   --network-root <dir>     where network/<name>/ lives                       (default: network/)
+//   --bytecode-manifest <f>  the bytecode manifest to read, and to write library addresses into
+//                            (default: deploy/v4/public-stake-v1-bytecode.json). These two exist
+//                            for rehearsals and tests that must not touch the committed files.
+//
+// The production gate: every --broadcast and --from-broadcast needs final economics (H2) and
+// ceremony keys (H3). The only exemption is a network whose economics.json says
+// "rehearsal": true AND whose chain allows rehearsals (testnets). The gate never reads the
+// network's name: a network called mainnet, or anything else, is gated.
 //
 // The deployer key comes from SHADE_TREE_DEPLOYER_KEY (hex) or, with --key-from-sops <file>, from
 // the sops-encrypted vault_shadenet_deployer_key (agent-devops secrets/shadenet/deployer.sops.yml;
@@ -33,14 +71,17 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { dirname, join, relative } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Wallet, getAddress } from "ethers";
+import { JsonRpcProvider, Wallet, getAddress } from "ethers";
 import { validateDeploymentRecord as validateClientRecord } from "../packages/node/lib/network-record.mjs";
-import { validateDeploymentRecord as preflightRecord, validatePublicStakeOnchain } from "../deploy/v4/preflight.mjs";
+import {
+  forgeLibraryArgs, isRehearsalChain, libraryAddressProblems, libraryAddressesFor, manifestText, parseChainId,
+  stakeProfileAllowsChain, stakeProfileChains, withLibraryAddresses,
+} from "../packages/node/lib/stake-profiles.mjs";
+import { normalizedRuntime, validateDeploymentRecord as preflightRecord, validatePublicStakeOnchain } from "../deploy/v4/preflight.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-const SEPOLIA = 11155111;
 const MIN_UNBONDING = 3720; // ratePolicy root freshness 60 + epoch 60 + slash confirmation 3600
 // ADR 0012: the record carries an RPC failover list. A full-history endpoint goes first (publicnode
 // answered eth_getLogs / receipts with nothing during the M7 rehearsal); publicnode stays as fallback.
@@ -50,17 +91,42 @@ const PUBLIC_RPCS = ["https://rpc.sepolia.ethpandaops.io", "https://sepolia.gate
 const rpcList = (v) => String(v).split(",").map((s) => s.trim()).filter(Boolean);
 const ANVIL_KEY_0 = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
 
-const fail = (message) => { console.error(`deploy-contracts: ${message}`); process.exit(1); };
+const PROFILE = "public-stake-v1";
+const LIBRARY_NAMES = ["PoseidonT2", "PoseidonT3"];
+// PUBLIC_RPCS above are Sepolia endpoints, so they are the default for that chain id and no
+// other. A chain without an entry has no default: the operator names the endpoint.
+const DEFAULT_RPCS = { 11155111: PUBLIC_RPCS };
+// forge reads these two from the environment; read its output from wherever it wrote it.
+const OUT_DIR = resolve(ROOT, process.env.FOUNDRY_OUT || "out");
+const BROADCAST_DIR = resolve(ROOT, process.env.FOUNDRY_BROADCAST || "broadcast");
+const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+// A path as a message shows it: relative inside the repository, absolute outside it.
+const shown = (path) => { const rel = relative(ROOT, path); return rel.startsWith("..") ? path : rel; };
+const nonEmpty = (v) => typeof v === "string" && v.trim() !== "";
 
-export function parseArgs(argv) {
-  const opts = { network: null, rpcUrls: rpcList(process.env.SHADE_TREE_RPC_URL || PUBLIC_RPCS.join(",")), gatewayRegistry: null, fork: false, broadcast: false, fromBroadcast: null, verify: false, keyFromSops: null };
+// A failure must not leave the rehearsal fork running: process.exit skips `finally`.
+let activeFork = null;
+const fail = (message) => { activeFork?.stop(); console.error(`deploy-contracts: ${message}`); process.exit(1); };
+
+export function parseArgs(argv, env = process.env) {
+  const opts = {
+    network: null, chainId: null, rpcUrls: env.SHADE_TREE_RPC_URL ? rpcList(env.SHADE_TREE_RPC_URL) : null, recordRpcUrls: null,
+    recordTemplate: null, gatewayRegistry: null, deployLibraries: false, fork: false, broadcast: false, fromBroadcast: null,
+    verify: false, keyFromSops: null, networkRoot: join(ROOT, "network"), manifestPath: join(ROOT, "deploy/v4/public-stake-v1-bytecode.json"),
+  };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const value = () => { const v = argv[++i]; if (v == null || v.startsWith("--")) throw new Error(`${arg} needs a value`); return v; };
     if (arg === "--network") opts.network = value();
+    else if (arg === "--chain-id") { opts.chainId = parseChainId(value()); if (opts.chainId === null) throw new Error("--chain-id needs a decimal chain id"); }
     else if (arg === "--rpc-url") opts.rpcUrls = rpcList(value());
+    else if (arg === "--record-rpc-url") opts.recordRpcUrls = rpcList(value());
+    else if (arg === "--record-template") opts.recordTemplate = value();
     else if (arg === "--gateway-registry") opts.gatewayRegistry = value();
     else if (arg === "--key-from-sops") opts.keyFromSops = value();
+    else if (arg === "--network-root") opts.networkRoot = resolve(value());
+    else if (arg === "--bytecode-manifest") opts.manifestPath = resolve(value());
+    else if (arg === "--deploy-libraries") opts.deployLibraries = true;
     else if (arg === "--fork") opts.fork = true;
     else if (arg === "--broadcast") opts.broadcast = true;
     else if (arg === "--from-broadcast") opts.fromBroadcast = value();
@@ -70,6 +136,10 @@ export function parseArgs(argv) {
   if (!opts.network || !/^[a-z0-9-]+$/.test(opts.network)) throw new Error("--network <name> is required");
   if ([opts.fork, opts.broadcast, opts.fromBroadcast !== null].filter(Boolean).length !== 1) throw new Error("pass exactly one of --fork, --broadcast or --from-broadcast <file>");
   if (opts.verify && opts.fork) throw new Error("--verify only applies to --broadcast and --from-broadcast");
+  if (opts.deployLibraries && opts.fromBroadcast !== null) throw new Error("--deploy-libraries runs with --fork or --broadcast");
+  for (const [flag, list] of [["--rpc-url", opts.rpcUrls], ["--record-rpc-url", opts.recordRpcUrls]]) {
+    if (list && list.length === 0) throw new Error(`${flag} needs at least one endpoint`);
+  }
   return opts;
 }
 
@@ -81,6 +151,10 @@ export function validateEconomics(econ, network) {
   const isWei = (v) => typeof v === "string" && /^[1-9][0-9]*$/.test(v);
   if (econ?.schemaVersion !== 1) bad("schemaVersion", "must be 1");
   if (econ?.network !== network) bad("network", `must be "${network}"`);
+  // The chain is optional here because --chain-id can name it (expectedChainId); when the file
+  // names one it is held to the profile's allowlist, type included ("1" is not 1).
+  if (econ?.chainId !== undefined && !stakeProfileAllowsChain(PROFILE, econ.chainId)) bad("chainId", `must be one of ${stakeProfileChains(PROFILE).join(", ")} (the chains ${PROFILE} allows)`);
+  if (econ?.rehearsal !== undefined && typeof econ.rehearsal !== "boolean") bad("rehearsal", "must be true or false");
   if (!["placeholder", "final"].includes(econ?.status)) bad("status", "must be placeholder or final");
   if (typeof econ?.decisionRef !== "string" || !econ.decisionRef) bad("decisionRef", "must say who set these numbers and when");
   const tiers = Array.isArray(econ?.tiers) ? econ.tiers : [];
@@ -99,22 +173,58 @@ export function validateEconomics(econ, network) {
   return errors;
 }
 
-// The production network (network/sepolia) broadcasts only after both human gates: final
-// economics (H2) and a completed trusted-setup ceremony whose keys the lock records (H3).
-export function productionGate(opts, econ, lock) {
-  if (opts.network !== "sepolia" || !(opts.broadcast || opts.fromBroadcast)) return null;
-  if (econ.status !== "final") return "the production network deploys only from final economics (H2); status is still placeholder";
+// Which chain a network is on. Its economics.json says so ("chainId"), or --chain-id does; when
+// both do they must agree, and when neither does nothing is assumed. The result is on the
+// profile's allowlist or this throws: every later step (the RPC check, the forge run, the
+// broadcast folder, the record, source verification) takes the chain from here.
+export function expectedChainId(opts, econ) {
+  const fromFile = econ?.chainId;
+  const fromFlag = opts.chainId ?? undefined;
+  if (fromFile !== undefined && fromFlag !== undefined && fromFile !== fromFlag) {
+    throw new Error(`--chain-id ${fromFlag} contradicts "chainId": ${JSON.stringify(fromFile)} in network/${opts.network}/economics.json`);
+  }
+  const chainId = fromFile ?? fromFlag;
+  if (chainId === undefined) throw new Error(`network "${opts.network}" names no chain: add "chainId" to its economics.json or pass --chain-id`);
+  if (!stakeProfileAllowsChain(PROFILE, chainId)) throw new Error(`chain id ${JSON.stringify(chainId)} is not allowed for ${PROFILE} (allowed: ${stakeProfileChains(PROFILE).join(", ")})`);
+  return chainId;
+}
+
+// The RPC list to deploy through. An explicit list (--rpc-url, SHADE_TREE_RPC_URL) always wins;
+// without one only a chain with a public default has anything to fall back to.
+export function deployRpcUrls(opts, chainId) {
+  if (opts.rpcUrls?.length) return opts.rpcUrls;
+  if (Object.hasOwn(DEFAULT_RPCS, chainId)) return DEFAULT_RPCS[chainId];
+  throw new Error(`chain id ${chainId} has no default RPC: pass --rpc-url (or set SHADE_TREE_RPC_URL)`);
+}
+
+// Every broadcast, and every recording of one, passes both human gates: final economics (H2)
+// and a completed trusted-setup ceremony whose keys the lock records (H3). A fork sends nothing
+// real and is never gated. The one exemption is a rehearsal network, and that is a field the
+// network's own economics.json carries ("rehearsal": true), honoured only on a chain that allows
+// rehearsals. The network's NAME decides nothing: this function used to exempt everything not
+// called "sepolia", so a network called "mainnet" would have deployed from placeholder numbers.
+export function productionGate(opts, econ, lock, chainId) {
+  if (!(opts.broadcast || opts.fromBroadcast)) return null;
+  const marked = econ?.rehearsal === true;
+  if (marked && isRehearsalChain(chainId)) return null;
+  const why = marked
+    ? `network "${opts.network}" is marked as a rehearsal, which chain id ${chainId} does not allow, so it`
+    : `network "${opts.network}" is not marked as a rehearsal ("rehearsal": true in its economics.json), so it`;
+  if (econ?.status !== "final") return `${why} deploys only from final economics (H2); status is still ${econ?.status}`;
   if (lock?.ceremony?.status !== "complete" || lock?.trust === "UNTRUSTED-TESTNET") {
-    return "the production network deploys only with ceremony keys (H3); testdata/zk-artifacts.lock.json still records the dev setup";
+    return `${why} deploys only with ceremony keys (H3); testdata/zk-artifacts.lock.json still records the dev setup`;
   }
   return null;
 }
 
-export function deployEnv(econ, { gatewayRegistry, deployOut, rpcUrl }) {
+export function deployEnv(econ, { gatewayRegistry, deployOut, rpcUrl, chainId }) {
+  if (!stakeProfileAllowsChain(PROFILE, chainId)) throw new Error(`deployEnv: chain id ${JSON.stringify(chainId)} is not allowed for ${PROFILE}`);
   const tier8 = econ.tiers.find((tier) => tier.limit === 8);
   const extra = econ.tiers.filter((tier) => tier.limit !== 8);
   return {
     SHADE_TREE_PUBLIC_STAKE_PROFILE: "1",
+    // DeployRegistry.s.sol refuses to broadcast unless the chain it is on equals this.
+    SHADE_TREE_EXPECTED_CHAIN_ID: String(chainId),
     SHADE_TREE_DEPLOY_STAKED: "1",
     SHADE_TREE_DEPLOY_REGISTRY: "0",
     SHADE_TREE_GATEWAY_REGISTRY: gatewayRegistry,
@@ -132,22 +242,39 @@ export function deployEnv(econ, { gatewayRegistry, deployOut, rpcUrl }) {
 
 // The 2026-09-30 production deploy stopped after three of four contract creations: the deployer
 // held 0.007 ETH and the gas price doubled mid-run, so the set had to be finished by hand. A
-// broadcast now starts only when the deployer can pay for all four creations at several times
-// the current gas price.
+// broadcast now starts only when the deployer can pay for every creation it leads to at several
+// times the current gas price.
 export const DEPLOY_GAS = 5_000_000n; // the four CREATE gas limits forge sets sum to 4,853,545 (fork run, 2026-10-05)
+// The two Poseidon libraries a chain needs once, before the four contracts: PoseidonT2 2,323,240
+// and PoseidonT3 3,612,854 gas used, 5,936,094 together (chain id 1 Anvil and a mainnet fork,
+// 2026-12-11), 7,716,923 with the 1.3x limit this script sets. All six creations used 9,669,579.
+// Both constants are measured under mainnet's gas rules of that date; a chain with other rules
+// (Sepolia since 2026-10-06) needs more, which is why the library gate also asks the node.
+export const LIBRARY_GAS = 8_000_000n;
 export const GAS_PRICE_HEADROOM = 4n;
 const ethString = (wei) => { const s = BigInt(wei).toString().padStart(19, "0"); return `${s.slice(0, -18)}.${s.slice(-18, -12)}`; };
-export function gasGate({ balanceWei, gasPriceWei }) {
-  const need = DEPLOY_GAS * BigInt(gasPriceWei) * GAS_PRICE_HEADROOM;
+export function gasGate({ balanceWei, gasPriceWei, gas = DEPLOY_GAS, creations = "four contract creations" }) {
+  const need = BigInt(gas) * BigInt(gasPriceWei) * GAS_PRICE_HEADROOM;
   if (BigInt(balanceWei) >= need) return null;
-  return `the deployer holds ${ethString(balanceWei)} ETH; four contract creations need up to ${ethString(need)} ETH (${DEPLOY_GAS} gas at ${GAS_PRICE_HEADROOM}x the current gas price of ${BigInt(gasPriceWei)} wei). Fund it or wait for gas to fall: a deploy that stops part-way has to be finished by hand`;
+  return `the deployer holds ${ethString(balanceWei)} ETH; ${creations} need up to ${ethString(need)} ETH (${BigInt(gas)} gas at ${GAS_PRICE_HEADROOM}x the current gas price of ${BigInt(gasPriceWei)} wei). Fund it or wait for gas to fall: a deploy that stops part-way has to be finished by hand`;
+}
+// A library broadcast is the first step of a six-creation deploy, so its gate covers all six:
+// libraries that are paid for and contracts that are not leave a chain half deployed. The
+// library share is the larger of the measured constant and what the node itself estimates
+// (with the same 1.3x margin the limits get), so a chain with dearer creation is not under-gated.
+export function libraryDeployGas(estimates = []) {
+  const estimated = estimates.reduce((sum, gas) => sum + (BigInt(gas) * 13n) / 10n, 0n);
+  return (estimated > LIBRARY_GAS ? estimated : LIBRARY_GAS) + DEPLOY_GAS;
 }
 
 // What DeployRegistry.s.sol writes to SHADE_TREE_DEPLOY_OUT, rebuilt from forge's broadcast file:
 // the way back when the creations are mined but the run stopped before the record was written.
 const CREATED = ["RateCommitmentHasher", "WithdrawGroth16Verifier", "WithdrawVerifier", "StakedReputationSet"];
-export function deployedFromBroadcast(run) {
-  if (Number(run?.chain) !== SEPOLIA) throw new Error("the broadcast file is not a Sepolia run");
+export function deployedFromBroadcast(run, chainId) {
+  if (!stakeProfileAllowsChain(PROFILE, chainId)) throw new Error(`chain id ${JSON.stringify(chainId)} is not allowed for ${PROFILE}`);
+  // forge writes `chain` as a JSON number; a file from another chain (an allowed one included)
+  // describes other contracts than this network's.
+  if (run?.chain !== chainId) throw new Error(`the broadcast file is a chain ${JSON.stringify(run?.chain)} run; this network is on chain ${chainId}`);
   const creates = (run.transactions || []).filter((tx) => tx.transactionType === "CREATE");
   if (creates.map((tx) => tx.contractName).join(",") !== CREATED.join(",")) throw new Error(`the broadcast file must hold exactly the creations ${CREATED.join(", ")}`);
   for (const tx of creates) {
@@ -156,6 +283,101 @@ export function deployedFromBroadcast(run) {
   }
   const at = (name) => getAddress(creates.find((tx) => tx.contractName === name).contractAddress);
   return { stakedReputationSet: at("StakedReputationSet"), hasher: at("RateCommitmentHasher"), verifier: at("WithdrawVerifier") };
+}
+
+// ---- the record ---------------------------------------------------------------------------
+
+// The endpoints the public record will carry. On a chain with public defaults the deploy RPC has
+// always been written into the record, and that stays. On any other chain the deploy RPC is most
+// likely the operator's own node or a provider URL with a key in its path, which the record's
+// shape check cannot tell from a public endpoint, so a real deploy there must name the record's
+// endpoints itself. A fork writes no record and only has its draft judged.
+export function recordRpcUrlsFor(opts, chainId, rpcUrls) {
+  if (opts.recordRpcUrls?.length) return opts.recordRpcUrls;
+  if (opts.fork || Object.hasOwn(DEFAULT_RPCS, chainId)) return rpcUrls;
+  throw new Error(`--record-rpc-url is required on chain ${chainId}: the record is public, so name the endpoints it should carry (the deploy RPC is not assumed to be one)`);
+}
+
+// What a network's record template must say for itself before anything is deployed. This script
+// used to copy the security block and the operator authorization from network/sepolia and write
+// a fixed staging sentence (with a person's name) into every new record; a mainnet record would
+// have claimed Sepolia's scope and someone else's approval. Now they are inputs, and their
+// absence is a refusal. The two record validators check the values; this checks they exist.
+export function templateProblems(template, network) {
+  if (!isObject(template)) return ["must be a JSON object"];
+  const problems = [];
+  if (template.network !== network) problems.push(`network must be "${network}"`);
+  const security = template.security;
+  if (!isObject(security) || !nonEmpty(security.proofArtifacts) || !nonEmpty(security.scope) || !nonEmpty(security.decisionRef)) {
+    problems.push("security must state proofArtifacts, scope and decisionRef for this network");
+  }
+  const authorization = template.admission?.operatorAuthorization;
+  if (!isObject(authorization) || authorization.approved !== true || !nonEmpty(authorization.decisionRef)) {
+    problems.push("admission.operatorAuthorization must be { approved: true, decisionRef } for this network");
+  }
+  if (!isObject(template.elder)) problems.push("elder must be an object (onion and canopySigner may be null while pending)");
+  if (!isObject(template.admission?.roots)) problems.push("admission.roots must name invited, staked and paid (null while pending)");
+  return problems;
+}
+
+export function stakedRoot(econ, { chainId, recordRpcUrls, contract, deployTx, deployBlock, hasher, withdrawVerifier }) {
+  return {
+    profile: PROFILE,
+    // ShadeNet sets take the identity commitment and derive the leaf (registerIdentity); clients
+    // (@shadenet/sdk, the Get access page) switch ABI on this field.
+    registerInput: "identityCommitment",
+    chainId,
+    contract,
+    deployTx,
+    rpcUrl: recordRpcUrls[0],
+    // ADR 0012: failover order for every reader of the record (nodes, both SDKs, the site).
+    rpcUrls: recordRpcUrls,
+    deployBlock,
+    hasher,
+    withdrawVerifier,
+    defaultLimit: econ.defaultLimit,
+    tiers: econ.tiers.map(({ limit, bondWei }) => ({ limit, bondWei })),
+    unbondingSeconds: econ.unbondingSeconds,
+    minUnbondingSeconds: MIN_UNBONDING,
+    slashRewardDivisor: econ.slash.rewardDivisor,
+  };
+}
+
+// The template with this deploy written into it: the staked root, the GatewayRegistry the deploy
+// was told to record, and, for a service the template has not pinned yet, the commit whose
+// contracts were deployed (the canopy pins its own when ops brings it up, record-canopy.mjs;
+// `version` is the release the fleet runs, which `shadenet doctor` compares). Everything else
+// is the template's, untouched.
+export function buildRecord(template, { staked, gatewayRegistry, commit, version }) {
+  const services = isObject(template.services)
+    ? Object.fromEntries(Object.entries(template.services).map(([name, service]) => [name, isObject(service) && service.commit == null ? { ...service, commit, version } : service]))
+    : template.services;
+  return {
+    ...template,
+    services,
+    elder: { ...template.elder, gatewayRegistry },
+    admission: { ...template.admission, roots: { ...template.admission.roots, staked } },
+  };
+}
+
+// H2's session-ticket switch (ADR 0011) rides in the record next to the economics it belongs to:
+// the node role, the heartbeat and both SDKs read `sessionTickets` from here.
+export function withEconomicsFlags(record, econ) {
+  return { ...record, sessionTickets: econ.sessionTickets === true };
+}
+
+export function recordShapeErrors(record) {
+  return [...validateClientRecord(record).errors, ...preflightRecord(record, { requireLive: false }).errors];
+}
+
+// The record this deploy would write, with stand-in addresses, so its shape is judged BEFORE a
+// transaction is sent. The shape check used to run after the broadcast: a deploy through an own
+// node (http://127.0.0.1:8545) mined four creations and then stopped on "record is invalid",
+// because the deploy RPC is not a URL a public record may carry.
+export function draftRecordErrors(template, econ, { chainId, recordRpcUrls, gatewayRegistry }) {
+  const standIn = "0x" + "11".repeat(20);
+  const staked = stakedRoot(econ, { chainId, recordRpcUrls, contract: standIn, deployTx: "0x" + "11".repeat(32), deployBlock: 1, hasher: standIn, withdrawVerifier: standIn });
+  return recordShapeErrors(withEconomicsFlags(buildRecord(template, { staked, gatewayRegistry, commit: "1".repeat(40), version: "0.0.0" }), econ));
 }
 
 // ---- chain helpers --------------------------------------------------------------------------
@@ -175,10 +397,12 @@ async function startFork(forkUrl) {
   const port = await freePort();
   const url = `http://127.0.0.1:${port}`;
   const anvil = spawn("anvil", ["--fork-url", forkUrl, "--port", String(port), "--silent"], { stdio: "ignore" });
+  const fork = { url, stop: () => { anvil.kill(); if (activeFork === fork) activeFork = null; } };
+  activeFork = fork;
   for (let i = 0; i < 300; i++) {
-    try { await rpc(url, "eth_chainId"); return { url, stop: () => anvil.kill() }; } catch { await new Promise((r) => setTimeout(r, 200)); }
+    try { await rpc(url, "eth_chainId"); return fork; } catch { await new Promise((r) => setTimeout(r, 200)); }
   }
-  anvil.kill();
+  fork.stop();
   throw new Error("anvil fork did not come up");
 }
 
@@ -197,35 +421,171 @@ function sha256File(path) {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
+// The RPC must be on the network's chain: not "an allowed chain", this one.
+async function requireChain(url, chainId) {
+  const reported = BigInt(await rpc(url, "eth_chainId"));
+  if (reported !== BigInt(chainId)) fail(`the RPC reports chain id ${reported}; this network is on chain ${chainId}`);
+}
+
+// Code at `address` that normalizes to the manifest's hash for that library. A pooled public RPC
+// can serve state from before a creation for a few seconds, so a fresh address is asked again.
+async function requireLibraryCode(url, name, address, spec, { attempts = 1 } = {}) {
+  let problem = null;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    if (attempt) await new Promise((r) => setTimeout(r, 3000));
+    try { normalizedRuntime(await rpc(url, "eth_getCode", [address, "latest"]), spec); return; } catch (error) { problem = error.message; }
+  }
+  fail(`library ${name} at ${address}: ${problem}`);
+}
+
+// ---- the Poseidon libraries -----------------------------------------------------------------
+
+// The creation bytecode of both libraries, from a build made now and held to the manifest's
+// runtime hashes before a byte of it is sent: a stale or edited out/ is refused here.
+function libraryArtifacts(manifest) {
+  const built = spawnSync("forge", ["build"], { cwd: ROOT, encoding: "utf8", timeout: 900_000, maxBuffer: 64 << 20 });
+  if (built.status !== 0) fail(`forge build failed:\n${(built.stdout || "").split("\n").slice(-25).join("\n")}\n${built.stderr || ""}`);
+  return LIBRARY_NAMES.map((name) => {
+    const spec = manifest.libraries?.[name];
+    const artifact = JSON.parse(readFileSync(join(OUT_DIR, spec.artifact), "utf8"));
+    try { normalizedRuntime(artifact.deployedBytecode?.object, spec); } catch (error) { fail(`${name}: the built artifact ${error.message}`); }
+    const creation = artifact.bytecode?.object;
+    if (!/^0x([0-9a-f]{2})+$/i.test(creation || "")) fail(`${name}: the built artifact has no linkable creation bytecode`);
+    return { name, creation };
+  });
+}
+
+// Create both libraries from `key`, wait for each, and hold the code that landed to the manifest.
+// Each address is printed as soon as it is mined, so a run that stops between the two still
+// leaves the first on the operator's screen.
+async function createLibraries(url, key, manifest, artifacts, { fresh }) {
+  const provider = new JsonRpcProvider(url);
+  provider.pollingInterval = 1000;
+  try {
+    const wallet = new Wallet(key, provider);
+    // The nonce is counted here, not asked for per transaction: the provider caches
+    // eth_getTransactionCount for a moment, and a chain that mines at once (Anvil) answers the
+    // second creation with the first one's nonce.
+    let nonce = Number(BigInt(await rpc(url, "eth_getTransactionCount", [wallet.address, "pending"])));
+    const created = [];
+    for (const { name, creation } of artifacts) {
+      const gasLimit = ((await provider.estimateGas({ from: wallet.address, data: creation })) * 13n) / 10n;
+      const tx = await wallet.sendTransaction({ data: creation, gasLimit, nonce: nonce++ });
+      const receipt = await tx.wait();
+      if (!receipt || receipt.status !== 1 || !receipt.contractAddress) fail(`${name}: creation ${tx.hash} did not succeed`);
+      const address = getAddress(receipt.contractAddress);
+      console.log(`  ${name} created at ${address} (tx ${tx.hash}, ${receipt.gasUsed} gas)`);
+      await requireLibraryCode(url, name, address, manifest.libraries[name], { attempts: fresh ? 6 : 1 });
+      created.push({ name, address, hash: tx.hash, gasUsed: receipt.gasUsed, deployer: wallet.address });
+    }
+    return created;
+  } finally {
+    provider.destroy();
+  }
+}
+
+const pairOf = (created) => Object.fromEntries(created.map(({ name, address }) => [name, address]));
+
+async function deployLibraries({ opts, econ, lock, chainId, manifest, rpcUrls, netDir, econPath }) {
+  if (libraryAddressesFor(manifest, chainId)) fail(`${shown(opts.manifestPath)} already pins the Poseidon libraries for chain ${chainId}; there is nothing to deploy`);
+  const artifacts = libraryArtifacts(manifest);
+  const fork = opts.fork ? await startFork(rpcUrls[0]) : null;
+  const url = fork ? fork.url : rpcUrls[0];
+  try {
+    await requireChain(url, chainId);
+    const key = deployerKey(opts);
+    const deployer = new Wallet(key).address;
+    if (fork) await rpc(url, "anvil_setBalance", [deployer, "0x21e19e0c9bab2400000"]);
+    else {
+      const estimates = [];
+      for (const { creation } of artifacts) estimates.push(BigInt(await rpc(url, "eth_estimateGas", [{ from: deployer, data: creation }])));
+      const [balanceWei, gasPriceWei] = [BigInt(await rpc(url, "eth_getBalance", [deployer, "latest"])), BigInt(await rpc(url, "eth_gasPrice"))];
+      const short = gasGate({ balanceWei, gasPriceWei, gas: libraryDeployGas(estimates), creations: "six creations (the two Poseidon libraries now, the four contracts after them)" });
+      if (short) fail(short);
+      console.log(`  deployer ${deployer} holds ${ethString(balanceWei)} ETH; gas price ${gasPriceWei} wei`);
+    }
+    console.log(`deploy-contracts: ${opts.network}: the Poseidon libraries on ${fork ? `an anvil fork of chain ${chainId}` : `chain ${chainId}`}`);
+    const created = await createLibraries(url, key, manifest, artifacts, { fresh: !fork });
+    console.log(`  both libraries match the pinned manifest; ${created.reduce((sum, { gasUsed }) => sum + gasUsed, 0n)} gas in total`);
+    if (fork) { console.log("deploy-contracts: library fork rehearsal passed; nothing written"); return; }
+
+    writeFileSync(opts.manifestPath, manifestText(withLibraryAddresses(manifest, chainId, pairOf(created))));
+    const audit = {
+      network: opts.network,
+      chainId,
+      deployedAt: new Date().toISOString(),
+      commit: spawnSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" }).stdout.trim(),
+      economicsSha256: sha256File(econPath),
+      economicsStatus: econ.status,
+      artifactsLockSha256: sha256File(join(ROOT, "testdata/zk-artifacts.lock.json")),
+      ceremonyStatus: lock.ceremony?.status ?? null,
+      deployer,
+      transactions: created.map(({ name, address, hash, gasUsed }) => ({ contract: name, address, hash, gasUsed: gasUsed.toString() })),
+    };
+    mkdirSync(netDir, { recursive: true });
+    writeFileSync(join(netDir, "libraries-deploy.json"), JSON.stringify(audit, null, 2) + "\n");
+    console.log(`  wrote the chain ${chainId} pair into ${shown(opts.manifestPath)} and ${shown(join(netDir, "libraries-deploy.json"))}; commit both before deploying the contracts`);
+    if (opts.verify) await verifySources(chainId, created.map(({ name, address, hash }) => ({ name, address, hash, constructorArgs: null })), []);
+  } finally {
+    fork?.stop();
+  }
+}
+
 // ---- main ----------------------------------------------------------------------------------
+
+function loadTemplate(opts, netDir) {
+  const own = join(netDir, "deployment.json");
+  if (opts.recordTemplate && existsSync(own)) fail(`${own} exists and is the record this deploy builds on; --record-template is for a network that has none yet`);
+  const path = opts.recordTemplate ?? (existsSync(own) ? own : null);
+  if (!path) fail(`network "${opts.network}" has no record to build on. Write ${own} as a pending record, or pass --record-template <file>; nothing is taken from another network's record`);
+  let template;
+  try { template = JSON.parse(readFileSync(path, "utf8")); } catch (error) { fail(`${path}: ${error.message}`); }
+  const problems = templateProblems(template, opts.network);
+  if (problems.length) fail(`${path} cannot be this network's record template:\n  ${problems.join("\n  ")}`);
+  return template;
+}
 
 async function main() {
   let opts;
   try { opts = parseArgs(process.argv.slice(2)); } catch (error) { fail(error.message); }
-  const netDir = join(ROOT, "network", opts.network);
+  const netDir = join(opts.networkRoot, opts.network);
   const econPath = join(netDir, "economics.json");
   if (!existsSync(econPath)) fail(`${econPath} does not exist`);
   const econ = JSON.parse(readFileSync(econPath, "utf8"));
   const econErrors = validateEconomics(econ, opts.network);
   if (econErrors.length) fail(`economics.json is invalid:\n  ${econErrors.join("\n  ")}`);
+  let chainId, rpcUrls;
+  try { chainId = expectedChainId(opts, econ); rpcUrls = deployRpcUrls(opts, chainId); } catch (error) { fail(error.message); }
   const lock = JSON.parse(readFileSync(join(ROOT, "testdata/zk-artifacts.lock.json"), "utf8"));
-  const gate = productionGate(opts, econ, lock);
+  const gate = productionGate(opts, econ, lock, chainId);
   if (gate) fail(gate);
 
-  const manifest = JSON.parse(readFileSync(join(ROOT, "deploy/v4/public-stake-v1-bytecode.json"), "utf8"));
-  const liveRecord = JSON.parse(readFileSync(join(ROOT, "network/sepolia/deployment.json"), "utf8"));
-  const gatewayRegistry = opts.gatewayRegistry || liveRecord.elder?.gatewayRegistry;
-  if (!/^0x[0-9a-fA-F]{40}$/.test(gatewayRegistry || "")) fail("no GatewayRegistry to record; pass --gateway-registry");
+  const manifest = JSON.parse(readFileSync(opts.manifestPath, "utf8"));
+  const manifestProblems = libraryAddressProblems(manifest);
+  if (manifestProblems.length) fail(`${shown(opts.manifestPath)}: ${manifestProblems.join("; ")}`);
+  if (opts.deployLibraries) return deployLibraries({ opts, econ, lock, chainId, manifest, rpcUrls, netDir, econPath });
 
-  const fork = opts.fork ? await startFork(opts.rpcUrls[0]) : null;
-  const url = fork ? fork.url : opts.rpcUrls[0];
+  const template = loadTemplate(opts, netDir);
+  const gatewayRegistry = opts.gatewayRegistry || template.elder.gatewayRegistry;
+  if (!/^0x[0-9a-fA-F]{40}$/.test(gatewayRegistry || "")) fail("no GatewayRegistry to record: pass --gateway-registry, or name it in the template's elder.gatewayRegistry");
+  let recordRpcUrls;
+  try { recordRpcUrls = recordRpcUrlsFor(opts, chainId, rpcUrls); } catch (error) { fail(error.message); }
+  const draftErrors = draftRecordErrors(template, econ, { chainId, recordRpcUrls, gatewayRegistry });
+  if (draftErrors.length) fail(`the record this deploy would write is invalid, so nothing was sent: ${JSON.stringify(draftErrors)}${opts.recordRpcUrls ? "" : "\n  The record carries the deploy RPC unless --record-rpc-url names the public endpoints."}`);
+  let pinnedLibraries = libraryAddressesFor(manifest, chainId);
+  if (!pinnedLibraries && !opts.fork) fail(`${shown(opts.manifestPath)} pins no Poseidon libraries for chain ${chainId}. Deploy them first: --network ${opts.network} --deploy-libraries --broadcast`);
+  // A fork of a chain without the libraries rehearses all six creations, so build them now.
+  const libraryBuild = pinnedLibraries ? null : libraryArtifacts(manifest);
+
+  const fork = opts.fork ? await startFork(rpcUrls[0]) : null;
+  const url = fork ? fork.url : rpcUrls[0];
   try {
-    const chainId = Number(BigInt(await rpc(url, "eth_chainId")));
-    if (chainId !== SEPOLIA) fail(`RPC chain id ${chainId} is not Sepolia`);
-    for (const [name, address] of Object.entries(manifest.libraryAddresses)) {
-      const code = await rpc(url, "eth_getCode", [address, "latest"]);
-      if (!code || code === "0x") fail(`pinned library ${name} is not deployed at ${address}`);
-    }
+    await requireChain(url, chainId);
+    // The registry is reused, never deployed here, and the record will point every Elder at it:
+    // an address with no code on this chain (another chain's registry, a typo) is refused now.
+    const registryCode = await rpc(url, "eth_getCode", [gatewayRegistry, "latest"]);
+    if (!registryCode || registryCode === "0x") fail(`GatewayRegistry ${gatewayRegistry} has no code on chain ${chainId}`);
+    for (const [name, address] of Object.entries(pinnedLibraries ?? {})) await requireLibraryCode(url, name, address, manifest.libraries[name]);
     const key = opts.fromBroadcast ? null : deployerKey(opts);
     const deployer = key ? new Wallet(key).address : null;
     if (fork) await rpc(url, "anvil_setBalance", [deployer, "0x21e19e0c9bab2400000"]);
@@ -236,21 +596,25 @@ async function main() {
       console.log(`  deployer ${deployer} holds ${ethString(balanceWei)} ETH; gas price ${gasPriceWei} wei`);
     }
 
-    console.log(`deploy-contracts: ${opts.network} (${econ.status} economics) on ${fork ? "an anvil fork of Sepolia" : "Sepolia"}${opts.fromBroadcast ? `, recording ${opts.fromBroadcast} (nothing is sent)` : ""}`);
+    console.log(`deploy-contracts: ${opts.network} (${econ.status} economics) on ${fork ? `an anvil fork of chain ${chainId}` : `chain ${chainId}`}${opts.fromBroadcast ? `, recording ${opts.fromBroadcast} (nothing is sent)` : ""}`);
     for (const tier of econ.tiers) console.log(`  tier ${tier.limit}: ${tier.bondWei} wei`);
     console.log(`  unbonding ${econ.unbondingSeconds}s, slash bounty 1/${econ.slash.rewardDivisor}, registry ${gatewayRegistry}`);
+    if (!pinnedLibraries) {
+      console.log(`  no Poseidon libraries are pinned for chain ${chainId}: creating them on the fork first (rehearsal only)`);
+      pinnedLibraries = pairOf(await createLibraries(url, key, manifest, libraryBuild, { fresh: false }));
+    }
+    const libs = forgeLibraryArgs(pinnedLibraries);
 
-    const broadcastFile = opts.fromBroadcast || join(ROOT, "broadcast/DeployRegistry.s.sol", String(SEPOLIA), "run-latest.json");
+    const broadcastFile = opts.fromBroadcast || join(BROADCAST_DIR, "DeployRegistry.s.sol", String(chainId), "run-latest.json");
     let deployed;
     if (opts.fromBroadcast) {
-      try { deployed = deployedFromBroadcast(JSON.parse(readFileSync(broadcastFile, "utf8"))); } catch (error) { fail(`${broadcastFile}: ${error.message}`); }
+      try { deployed = deployedFromBroadcast(JSON.parse(readFileSync(broadcastFile, "utf8")), chainId); } catch (error) { fail(`${broadcastFile}: ${error.message}`); }
     } else {
       mkdirSync(join(ROOT, "cache"), { recursive: true });
       const deployOut = join(ROOT, "cache", `deploy-${opts.network}-${Date.now()}.local.json`);
-      const libs = Object.entries(manifest.libraryAddresses).flatMap(([name, address]) => ["--libraries", `contracts/${name}.sol:${name}:${address}`]);
       const forge = spawnSync("forge", ["script", "contracts/script/DeployRegistry.s.sol:DeployRegistry", "--rpc-url", url, "--broadcast", "--slow", ...libs], {
         cwd: ROOT, encoding: "utf8", timeout: 900_000,
-        env: { ...process.env, ...deployEnv(econ, { gatewayRegistry, deployOut, rpcUrl: opts.rpcUrls[0] }), SHADE_TREE_DEPLOYER_KEY: key },
+        env: { ...process.env, ...deployEnv(econ, { gatewayRegistry, deployOut, rpcUrl: rpcUrls[0], chainId }), SHADE_TREE_DEPLOYER_KEY: key },
       });
       if (forge.status !== 0) fail(`forge script failed:\n${(forge.stdout || "").split("\n").slice(-25).join("\n")}\n${forge.stderr || ""}`);
       deployed = JSON.parse(readFileSync(deployOut, "utf8"));
@@ -266,30 +630,15 @@ async function main() {
     receipt ??= (run.receipts || []).find((r) => r.transactionHash === setTx.hash);
     if (!receipt) fail(`no receipt for the set's creation ${setTx.hash}; the contracts are deployed, rebuild the record from broadcast/ before anything else`);
 
-    const staked = {
-      profile: "public-stake-v1",
-      // ShadeNet sets take the identity commitment and derive the leaf (registerIdentity); clients
-      // (@shadenet/sdk, the Get access page) switch ABI on this field.
-      registerInput: "identityCommitment",
-      chainId: SEPOLIA,
-      contract: deployed.stakedReputationSet,
-      deployTx: setTx.hash,
-      rpcUrl: opts.rpcUrls[0],
-      // ADR 0012: failover order for every reader of the record (nodes, both SDKs, the site).
-      rpcUrls: opts.rpcUrls,
-      deployBlock: Number(BigInt(receipt.blockNumber)),
-      hasher: deployed.hasher,
-      withdrawVerifier: deployed.verifier,
-      defaultLimit: econ.defaultLimit,
-      tiers: econ.tiers.map(({ limit, bondWei }) => ({ limit, bondWei })),
-      unbondingSeconds: econ.unbondingSeconds,
-      minUnbondingSeconds: MIN_UNBONDING,
-      slashRewardDivisor: econ.slash.rewardDivisor,
-    };
+    const staked = stakedRoot(econ, {
+      chainId, recordRpcUrls, contract: deployed.stakedReputationSet, deployTx: setTx.hash,
+      deployBlock: Number(BigInt(receipt.blockNumber)), hasher: deployed.hasher, withdrawVerifier: deployed.verifier,
+    });
     const commit = spawnSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" }).stdout.trim();
-    const record = withEconomicsFlags(buildRecord(opts.network, netDir, liveRecord, staked, gatewayRegistry, commit), econ);
+    const version = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version;
+    const record = withEconomicsFlags(buildRecord(template, { staked, gatewayRegistry, commit, version }), econ);
 
-    const shape = [...validateClientRecord(record).errors, ...preflightRecord(record, { requireLive: false }).errors];
+    const shape = recordShapeErrors(record);
     if (shape.length) fail(`record is invalid: ${JSON.stringify(shape)}`);
     // A pooled public RPC can serve state from before the creations for a few seconds (the
     // 2026-10-05 production deploy read "no deployed bytecode" one block after the set was mined).
@@ -307,8 +656,10 @@ async function main() {
     }
     console.log(`  read back OK: ${staked.contract} (block ${staked.deployBlock}), bytecode matches the pinned manifest`);
 
+    const creations = run.transactions.filter((tx) => tx.transactionType === "CREATE");
     const audit = {
       network: opts.network,
+      chainId,
       deployedAt: new Date(opts.fromBroadcast && Number.isFinite(run.timestamp) ? run.timestamp : Date.now()).toISOString(),
       commit,
       economicsSha256: sha256File(econPath),
@@ -317,7 +668,7 @@ async function main() {
       artifactsTrust: lock.trust ?? null,
       ceremonyStatus: lock.ceremony?.status ?? null,
       deployer: run.transactions[0]?.transaction?.from ?? null,
-      transactions: run.transactions.filter((tx) => tx.transactionType === "CREATE").map((tx) => ({ contract: tx.contractName, address: tx.contractAddress, hash: tx.hash })),
+      transactions: creations.map((tx) => ({ contract: tx.contractName, address: tx.contractAddress, hash: tx.hash })),
       ...(opts.fromBroadcast ? { note: "recorded with --from-broadcast: the creations were already on chain (the --broadcast run stopped before the record was written) and this run sent nothing" } : {}),
     };
 
@@ -332,74 +683,43 @@ async function main() {
     mkdirSync(netDir, { recursive: true });
     writeFileSync(join(netDir, "deployment.json"), JSON.stringify(record, null, 2) + "\n");
     writeFileSync(join(netDir, "contracts-deploy.json"), JSON.stringify(audit, null, 2) + "\n");
-    console.log(`  wrote network/${opts.network}/deployment.json and contracts-deploy.json`);
-    if (opts.verify) await verifySources(audit, staked, econ, manifest);
+    console.log(`  wrote ${shown(join(netDir, "deployment.json"))} and contracts-deploy.json`);
+    if (opts.verify) await verifySources(chainId, verifyTargets(audit, staked, econ), libs);
   } finally {
     fork?.stop();
   }
 }
 
-export function buildRecord(network, netDir, liveRecord, staked, gatewayRegistry, commit) {
-  const existing = existsSync(join(netDir, "deployment.json")) ? JSON.parse(readFileSync(join(netDir, "deployment.json"), "utf8")) : null;
-  const base = existing ?? {
-    schemaVersion: 1,
-    network,
-    status: "pending",
-    protocol: liveRecord.protocol,
-    ratePolicy: liveRecord.ratePolicy,
-    security: { ...liveRecord.security, decisionRef: `${network}: ShadeNet staging rehearsal contracts (M1)` },
-    // The canopy for this network pins its own service commits when ops brings it up (M4);
-    // until then the record names the commit whose contracts were deployed. `version` is the
-    // release the fleet runs (package.json, lockstep with the crates); `shadenet doctor`
-    // compares versions, not commits, so a tagged release is clean against its own record.
-    services: Object.fromEntries(["elder", "node", "heartbeat"].map((name) => [name, { repository: liveRecord.services.elder.repository, commit, version: JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version }])),
-    elder: { onion: null, canopySigner: null, admission: "stake", gatewayRegistry },
-    admission: {
-      defaultPath: "staked",
-      paths: ["staked"],
-      roots: { invited: null, staked: null, paid: null },
-      operatorAuthorization: { approved: true, decisionRef: `${network}: Dan authorized the ShadeNet staging rehearsal deploy, 2026-09-28` },
-    },
-    artifacts: liveRecord.artifacts,
-    created: new Date().toISOString().slice(0, 10),
-    note: `${network}: ShadeNet contracts deployed by scripts/deploy-contracts.mjs from network/${network}/economics.json. No canopy is recorded yet.`,
-  };
-  return { ...base, admission: { ...base.admission, roots: { ...base.admission.roots, staked } } };
-}
-
-// H2's session-ticket switch (ADR 0011) rides in the record next to the economics it belongs to:
-// the node role, the heartbeat and both SDKs read `sessionTickets` from here.
-export function withEconomicsFlags(record, econ) {
-  return { ...record, sessionTickets: econ.sessionTickets === true };
-}
-
-async function verifySources(audit, staked, econ, manifest) {
-  const libs = Object.entries(manifest.libraryAddresses).flatMap(([name, address]) => ["--libraries", `contracts/${name}.sol:${name}:${address}`]);
+function verifyTargets(audit, staked, econ) {
   const tier8 = econ.tiers.find((tier) => tier.limit === 8);
   const extra = econ.tiers.filter((tier) => tier.limit !== 8);
-  const byName = Object.fromEntries(audit.transactions.map((tx) => [tx.contract, tx.address]));
-  const txByAddress = Object.fromEntries(audit.transactions.map((tx) => [tx.address.toLowerCase(), tx.hash]));
+  const byName = Object.fromEntries(audit.transactions.map((tx) => [tx.contract, tx]));
   const encode = (types, values) => spawnSync("cast", ["abi-encode", `f(${types})`, ...values], { encoding: "utf8" }).stdout.trim();
-  const targets = [
-    ["RateCommitmentHasher", byName.RateCommitmentHasher, null],
-    ["WithdrawGroth16Verifier", byName.WithdrawGroth16Verifier, null],
-    ["WithdrawVerifier", byName.WithdrawVerifier, encode("address", [byName.WithdrawGroth16Verifier])],
-    ["StakedReputationSet", staked.contract, encode("uint256,uint256,uint256,address,address,uint256[],uint256[],uint256", [
+  const target = (name, constructorArgs) => ({ name, address: byName[name].address, hash: byName[name].hash, constructorArgs });
+  return [
+    target("RateCommitmentHasher", null),
+    target("WithdrawGroth16Verifier", null),
+    target("WithdrawVerifier", encode("address", [byName.WithdrawGroth16Verifier.address])),
+    target("StakedReputationSet", encode("uint256,uint256,uint256,address,address,uint256[],uint256[],uint256", [
       tier8.bondWei, String(econ.unbondingSeconds), String(MIN_UNBONDING), staked.withdrawVerifier, staked.hasher,
       `[${extra.map((tier) => tier.limit).join(",")}]`, `[${extra.map((tier) => tier.bondWei).join(",")}]`, String(econ.slash.rewardDivisor),
-    ])],
+    ])),
   ];
+}
+
+// forge takes a chain id for --chain, so nothing here names a chain.
+async function verifySources(chainId, targets, libs) {
   const verifiers = [["sourcify", []]];
   if (process.env.ETHERSCAN_API_KEY) verifiers.push(["etherscan", ["--etherscan-api-key", process.env.ETHERSCAN_API_KEY]]);
   else console.log("  ETHERSCAN_API_KEY unset: Etherscan verification skipped (Sourcify only)");
   for (const [verifier, extraArgs] of verifiers) {
-    for (const [name, address, args] of targets) {
+    for (const { name, address, hash, constructorArgs } of targets) {
       if (verifier === "sourcify") {
-        const result = await verifyOnSourcify(name, address, txByAddress[address.toLowerCase()], libs).catch((error) => `FAILED\n${error.message}`);
+        const result = await verifyOnSourcify(name, address, hash, libs, chainId).catch((error) => `FAILED\n${error.message}`);
         console.log(`  sourcify ${name} ${address}: ${result}`);
         continue;
       }
-      const r = spawnSync("forge", ["verify-contract", address, `contracts/${name}.sol:${name}`, "--chain", "sepolia", "--verifier", verifier, "--watch", ...libs, ...(args ? ["--constructor-args", args] : []), ...extraArgs], { cwd: ROOT, encoding: "utf8", timeout: 600_000 });
+      const r = spawnSync("forge", ["verify-contract", address, `contracts/${name}.sol:${name}`, "--chain", String(chainId), "--verifier", verifier, "--watch", ...libs, ...(constructorArgs ? ["--constructor-args", constructorArgs] : []), ...extraArgs], { cwd: ROOT, encoding: "utf8", timeout: 600_000 });
       console.log(`  ${verifier} ${name} ${address}: ${r.status === 0 ? "verified" : "FAILED\n" + (r.stdout || "") + (r.stderr || "")}`);
     }
   }
@@ -409,11 +729,16 @@ async function verifySources(audit, staked, econ, manifest) {
 // posts to, so submit forge's standard JSON input to the v2 API and poll the job. Sourcify reads the
 // constructor arguments from the creation transaction.
 const SOURCIFY = "https://sourcify.dev/server";
-export async function verifyOnSourcify(name, address, creationTransactionHash, libs) {
-  const input = spawnSync("forge", ["verify-contract", address, `contracts/${name}.sol:${name}`, "--chain", "sepolia", ...libs, "--show-standard-json-input"], { cwd: ROOT, encoding: "utf8", maxBuffer: 64 << 20 });
+export function sourcifyVerifyUrl(chainId, address) {
+  if (!stakeProfileAllowsChain(PROFILE, chainId)) throw new Error(`chain id ${JSON.stringify(chainId)} is not allowed for ${PROFILE}`);
+  return `${SOURCIFY}/v2/verify/${chainId}/${address}`;
+}
+export async function verifyOnSourcify(name, address, creationTransactionHash, libs, chainId) {
+  const url = sourcifyVerifyUrl(chainId, address);
+  const input = spawnSync("forge", ["verify-contract", address, `contracts/${name}.sol:${name}`, "--chain", String(chainId), ...libs, "--show-standard-json-input"], { cwd: ROOT, encoding: "utf8", maxBuffer: 64 << 20 });
   if (input.status !== 0) throw new Error(input.stderr || "forge --show-standard-json-input failed");
-  const artifact = JSON.parse(readFileSync(join(ROOT, "out", `${name}.sol`, `${name}.json`), "utf8"));
-  const response = await fetch(`${SOURCIFY}/v2/verify/${SEPOLIA}/${address}`, {
+  const artifact = JSON.parse(readFileSync(join(OUT_DIR, `${name}.sol`, `${name}.json`), "utf8"));
+  const response = await fetch(url, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({

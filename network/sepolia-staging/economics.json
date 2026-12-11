@@ -1,6 +1,8 @@
 {
   "schemaVersion": 1,
   "network": "sepolia-staging",
+  "chainId": 11155111,
+  "rehearsal": true,
   "status": "final",
   "decisionRef": "Mirror of network/sepolia/economics.json (H2 2026-09-30) so the staging redeploy rehearses the production numbers, session tickets on. See docs/ECONOMICS.md.",
   "defaultLimit": 1,

@@ -1,21 +1,31 @@
-// scripts/deploy-contracts.mjs unit checks (fast lane, no chain): economics validation, the env
-// handed to DeployRegistry.s.sol, argument parsing and the production gates. The end-to-end
-// rehearsal (`--fork`) needs a Sepolia RPC and runs by hand or in the staging workflow.
+// scripts/deploy-contracts.mjs unit checks (fast lane, no chain): economics validation, the
+// network's chain id and RPC, the env handed to DeployRegistry.s.sol, argument parsing, the
+// production gate, the record template and the gas gates. The end-to-end run on a chain id 1
+// Anvil is scripts/deploy-contracts.anvil.selftest.mjs; the `--fork` rehearsal needs an RPC of
+// the network's chain and runs by hand or in the staging workflow.
 //
 //   node scripts/deploy-contracts.selftest.mjs
 
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DEPLOY_GAS, GAS_PRICE_HEADROOM, deployEnv, deployedFromBroadcast, gasGate, parseArgs, productionGate, validateEconomics } from "./deploy-contracts.mjs";
+import {
+  DEPLOY_GAS, GAS_PRICE_HEADROOM, LIBRARY_GAS, buildRecord, deployEnv, deployRpcUrls, deployedFromBroadcast, draftRecordErrors, expectedChainId,
+  gasGate, libraryDeployGas, parseArgs, productionGate, recordRpcUrlsFor, sourcifyVerifyUrl, stakedRoot, templateProblems, validateEconomics,
+} from "./deploy-contracts.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 let failures = 0;
 const ok = (cond, msg) => { if (cond) console.log(`  ok   ${msg}`); else { console.log(`  FAIL ${msg}`); failures++; } };
 const copy = (v) => JSON.parse(JSON.stringify(v));
 const throws = (fn) => { try { fn(); return false; } catch { return true; } };
+const message = (fn) => { try { fn(); return ""; } catch (error) { return error.message; } };
+const SEPOLIA_ID = 11155111;
+const MAINNET_ID = 1;
+const REGISTRY = "0x94ECeD0C1c7a8793a5c901c8C1995C8E7039A868";
+const SOURCE = readFileSync(join(ROOT, "scripts/deploy-contracts.mjs"), "utf8");
 
-for (const network of ["sepolia", "sepolia-staging"]) {
+for (const network of ["sepolia", "sepolia-staging", "mainnet"]) {
   const econ = JSON.parse(readFileSync(join(ROOT, "network", network, "economics.json"), "utf8"));
   ok(validateEconomics(econ, network).length === 0, `network/${network}/economics.json is valid`);
 }
@@ -33,11 +43,43 @@ ok(errs((e) => { e.unbondingSeconds = 3719; }).some((m) => m.startsWith("unbondi
 ok(errs((e) => { e.slash.rewardDivisor = 1; }).some((m) => m.startsWith("slash")), "a slash split that burns under half is rejected");
 ok(errs((e) => { e.network = "mainnet"; }).some((m) => m.startsWith("network")), "the file must name its own network");
 
-const env = deployEnv(econ, { gatewayRegistry: "0x94ECeD0C1c7a8793a5c901c8C1995C8E7039A868", deployOut: "/tmp/x.json", rpcUrl: "https://rpc" });
+
+// ---- the network's chain ----
+console.log("the network's chain:");
+const mainnetEcon = JSON.parse(readFileSync(join(ROOT, "network/mainnet/economics.json"), "utf8"));
+const stagingEcon = JSON.parse(readFileSync(join(ROOT, "network/sepolia-staging/economics.json"), "utf8"));
+ok(!/\bSEPOLIA\b/.test(SOURCE) && SOURCE.split("\n").filter((line) => /11155111/.test(line) && !/^\s*\/\//.test(line)).join("\n") === "const DEFAULT_RPCS = { 11155111: PUBLIC_RPCS };",
+  "the script holds no Sepolia chain constant: the one line that names 11155111 keys the public default RPCs");
+ok(expectedChainId({ network: "sepolia", chainId: null }, econ) === SEPOLIA_ID && expectedChainId({ network: "mainnet", chainId: null }, mainnetEcon) === MAINNET_ID, "each committed network names its chain in economics.json (Sepolia 11155111, mainnet 1)");
+const noChain = (() => { const e = copy(econ); delete e.chainId; return e; })();
+ok(validateEconomics(noChain, "sepolia").length === 0 && expectedChainId({ network: "sepolia", chainId: MAINNET_ID }, noChain) === MAINNET_ID, "--chain-id names the chain when the file names none");
+ok(/names no chain/.test(message(() => expectedChainId({ network: "sepolia", chainId: null }, noChain))), "a network that names no chain is refused: nothing defaults to Sepolia");
+ok(expectedChainId({ network: "sepolia", chainId: SEPOLIA_ID }, econ) === SEPOLIA_ID && /contradicts/.test(message(() => expectedChainId({ network: "sepolia", chainId: MAINNET_ID }, econ))), "--chain-id must agree with the file, and a contradiction is refused");
+for (const chainId of [31337, 17000, 8453, 5, 0]) {
+  ok(/not allowed/.test(message(() => expectedChainId({ network: "x", chainId }, noChain))), `--chain-id ${chainId} is off the allowlist and refused`);
+}
+for (const chainId of ["1", "11155111", 1.5, null, true, 31337, 0, -1, [1], { toString: () => "1" }]) {
+  ok(errs((e) => { e.chainId = chainId; }).some((m) => m.startsWith("chainId")), `economics chainId ${JSON.stringify(chainId)} is rejected`);
+}
+ok(errs((e) => { e.chainId = MAINNET_ID; }).length === 0, "economics chainId 1 is valid");
+for (const rehearsal of ["true", 1, null, "yes", []]) {
+  ok(errs((e) => { e.rehearsal = rehearsal; }).some((m) => m.startsWith("rehearsal")), `economics rehearsal ${JSON.stringify(rehearsal)} is rejected (a marker that is not exactly true or false)`);
+}
+ok(mainnetEcon.status === "placeholder" && /PLACEHOLDER/.test(mainnetEcon.decisionRef) && mainnetEcon.rehearsal === undefined, "network/mainnet/economics.json is a marked placeholder and not a rehearsal");
+ok(JSON.stringify([mainnetEcon.tiers, mainnetEcon.defaultLimit, mainnetEcon.unbondingSeconds, mainnetEcon.slash, mainnetEcon.sessionTickets]) === JSON.stringify([econ.tiers, econ.defaultLimit, econ.unbondingSeconds, econ.slash, econ.sessionTickets]), "its numbers are the Sepolia values, not invented ones");
+
+ok(deployRpcUrls({ rpcUrls: null }, SEPOLIA_ID).length === 2 && deployRpcUrls({ rpcUrls: null }, SEPOLIA_ID).every((url) => /sepolia/.test(url)), "Sepolia keeps its public default RPCs");
+ok(/--rpc-url/.test(message(() => deployRpcUrls({ rpcUrls: null }, MAINNET_ID))) && /--rpc-url/.test(message(() => deployRpcUrls({ rpcUrls: [] }, MAINNET_ID))), "off Sepolia there is no default: --rpc-url is required");
+ok(deployRpcUrls({ rpcUrls: ["http://127.0.0.1:8545"] }, MAINNET_ID)[0] === "http://127.0.0.1:8545" && deployRpcUrls({ rpcUrls: ["https://own.example"] }, SEPOLIA_ID)[0] === "https://own.example", "an explicit RPC is used on any chain");
+ok(/--rpc-url/.test(message(() => deployRpcUrls({ rpcUrls: null }, "__proto__"))) && /--rpc-url/.test(message(() => deployRpcUrls({ rpcUrls: null }, "constructor"))), "a hostile chain key finds no default");
+
+const env = deployEnv(econ, { gatewayRegistry: REGISTRY, deployOut: "/tmp/x.json", rpcUrl: "https://rpc", chainId: SEPOLIA_ID });
+ok(env.SHADE_TREE_EXPECTED_CHAIN_ID === "11155111" && deployEnv(mainnetEcon, { gatewayRegistry: REGISTRY, deployOut: "/tmp/x.json", rpcUrl: "https://rpc", chainId: MAINNET_ID }).SHADE_TREE_EXPECTED_CHAIN_ID === "1", "the forge script is told the one chain this run is for");
+ok(throws(() => deployEnv(econ, { gatewayRegistry: REGISTRY, deployOut: "/tmp/x.json", rpcUrl: "https://rpc" })) && throws(() => deployEnv(econ, { gatewayRegistry: REGISTRY, deployOut: "/tmp/x.json", rpcUrl: "https://rpc", chainId: 31337 })) && throws(() => deployEnv(econ, { gatewayRegistry: REGISTRY, deployOut: "/tmp/x.json", rpcUrl: "https://rpc", chainId: "1" })), "no forge environment is built without an allowed chain id");
 const tier8 = econ.tiers.find((t) => t.limit === 8);
 const extra = econ.tiers.filter((t) => t.limit !== 8);
 ok(env.SHADE_TREE_BOND_WEI === tier8.bondWei && env.SHADE_TREE_TIER_LIMITS === extra.map((t) => t.limit).join(",") && env.SHADE_TREE_TIER_BONDS_WEI === extra.map((t) => t.bondWei).join(","), "tier 8 becomes BOND; the other tiers become the extra table");
-const oneTier = deployEnv({ ...copy(econ), tiers: [{ limit: 8, bondWei: "10000000000000000" }], defaultLimit: 8 }, { gatewayRegistry: "0x94ECeD0C1c7a8793a5c901c8C1995C8E7039A868", deployOut: "/tmp/x.json", rpcUrl: "https://rpc" });
+const oneTier = deployEnv({ ...copy(econ), tiers: [{ limit: 8, bondWei: "10000000000000000" }], defaultLimit: 8 }, { gatewayRegistry: REGISTRY, deployOut: "/tmp/x.json", rpcUrl: "https://rpc", chainId: SEPOLIA_ID });
 ok(oneTier.SHADE_TREE_BOND_WEI === "10000000000000000" && oneTier.SHADE_TREE_TIER_LIMITS === "" && oneTier.SHADE_TREE_TIER_BONDS_WEI === "", "a one-tier table deploys with empty extra limits and bonds");
 ok(env.SHADE_TREE_SLASH_REWARD_DIVISOR === "10" && env.SHADE_TREE_UNBONDING === "86400" && env.SHADE_TREE_MIN_UNBONDING === "3720", "slash split, unbonding and the F+E+C floor are passed through");
 ok(env.SHADE_TREE_DEPLOY_REAL_VERIFIER === "1" && env.SHADE_TREE_DEPLOY_REGISTRY === "0" && env.SHADE_TREE_PUBLIC_STAKE_PROFILE === "1", "public profile: real verifier, registry reused");
@@ -49,18 +91,49 @@ ok(throws(() => parseArgs(["--network", "sepolia", "--fork", "--verify"])), "--v
 ok(parseArgs(["--network", "sepolia-staging", "--broadcast", "--verify"]).verify, "staging broadcast with verification parses");
 ok(parseArgs(["--network", "sepolia", "--from-broadcast", "run-latest.json", "--verify"]).fromBroadcast === "run-latest.json", "recording an already-sent deploy parses, with verification");
 ok(throws(() => parseArgs(["--network", "sepolia", "--broadcast", "--from-broadcast", "run-latest.json"])) && throws(() => parseArgs(["--network", "sepolia", "--from-broadcast"])), "--from-broadcast is its own mode and needs the file");
+ok(parseArgs(["--network", "mainnet", "--fork", "--chain-id", "1"], {}).chainId === 1 && parseArgs(["--network", "mainnet", "--fork"], {}).chainId === null, "--chain-id parses as a decimal chain id and is absent by default");
+for (const bad of ["0x1", "1e3", "01", "-1", "1.0", "mainnet", "", " 1", "99999999999999999"]) {
+  ok(throws(() => parseArgs(["--network", "mainnet", "--fork", "--chain-id", bad], {})), `--chain-id ${JSON.stringify(bad)} is refused`);
+}
+ok(parseArgs(["--network", "mainnet", "--fork"], {}).rpcUrls === null && parseArgs(["--network", "mainnet", "--fork"], { SHADE_TREE_RPC_URL: "https://a.example, https://b.example" }).rpcUrls.length === 2, "no RPC is assumed at parse time; SHADE_TREE_RPC_URL is an explicit list");
+ok(parseArgs(["--network", "mainnet", "--fork", "--rpc-url", "https://c.example"], { SHADE_TREE_RPC_URL: "https://a.example" }).rpcUrls.join() === "https://c.example", "--rpc-url beats the environment");
+ok(throws(() => parseArgs(["--network", "mainnet", "--fork", "--rpc-url", ","], {})) && throws(() => parseArgs(["--network", "mainnet", "--fork", "--record-rpc-url", " , "], {})), "an RPC list with no endpoint in it is refused");
+ok(parseArgs(["--network", "mainnet", "--deploy-libraries", "--broadcast", "--verify"], {}).deployLibraries && parseArgs(["--network", "mainnet", "--deploy-libraries", "--fork"], {}).deployLibraries, "the library deploy runs on a fork or for real");
+ok(throws(() => parseArgs(["--network", "mainnet", "--deploy-libraries"], {})) && throws(() => parseArgs(["--network", "mainnet", "--deploy-libraries", "--from-broadcast", "run.json"], {})), "the library deploy needs --fork or --broadcast and has nothing to record from a file");
+ok(parseArgs(["--network", "mainnet", "--fork", "--record-template", "t.json", "--record-rpc-url", "https://a.example,https://b.example"], {}).recordRpcUrls.length === 2, "the record template and the record's own RPC list are explicit inputs");
 
 const devLock = { trust: "UNTRUSTED-TESTNET", ceremony: { status: "not-run" } };
 const doneLock = { trust: "CEREMONY", ceremony: { status: "complete" } };
 const finalEcon = { ...copy(econ), status: "final" };
 const placeholderEcon = { ...copy(econ), status: "placeholder" };
-ok(/H2/.test(productionGate({ network: "sepolia", broadcast: true }, placeholderEcon, doneLock) || ""), "production refuses placeholder economics (H2)");
-ok(/H3/.test(productionGate({ network: "sepolia", broadcast: true }, finalEcon, devLock) || ""), "production refuses dev proving keys (H3)");
-ok(productionGate({ network: "sepolia", broadcast: true }, finalEcon, doneLock) === null, "production proceeds with final economics and ceremony keys");
-ok(productionGate({ network: "sepolia", fork: true, broadcast: false }, econ, devLock) === null, "a fork rehearsal of production is always allowed");
-ok(productionGate({ network: "sepolia-staging", broadcast: true }, econ, devLock) === null, "staging deploys with placeholder economics and dev keys");
+console.log("the production gate:");
+ok(/H2/.test(productionGate({ network: "sepolia", broadcast: true }, placeholderEcon, doneLock, SEPOLIA_ID) || ""), "production refuses placeholder economics (H2)");
+ok(/H3/.test(productionGate({ network: "sepolia", broadcast: true }, finalEcon, devLock, SEPOLIA_ID) || ""), "production refuses dev proving keys (H3)");
+ok(productionGate({ network: "sepolia", broadcast: true }, finalEcon, doneLock, SEPOLIA_ID) === null, "production proceeds with final economics and ceremony keys");
+ok(productionGate({ network: "sepolia", fork: true, broadcast: false }, econ, devLock, SEPOLIA_ID) === null, "a fork rehearsal of production is always allowed");
+ok(stagingEcon.rehearsal === true && productionGate({ network: "sepolia-staging", broadcast: true }, { ...copy(stagingEcon), status: "placeholder" }, devLock, SEPOLIA_ID) === null, "staging is marked as a rehearsal by a field, and deploys with placeholder economics and dev keys");
 
-ok(/H2/.test(productionGate({ network: "sepolia", fromBroadcast: "run-latest.json" }, placeholderEcon, doneLock) || ""), "recording a production deploy passes the same gates as sending one");
+ok(/H2/.test(productionGate({ network: "sepolia", fromBroadcast: "run-latest.json" }, placeholderEcon, doneLock, SEPOLIA_ID) || ""), "recording a production deploy passes the same gates as sending one");
+
+// The gate reads a field, never the name. It used to return null for every network not called
+// "sepolia", so each of these would have broadcast.
+const realLock = JSON.parse(readFileSync(join(ROOT, "testdata/zk-artifacts.lock.json"), "utf8"));
+ok(/H2/.test(productionGate({ network: "mainnet", broadcast: true }, mainnetEcon, realLock, MAINNET_ID) || ""), "a network called mainnet is gated: the committed placeholder economics cannot broadcast");
+ok(/H2/.test(productionGate({ network: "mainnet", fromBroadcast: "run-latest.json" }, mainnetEcon, realLock, MAINNET_ID) || "") && /H2/.test(productionGate({ network: "mainnet", broadcast: true, deployLibraries: true }, mainnetEcon, realLock, MAINNET_ID) || ""), "nor can it record a deploy or broadcast the libraries");
+ok(productionGate({ network: "mainnet", fork: true }, mainnetEcon, devLock, MAINNET_ID) === null, "the placeholder can still be rehearsed on a fork");
+ok(/H3/.test(productionGate({ network: "mainnet", broadcast: true }, { ...copy(mainnetEcon), status: "final" }, devLock, MAINNET_ID) || "") && productionGate({ network: "mainnet", broadcast: true }, { ...copy(mainnetEcon), status: "final" }, doneLock, MAINNET_ID) === null, "mainnet deploys from final economics with ceremony keys, and from nothing less");
+const unmarked = (() => { const e = { ...copy(stagingEcon), status: "placeholder" }; delete e.rehearsal; return e; })();
+for (const network of ["sepolia-staging", "staging", "rehearsal", "testnet", "devnet", "mainnet-staging", "sepolia"]) {
+  ok(/H2/.test(productionGate({ network, broadcast: true }, unmarked, doneLock, SEPOLIA_ID) || ""), `a network called ${network} with no rehearsal field is gated`);
+}
+ok(productionGate({ network: "mainnet", broadcast: true }, { ...unmarked, rehearsal: true }, devLock, SEPOLIA_ID) === null, "the exemption follows the field whatever the network is called");
+for (const rehearsal of ["true", 1, "yes", {}, [true], null, false]) {
+  ok(/H2/.test(productionGate({ network: "staging", broadcast: true }, { ...unmarked, rehearsal }, doneLock, SEPOLIA_ID) || ""), `rehearsal ${JSON.stringify(rehearsal)} is not the marker and stays gated`);
+}
+ok(/does not allow/.test(productionGate({ network: "mainnet", broadcast: true }, { ...copy(mainnetEcon), rehearsal: true }, doneLock, MAINNET_ID) || ""), "marking a chain id 1 network as a rehearsal exempts nothing: rehearsals are for testnets");
+for (const chainId of [undefined, null, "11155111", 31337]) {
+  ok(productionGate({ network: "staging", broadcast: true }, { ...unmarked, rehearsal: true }, doneLock, chainId) !== null, `a rehearsal on chain ${JSON.stringify(chainId) ?? "undefined"} is gated`);
+}
 
 // --from-broadcast: forge's broadcast file stands in for the script's own output.
 const created = (name, n) => ({ transactionType: "CREATE", contractName: name, contractAddress: `0x${String(n).repeat(40)}`, hash: `0x${String(n).repeat(64)}` });
@@ -69,16 +142,91 @@ const runFile = {
   transactions: [created("RateCommitmentHasher", 1), created("WithdrawGroth16Verifier", 2), created("WithdrawVerifier", 3), created("StakedReputationSet", 4)],
 };
 runFile.receipts = runFile.transactions.map((tx) => ({ transactionHash: tx.hash, status: "0x1" }));
-const fromRun = deployedFromBroadcast(runFile);
+const fromRun = deployedFromBroadcast(runFile, SEPOLIA_ID);
 ok(fromRun.hasher === `0x${"1".repeat(40)}` && fromRun.verifier === `0x${"3".repeat(40)}` && fromRun.stakedReputationSet === `0x${"4".repeat(40)}`, "a broadcast file yields the hasher, the exit verifier (not the Groth16 one) and the set");
-ok(throws(() => deployedFromBroadcast({ ...runFile, chain: 1 })), "a broadcast file from another chain is refused");
-ok(throws(() => deployedFromBroadcast({ ...runFile, transactions: runFile.transactions.slice(0, 3) })), "a broadcast file that stops before the set is refused");
-ok(throws(() => deployedFromBroadcast({ ...runFile, receipts: runFile.receipts.map((r, i) => (i === 3 ? { ...r, status: "0x0" } : r)) })), "a reverted creation is refused");
+ok(throws(() => deployedFromBroadcast({ ...runFile, chain: 1 }, SEPOLIA_ID)) && throws(() => deployedFromBroadcast(runFile, MAINNET_ID)), "a broadcast file from another chain is refused, in both directions");
+ok(deployedFromBroadcast({ ...runFile, chain: 1 }, MAINNET_ID).stakedReputationSet === fromRun.stakedReputationSet, "a chain id 1 broadcast file is read for a chain id 1 network");
+ok(throws(() => deployedFromBroadcast({ ...runFile, chain: "1" }, MAINNET_ID)) && throws(() => deployedFromBroadcast({ ...runFile, chain: undefined }, MAINNET_ID)) && throws(() => deployedFromBroadcast(null, MAINNET_ID)) && throws(() => deployedFromBroadcast({ ...runFile, chain: 31337 }, 31337)) && throws(() => deployedFromBroadcast(runFile)), "a broadcast file with a missing or mistyped chain, or for an unlisted chain, is refused");
+ok(throws(() => deployedFromBroadcast({ ...runFile, transactions: runFile.transactions.slice(0, 3) }, SEPOLIA_ID)), "a broadcast file that stops before the set is refused");
+ok(throws(() => deployedFromBroadcast({ ...runFile, receipts: runFile.receipts.map((r, i) => (i === 3 ? { ...r, status: "0x0" } : r)) }, SEPOLIA_ID)), "a reverted creation is refused");
+ok(sourcifyVerifyUrl(MAINNET_ID, REGISTRY) === `https://sourcify.dev/server/v2/verify/1/${REGISTRY}` && sourcifyVerifyUrl(SEPOLIA_ID, REGISTRY).includes("/verify/11155111/") && throws(() => sourcifyVerifyUrl(31337, REGISTRY)) && throws(() => sourcifyVerifyUrl("1/../..", REGISTRY)), "source verification is addressed to the network's chain");
+ok(/"--chain", String\(chainId\)/.test(SOURCE) && !/"--chain", "/.test(SOURCE), "forge verify-contract is given the network's chain id, never a chain name");
+
+// ---- the record: explicit per-network inputs ----
+console.log("the record:");
+const liveSepolia = JSON.parse(readFileSync(join(ROOT, "network/sepolia/deployment.json"), "utf8"));
+ok(!/network\/sepolia\/deployment\.json/.test(SOURCE.split("\n").filter((line) => !/^\s*\/\//.test(line)).join("\n")), "the script reads no other network's record");
+ok(templateProblems(liveSepolia, "sepolia").length === 0, "a network's own record is its template on a redeploy");
+ok(templateProblems(liveSepolia, "mainnet").some((p) => /network must be "mainnet"/.test(p)), "the Sepolia record cannot be the template of another network");
+const pending = {
+  schemaVersion: 1, network: "mainnet", status: "pending",
+  protocol: liveSepolia.protocol, ratePolicy: liveSepolia.ratePolicy,
+  security: { proofArtifacts: "trusted-ceremony", scope: "production", decisionRef: "selftest: a mainnet decision reference" },
+  services: Object.fromEntries(["elder", "node", "heartbeat"].map((name) => [name, { repository: "https://github.com/dmarzzz/shade-tree-node.git", commit: null }])),
+  elder: { onion: null, canopySigner: null, admission: "stake", gatewayRegistry: null },
+  admission: { defaultPath: "staked", paths: ["staked"], roots: { invited: null, staked: null, paid: null }, operatorAuthorization: { approved: true, decisionRef: "selftest: a mainnet operator authorization" } },
+  artifacts: liveSepolia.artifacts, created: "2026-12-11", note: "selftest template",
+};
+ok(templateProblems(pending, "mainnet").length === 0, "a hand-written pending record is a valid template");
+const withoutSecurity = [
+  ["no security block", (t) => { delete t.security; }],
+  ["a null security scope", (t) => { t.security.scope = null; }],
+  ["an empty security decisionRef", (t) => { t.security.decisionRef = "  "; }],
+  ["a null proofArtifacts", (t) => { t.security.proofArtifacts = null; }],
+  ["no operator authorization", (t) => { t.admission.operatorAuthorization = null; }],
+  ["an unapproved operator authorization", (t) => { t.admission.operatorAuthorization.approved = "true"; }],
+  ["an operator authorization with no decisionRef", (t) => { delete t.admission.operatorAuthorization.decisionRef; }],
+  ["no elder", (t) => { delete t.elder; }],
+  ["no admission roots", (t) => { delete t.admission.roots; }],
+  ["no admission", (t) => { delete t.admission; }],
+];
+for (const [name, mutate] of withoutSecurity) {
+  const t = copy(pending); mutate(t);
+  ok(templateProblems(t, "mainnet").length > 0, `a template with ${name} is refused: nothing is filled in from another network`);
+}
+for (const garbage of [null, undefined, "{}", 1, [], [pending], true]) {
+  ok(!throws(() => templateProblems(garbage, "mainnet")) && templateProblems(garbage, "mainnet").length > 0, `template ${JSON.stringify(garbage) ?? "undefined"} is refused without throwing`);
+}
+const root = (recordRpcUrls) => stakedRoot(mainnetEcon, { chainId: MAINNET_ID, recordRpcUrls, contract: REGISTRY, deployTx: "0x" + "22".repeat(32), deployBlock: 7, hasher: REGISTRY, withdrawVerifier: REGISTRY });
+const before = JSON.stringify(pending);
+const built = buildRecord(pending, { staked: root(["https://rpc.example.test"]), gatewayRegistry: REGISTRY, commit: "a".repeat(40), version: "9.9.9" });
+ok(JSON.stringify(pending) === before, "building the record does not change the template");
+ok(built.admission.roots.staked.chainId === MAINNET_ID && built.admission.roots.staked.profile === "public-stake-v1" && built.elder.gatewayRegistry === REGISTRY, "the record carries the network's chain id and the registry it was told to record");
+ok(built.security.decisionRef === pending.security.decisionRef && built.admission.operatorAuthorization.decisionRef === pending.admission.operatorAuthorization.decisionRef && !/Dan|staging rehearsal/.test(JSON.stringify(built)), "the security block and the authorization are the template's, with no staging text or name written in");
+ok(Object.values(built.services).every((service) => service.commit === "a".repeat(40) && service.version === "9.9.9"), "a service the template has not pinned names the commit whose contracts were deployed");
+const pinned = copy(pending); pinned.services.node.commit = "b".repeat(40); pinned.services.node.version = "1.2.3";
+ok(buildRecord(pinned, { staked: root(["https://rpc.example.test"]), gatewayRegistry: REGISTRY, commit: "a".repeat(40), version: "9.9.9" }).services.node.commit === "b".repeat(40), "a service the template already pins is left alone");
+ok(buildRecord(liveSepolia, { staked: liveSepolia.admission.roots.staked, gatewayRegistry: liveSepolia.elder.gatewayRegistry, commit: "a".repeat(40), version: "9.9.9" }).services.node.commit === liveSepolia.services.node.commit && JSON.stringify(buildRecord(liveSepolia, { staked: liveSepolia.admission.roots.staked, gatewayRegistry: liveSepolia.elder.gatewayRegistry, commit: "a".repeat(40), version: "9.9.9" })) === JSON.stringify(liveSepolia), "rebuilding the live Sepolia record from itself changes nothing");
+
+// The shape of the record is judged before anything is sent.
+const draft = (recordRpcUrls, template = pending) => draftRecordErrors(template, mainnetEcon, { chainId: MAINNET_ID, recordRpcUrls, gatewayRegistry: REGISTRY });
+ok(draft(["https://rpc.example.test", "https://fallback.example.test"]).length === 0, "a chain id 1 record with public https endpoints passes both validators as a draft");
+ok(draft(["http://127.0.0.1:8545"]).some((e) => /rpcUrl/.test(e.field)), "an own-node deploy RPC in the record is caught before the broadcast, not after it");
+ok(draft(["https://user:secret@rpc.example.test"]).some((e) => /rpcUrl/.test(e.field)), "an endpoint with credentials is caught before the broadcast");
+ok(draft(["https://rpc.example.test", "https://rpc.example.test"]).some((e) => /rpcUrls/.test(e.field)), "a repeated endpoint is caught before the broadcast");
+ok(draftRecordErrors(pending, mainnetEcon, { chainId: 31337, recordRpcUrls: ["https://rpc.example.test"], gatewayRegistry: REGISTRY }).some((e) => /chainId/.test(e.field)), "a draft on an unlisted chain is invalid");
+ok(draft(["https://rpc.example.test"], { ...copy(pending), security: { proofArtifacts: "untrusted-testnet", scope: "production", decisionRef: "x" } }).some((e) => e.field === "security"), "a template that claims production with untrusted artifacts is caught as a draft");
+ok(recordRpcUrlsFor({ recordRpcUrls: null, broadcast: true }, SEPOLIA_ID, ["https://deploy.example"]).join() === "https://deploy.example", "on Sepolia the record keeps carrying the deploy RPC by default");
+ok(/--record-rpc-url is required/.test(message(() => recordRpcUrlsFor({ recordRpcUrls: null, broadcast: true }, MAINNET_ID, ["https://provider.example/v2/SECRETKEY"]))) && /--record-rpc-url is required/.test(message(() => recordRpcUrlsFor({ recordRpcUrls: null, fromBroadcast: "run.json" }, MAINNET_ID, ["http://127.0.0.1:8545"]))), "on any other chain a real deploy must name the record's endpoints: a keyed provider URL is never copied into the public record");
+ok(recordRpcUrlsFor({ recordRpcUrls: ["https://public.example"], broadcast: true }, MAINNET_ID, ["http://127.0.0.1:8545"]).join() === "https://public.example" && recordRpcUrlsFor({ recordRpcUrls: null, fork: true }, MAINNET_ID, ["https://fork-source.example"]).join() === "https://fork-source.example", "the named endpoints are used; a fork, which writes no record, drafts with its source");
 
 // The deploy of 2026-09-30: 0.007 ETH against a 2 gwei price stopped after three creations.
 const GWEI = 10n ** 9n;
 ok(/holds 0\.007000 ETH/.test(gasGate({ balanceWei: 7n * 10n ** 15n, gasPriceWei: 2n * GWEI }) || ""), "a deployer that cannot pay for every creation at the headroom price is refused before anything is sent");
 ok(gasGate({ balanceWei: DEPLOY_GAS * GWEI * GAS_PRICE_HEADROOM, gasPriceWei: GWEI }) === null && gasGate({ balanceWei: DEPLOY_GAS * GWEI * GAS_PRICE_HEADROOM - 1n, gasPriceWei: GWEI }) !== null, "the gas gate is exactly the deploy gas at the headroom multiple of the current price");
+
+// All six creations. Measured on a chain id 1 Anvil and a mainnet fork, 2026-12-11: PoseidonT2
+// 2,323,240 + PoseidonT3 3,612,854 = 5,936,094 for the libraries, 3,733,485 for the four
+// contracts, 9,669,579 together. The old gate budgeted 5,000,000 for a deploy that needs that.
+const MEASURED_LIBRARIES = 5_936_094n;
+const MEASURED_SIX = 9_669_579n;
+ok(DEPLOY_GAS < MEASURED_SIX, "the four-contract budget alone does not cover a chain that still needs its libraries");
+ok(LIBRARY_GAS >= (MEASURED_LIBRARIES * 13n) / 10n && libraryDeployGas() === LIBRARY_GAS + DEPLOY_GAS && libraryDeployGas() >= MEASURED_SIX, "the library gate budgets both libraries at their 1.3x limits plus the four contracts: all six creations");
+const six = { gas: libraryDeployGas(), creations: "six creations" };
+ok(/six creations/.test(gasGate({ balanceWei: MEASURED_SIX * GWEI * GAS_PRICE_HEADROOM, gasPriceWei: GWEI, ...six }) || "") && gasGate({ balanceWei: libraryDeployGas() * GWEI * GAS_PRICE_HEADROOM, gasPriceWei: GWEI, ...six }) === null, "a deployer funded for exactly the measured gas is refused; one funded for the budget at the headroom price proceeds");
+ok(gasGate({ balanceWei: DEPLOY_GAS * GWEI * GAS_PRICE_HEADROOM, gasPriceWei: GWEI, ...six }) !== null, "a deployer that can pay for the four contracts but not the libraries cannot start the library deploy");
+// A chain with dearer creation: what a Sepolia node estimated for the two libraries on 2026-12-11.
+ok(libraryDeployGas([16_569_787n, 25_864_500n]) === (16_569_787n * 13n) / 10n + (25_864_500n * 13n) / 10n + DEPLOY_GAS && libraryDeployGas([1n, 1n]) === LIBRARY_GAS + DEPLOY_GAS, "the node's own estimate raises the library budget and never lowers it");
 
 if (failures) { console.log(`\nFAIL: ${failures} deploy-contracts check(s)`); process.exit(1); }
 console.log("\nPASS: deploy-contracts selftest");

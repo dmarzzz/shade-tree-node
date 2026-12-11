@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "network": "sepolia",
+  "chainId": 11155111,
   "status": "final",
   "decisionRef": "Dan, 2026-10-05: one tier with a more generous limit (8 proof slots per 60 s epoch, bond 0.01 Sepolia ETH), no sponsor seat pool; replaces the two-tier table of 2026-09-30. Rationale and every input in docs/ECONOMICS.md. Change a number here, rerun scripts/deploy-contracts.selftest.mjs and the --fork rehearsal; the page, both SDKs and the docs read the deployment record this file produces.",
   "defaultLimit": 8,
