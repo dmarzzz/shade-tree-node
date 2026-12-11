@@ -1,5 +1,6 @@
 //! The stake verifier (`packages/node/lib/gateway-registry.mjs`): is this operator address
-//! staked in `GatewayRegistry` right now? On chain through `eth_call isStaked(address)` at
+//! staked in `GatewayRegistry` right now? On chain through `eth_call isStaked(address)`, over
+//! the configured RPC list with failover to the next endpoint when one is down, at
 //! `latest` or at head minus the configured confirmations, with a short cache so a heartbeat
 //! storm is cheap; or the chainless mock for development.
 
@@ -15,9 +16,13 @@ use shadenet_service::rpc::{self, Rpc};
 use crate::config::StakeSource;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+// Bound how far a stalled backup can roll admission back, including confirmation depth.
+const MAX_STAKE_BLOCK_AGE_SECS: u64 = 300;
 
 pub(crate) struct Onchain {
-    rpc: Rpc,
+    providers: Vec<Rpc>,
+    sticky: std::sync::atomic::AtomicUsize,
+    chain_id: u64,
     contract: String,
     confirmations: u64,
     cache_for: Duration,
@@ -38,16 +43,18 @@ impl Verifier {
         Ok(match source {
             StakeSource::Onchain {
                 registry,
-                rpc_url,
+                rpc_urls,
+                chain_id,
                 confirmations,
                 cache,
+                ..
             } => Self::Onchain(Onchain {
-                rpc: Rpc::new(
-                    vec![rpc_url.clone()],
-                    RPC_TIMEOUT,
-                    rpc::DEFAULT_RETRIES,
-                    Some(metrics),
-                )?,
+                providers: rpc_urls
+                    .iter()
+                    .map(|url| Rpc::new(vec![url.clone()], RPC_TIMEOUT, 0, Some(metrics.clone())))
+                    .collect::<Result<_, _>>()?,
+                sticky: 0.into(),
+                chain_id: *chain_id,
                 contract: registry.clone(),
                 confirmations: *confirmations,
                 cache_for: *cache,
@@ -97,51 +104,79 @@ impl Onchain {
             }
         }
         let address: Address = operator.parse().map_err(|e| format!("bad address: {e}"))?;
-        let tag = self.block_tag().await?;
-        let data = calldata("isStaked(address)", &[Token::Address(address)]);
-        let result = self
-            .rpc
-            .call(
-                "eth_call",
-                json!([{ "to": self.contract, "data": format!("0x{}", hex::encode(data)) }, tag]),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        // bool is the last byte of the 32-byte word; anything nonzero is true
-        let value = result
-            .as_str()
-            .map(|hex| hex.trim_start_matches("0x").trim_start_matches('0'))
-            .is_some_and(|rest| rest.bytes().any(|b| b != b'0'));
-        self.cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(operator.to_string(), (value, now));
-        Ok(value)
+        let data = format!(
+            "0x{}",
+            hex::encode(calldata("isStaked(address)", &[Token::Address(address)]))
+        );
+        let start = self.sticky.load(std::sync::atomic::Ordering::Relaxed);
+        for step in 0..self.providers.len() {
+            let i = (start + step) % self.providers.len();
+            if let Some(value) = self.read(&self.providers[i], &data).await {
+                self.sticky.store(i, std::sync::atomic::Ordering::Relaxed);
+                self.cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(operator.to_string(), (value, now));
+                return Ok(value);
+            }
+        }
+        Err("no usable stake provider".into())
     }
 
-    async fn block_tag(&self) -> Result<Value, String> {
-        if self.confirmations == 0 {
-            return Ok(Value::String("latest".into()));
+    async fn read(&self, provider: &Rpc, data: &str) -> Option<bool> {
+        let call = |method, params| provider.call(method, params);
+        if rpc::quantity(&call("eth_chainId", json!([])).await.ok()?)? != self.chain_id {
+            return None;
         }
-        let block = self
-            .rpc
-            .call("eth_getBlockByNumber", json!(["latest", false]))
+        let head = rpc::quantity(&call("eth_blockNumber", json!([])).await.ok()?)?;
+        let block = head.checked_sub(self.confirmations)?;
+        let tag = format!("0x{block:x}");
+        let header = call("eth_getBlockByNumber", json!([tag, false]))
             .await
-            .map_err(|e| e.to_string())?;
-        let head = block["number"]
-            .as_str()
-            .and_then(|n| u64::from_str_radix(n.trim_start_matches("0x"), 16).ok())
-            .unwrap_or(0);
-        Ok(Value::String(format!(
-            "0x{:x}",
-            head.saturating_sub(self.confirmations)
-        )))
+            .ok()?;
+        let stamp = rpc::quantity(&header["timestamp"])?;
+        let now = shadenet_service::clock::now_secs();
+        if rpc::quantity(&header["number"])? != block
+            || stamp > now
+            || now - stamp > MAX_STAKE_BLOCK_AGE_SECS
+        {
+            return None;
+        }
+        let result = call(
+            "eth_call",
+            json!([{ "to": self.contract, "data": data }, tag]),
+        )
+        .await
+        .ok()?;
+        abi_bool(&result)
+    }
+}
+
+fn abi_bool(result: &Value) -> Option<bool> {
+    let word = result.as_str()?.strip_prefix("0x")?.as_bytes();
+    if word.len() != 64 || word[..63].iter().any(|&b| b != b'0') {
+        return None;
+    }
+    match word[63] {
+        b'0' => Some(false),
+        b'1' => Some(true),
+        _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_canonical_abi_booleans_are_verdicts() {
+        for n in [0, 1] {
+            assert_eq!(abi_bool(&json!(format!("0x{n:064x}"))), Some(n == 1));
+        }
+        for raw in ["0x", "0x1", "0x01", "bad"] {
+            assert_eq!(abi_bool(&json!(raw)), None);
+        }
+    }
 
     #[tokio::test]
     async fn the_mock_is_open_or_an_allowlist() {
@@ -169,13 +204,22 @@ mod tests {
                 let mut buf = vec![0_u8; 8192];
                 let n = socket.read(&mut buf).await.unwrap();
                 let text = String::from_utf8_lossy(&buf[..n]).to_string();
-                assert!(text.contains("eth_call"), "{text}");
-                assert!(text.contains(&format!(
-                    "0x{}",
-                    hex::encode(shadenet::eth::selector("isStaked(address)"))
-                )));
-                seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x0000000000000000000000000000000000000000000000000000000000000001\"}";
+                let result = if text.contains("eth_chainId") {
+                    json!("0x1")
+                } else if text.contains("eth_blockNumber") {
+                    json!("0x20")
+                } else if text.contains("eth_getBlockByNumber") {
+                    json!({"number":"0x20", "timestamp":format!("0x{:x}",shadenet_service::clock::now_secs())})
+                } else {
+                    assert!(text.contains("eth_call"), "{text}");
+                    assert!(text.contains(&format!(
+                        "0x{}",
+                        hex::encode(shadenet::eth::selector("isStaked(address)"))
+                    )));
+                    seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    json!(format!("0x{:064x}", 1))
+                };
+                let body = json!({"jsonrpc":"2.0", "id":1,"result":result}).to_string();
                 let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
                 socket.write_all(reply.as_bytes()).await.unwrap();
             }
@@ -189,7 +233,9 @@ mod tests {
         let verifier = Verifier::new(
             &StakeSource::Onchain {
                 registry: "0x94eced0c1c7a8793a5c901c8c1995c8e7039a868".into(),
-                rpc_url: format!("http://{addr}"),
+                rpc_urls: vec![format!("http://{addr}")],
+                rpc_source: "the default".into(),
+                chain_id: 1,
                 confirmations: 0,
                 cache: Duration::from_secs(60),
             },

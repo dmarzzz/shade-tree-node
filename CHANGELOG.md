@@ -4,6 +4,27 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### Own Ethereum node: `check` and `doctor` test the RPC in use; the Elder takes an RPC list (#478)
+
+- `shadenet-node check` probed the record's public `rpcUrls` even when `SHADENET_RPC_URL` /
+  `SHADE_TREE_RPC_URL` pointed the node at another endpoint, so it could print `ok` for RPCs the
+  node would never use and say nothing about the one it would. It now probes the list in use and
+  does not contact the record's endpoints when overridden. Each endpoint is also asked for the
+  `finalized` block (unless `SHADE_TREE_CONFIRMATIONS` is above 0) and, for the `light` root
+  provider, for `eth_getProof` at that block. Overridden URLs print by origin only.
+- `shade-tree-node doctor` (`scripts/doctor.mjs`) gains the same RPC check for `--rpc-url`, else
+  `SHADENET_RPC_URL` / `SHADE_TREE_RPC_URL`, else the record `SHADENET_NETWORK` names. With no
+  endpoint configured it tests none.
+- `shadenet-elder` treated `SHADE_TREE_RPC_URL` as one URL: a comma list (which
+  `deploy/v4/ansible` renders from the record) failed every stake check with
+  `stake-check-failed`. The Elder now takes a list of at most five from `--rpc-url` (repeatable
+  or comma-separated), else the environment, else the `rpcUrls` of the record `SHADENET_NETWORK`
+  names, and fails over across it. Each uncached verdict checks chain ID, recent block and ABI boolean on one provider. Without a named record, onchain Elders must now set `SHADENET_CHAIN_ID`. See the clock, cache and provider trust assumptions in `docs/OPERATOR.md`.
+- Both plan formats of the native check and the text doctor show RPC origins, not userinfo, paths, queries or provider error text. Empty entries, non-HTTP(S) URLs and fragments are rejected before probing; duplicates are tried once.
+- `docs/OPERATOR.md` "Use your own Ethereum node" lists what the endpoint must serve: the
+  `finalized` tag, log history from the set's deploy block, and `eth_getProof` at finalized for
+  the light provider.
+
 ### `shadenet init --dir <relative path>` writes a config that loads (#436)
 
 - `init` wrote the `--dir` value into `config.toml` as given, while the loader resolves relative

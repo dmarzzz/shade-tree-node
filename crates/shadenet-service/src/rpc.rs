@@ -30,6 +30,7 @@ pub enum Error {
     Answer {
         method: String,
         code: i64,
+        retryable: bool,
         message: String,
     },
     #[error("{method}: {message}")]
@@ -65,6 +66,51 @@ pub fn origin(url: &str) -> String {
         .ok()
         .map(|u| u.origin().ascii_serialization())
         .unwrap_or_else(|| "[configured RPC]".into())
+}
+
+/// Parse the list before dialing anything. Keep the first spelling of each endpoint.
+pub fn parse_urls<'a>(
+    raw: impl Iterator<Item = &'a str>,
+    source: &str,
+) -> Result<Vec<String>, String> {
+    let mut urls = Vec::new();
+    let mut seen = Vec::new();
+    for (index, text) in raw.flat_map(|s| s.split(',')).map(str::trim).enumerate() {
+        let parsed = reqwest::Url::parse(text)
+            .ok()
+            .filter(|u| {
+                matches!(u.scheme(), "http" | "https")
+                    && u.has_host()
+                    && u.fragment().is_none()
+                    && text
+                        .split_once("://")
+                        .is_some_and(|(_, rest)| !rest.starts_with('/'))
+                    && !text.contains(['\\', '\r', '\n', '\t', ' '])
+            })
+            .ok_or_else(|| format!("{source}: entry {} is not an http(s) URL", index + 1))?;
+        if !seen.contains(&parsed) {
+            seen.push(parsed);
+            urls.push(text.to_string());
+        }
+    }
+    if urls.is_empty() {
+        return Err(format!("{source}: empty RPC list"));
+    }
+    if urls.len() > MAX_URLS {
+        return Err(format!(
+            "{source}: {} endpoints listed; at most {MAX_URLS} are tried",
+            urls.len()
+        ));
+    }
+    Ok(urls)
+}
+
+pub fn quantity(value: &Value) -> Option<u64> {
+    let digits = value.as_str()?.strip_prefix("0x")?;
+    if digits != "0" && digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(digits, 16).ok()
 }
 
 fn retryable(code: i64, message: &str) -> bool {
@@ -120,7 +166,7 @@ impl Rpc {
         let client = reqwest::Client::builder()
             .timeout(timeout)
             .build()
-            .map_err(|e| format!("build RPC client: {e}"))?;
+            .map_err(|_| "RPC client unavailable".to_string())?;
         Ok(Self {
             urls,
             client,
@@ -151,17 +197,11 @@ impl Rpc {
                     self.sticky.store(index, Ordering::Relaxed);
                     return Ok(result);
                 }
-                Err(Error::Answer {
-                    code,
-                    message,
-                    method,
-                }) if !retryable(code, &message) => {
-                    return Err(Error::Answer {
-                        code,
-                        message,
-                        method,
-                    })
-                }
+                Err(
+                    e @ Error::Answer {
+                        retryable: false, ..
+                    },
+                ) => return Err(e),
                 Err(e) => {
                     if count > 1 {
                         tracing::debug!(endpoint = index, "RPC failover: {e}");
@@ -207,9 +247,9 @@ impl Rpc {
                 .await
                 .map_err(|e| {
                     transport(if e.is_timeout() {
-                        format!("RPC request timed out at {}", origin(url))
+                        "RPC request timed out".into()
                     } else {
-                        format!("RPC request failed at {}: {e}", origin(url))
+                        "RPC request failed".into()
                     })
                 })?;
             let status = response.status();
@@ -248,9 +288,8 @@ impl Rpc {
         };
         let too_large = || {
             transport(format!(
-                "RPC response over {} MiB at {}",
-                MAX_RESPONSE_BYTES / (1024 * 1024),
-                origin(url)
+                "RPC response over {} MiB",
+                MAX_RESPONSE_BYTES / (1024 * 1024)
             ))
         };
         if response
@@ -263,23 +302,44 @@ impl Rpc {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|e| transport(format!("RPC response failed at {}: {e}", origin(url))))?
+            .map_err(|_| transport("RPC response failed".into()))?
         {
             if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
                 return Err(too_large());
             }
             body.extend_from_slice(&chunk);
         }
-        let json: Value = serde_json::from_slice(&body)
-            .map_err(|e| transport(format!("invalid RPC JSON: {e}")))?;
+        let json: Value =
+            serde_json::from_slice(&body).map_err(|_| transport("invalid RPC JSON".into()))?;
         if let Some(error) = json.get("error") {
+            let code = error["code"].as_i64().unwrap_or(0);
+            let raw = error["message"].as_str().unwrap_or("").to_ascii_lowercase();
+            let category = if raw.contains("revert") {
+                "execution reverted"
+            } else if [
+                "block range",
+                "range is too",
+                "range too",
+                "too many results",
+                "response size",
+                "limit exceeded",
+                "query timeout",
+                "exceed maximum",
+            ]
+            .iter()
+            .any(|s| raw.contains(s))
+            {
+                "block range limit"
+            } else if retryable(code, &raw) {
+                "provider unavailable"
+            } else {
+                "provider error"
+            };
             return Err(Error::Answer {
                 method: method.to_string(),
-                code: error["code"].as_i64().unwrap_or(0),
-                message: error["message"]
-                    .as_str()
-                    .unwrap_or("JSON-RPC error")
-                    .to_string(),
+                code,
+                retryable: retryable(code, &raw),
+                message: category.into(),
             });
         }
         json.get("result")
@@ -398,6 +458,22 @@ mod tests {
             1,
             "the working endpoint is remembered"
         );
+
+        let outage = serve(
+            r#"{"error":{"code":-32005,"message":"SENTINEL_PROVIDER"}}"#,
+            "200 OK",
+        )
+        .await;
+        let url = format!(
+            "{}/SENTINEL_PATH?q=SENTINEL_QUERY",
+            outage.replace("http://", "http://test:SENTINEL_PASS@")
+        );
+        let failed = Rpc::new(vec![down.clone(), url], Duration::from_secs(5), 0, None)
+            .unwrap()
+            .call("eth_call", json!([]))
+            .await
+            .unwrap_err();
+        assert!(!format!("{failed:?} {failed}").contains("SENTINEL"));
 
         let rpc = Rpc::new(vec![revert, ok], Duration::from_secs(5), 0, None).unwrap();
         let error = rpc.call("eth_call", json!([])).await.unwrap_err();

@@ -11,11 +11,12 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use shadenet_service::torhttp::{self, Request, Socks};
-use shadenet_service::{clock, onion};
+use shadenet_service::{clock, onion, rpc};
 
 use crate::config::{self, Config};
 use crate::error::Error;
 use crate::knobs::{self, Knobs, GATEWAY_PORT, TOR_SOCKS_PORT};
+use crate::light;
 use crate::receipt::Signer;
 use crate::record::{self, Record};
 use crate::status;
@@ -130,30 +131,28 @@ pub(crate) fn register_own_node(onion: &str) -> Result<Option<PathBuf>, String> 
     Ok(Some(file))
 }
 
-fn rpc_call(url: &str, method: &str) -> Result<Value, String> {
+fn rpc_call(url: &str, method: &str, params: Value) -> Result<Value, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(RPC_TIMEOUT)
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "RPC client unavailable")?;
     let mut last = String::new();
     for attempt in 0..3_u64 {
         let outcome = client
             .post(url)
-            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": []}))
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
             .send()
-            .map_err(|e| e.to_string())
+            .map_err(|_| "RPC request failed".to_string())
             .and_then(|response| {
                 if !response.status().is_success() {
                     return Err(format!("HTTP {}", response.status().as_u16()));
                 }
-                response.json::<Value>().map_err(|e| e.to_string())
+                response
+                    .json::<Value>()
+                    .map_err(|_| "invalid RPC response".into())
             })
             .and_then(|body| match body.get("error") {
-                Some(error) => Err(error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("rpc error")
-                    .to_string()),
+                Some(_) => Err("provider error".into()),
                 None => Ok(body.get("result").cloned().unwrap_or(Value::Null)),
             });
         match outcome {
@@ -168,7 +167,7 @@ fn rpc_call(url: &str, method: &str) -> Result<Value, String> {
 }
 
 fn hex_to_u64(value: &Value) -> Option<u64> {
-    u64::from_str_radix(value.as_str()?.trim_start_matches("0x"), 16).ok()
+    rpc::quantity(value)
 }
 
 fn port_free(port: u16) -> bool {
@@ -200,6 +199,175 @@ fn commit_matches(commit: &str, pin: &str) -> bool {
 
 fn short(text: &str) -> String {
     text.chars().take(7).collect()
+}
+
+/// A derived setting the way the node reads it: `SHADENET_<name>`, else `SHADE_TREE_<name>`.
+fn setting<'a>(env: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
+    env.get(&format!("SHADENET_{name}"))
+        .or_else(|| env.get(&format!("SHADE_TREE_{name}")))
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+}
+
+/// The RPC endpoints the node will read through, in failover order, and where the list comes
+/// from: the operator's own `SHADENET_RPC_URL` / `SHADE_TREE_RPC_URL`, else the record.
+fn rpcs_in_use(
+    env: &BTreeMap<String, String>,
+    explicit: &BTreeMap<String, String>,
+) -> (Result<Vec<String>, String>, &'static str) {
+    if let (Some(a), Some(b)) = (
+        explicit.get("SHADENET_RPC_URL"),
+        explicit.get("SHADE_TREE_RPC_URL"),
+    ) {
+        if a != b {
+            return (
+                Err("conflicting RPC_URL settings; unset one alias".into()),
+                "the environment",
+            );
+        }
+    }
+    let set = |name: &str| explicit.contains_key(name);
+    let source = if set("SHADENET_RPC_URL") {
+        "SHADENET_RPC_URL"
+    } else if set("SHADE_TREE_RPC_URL") {
+        "SHADE_TREE_RPC_URL"
+    } else {
+        "the record"
+    };
+    (
+        rpc::parse_urls(setting(env, "RPC_URL").into_iter(), source),
+        source,
+    )
+}
+
+fn usable_proof(proof: &Value) -> bool {
+    let Some(entry) = proof["storageProof"].get(0) else {
+        return false;
+    };
+    let valid_node = |n: &Value| {
+        n.as_str()
+            .and_then(|s| s.strip_prefix("0x"))
+            .is_some_and(|s| {
+                !s.is_empty() && s.len() % 2 == 0 && s.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+    };
+    (entry["key"] == "0x3" || entry["key"] == light::root_slot_hex())
+        && entry["proof"]
+            .as_array()
+            .is_some_and(|nodes| !nodes.is_empty() && nodes.iter().all(valid_node))
+}
+
+/// What the node asks of one endpoint, probed the way the node will use it: the chain, the
+/// head, the block tag it reads at and, for the light root provider, a storage proof there.
+/// Returns whether the node can read the member set through this endpoint.
+fn probe_rpc(
+    url: &str,
+    shown: &str,
+    record: &Record,
+    env: &BTreeMap<String, String>,
+    findings: &mut Findings,
+) -> bool {
+    let (chain, head) = match rpc_call(url, "eth_chainId", json!([]))
+        .and_then(|chain| rpc_call(url, "eth_blockNumber", json!([])).map(|head| (chain, head)))
+    {
+        Ok(answers) => answers,
+        Err(e) => {
+            findings.warn(format!(
+                "rpc {shown}: {e} (the node fails over to the next one)"
+            ));
+            return false;
+        }
+    };
+    let (Some(chain), Some(head)) = (hex_to_u64(&chain), hex_to_u64(&head)) else {
+        findings.warn(format!("rpc {shown}: invalid chain or head quantity"));
+        return false;
+    };
+    if let Some(expected) = record.chain_id.filter(|expected| *expected != chain) {
+        findings.fail(format!(
+            "rpc {shown}: chain {chain}, record expects {expected}"
+        ));
+        return false;
+    }
+    let confirmations: u64 = setting(env, "CONFIRMATIONS")
+        .and_then(|raw| raw.parse().ok())
+        .unwrap_or(0);
+    // The node reads at `finalized` unless SHADE_TREE_CONFIRMATIONS moves it to head minus N.
+    let (block, tag) = if confirmations == 0 {
+        match rpc_call(url, "eth_getBlockByNumber", json!(["finalized", false])) {
+            Ok(found) => match hex_to_u64(&found["number"]) {
+                Some(number) => (number, format!("finalized block {number}")),
+                None => {
+                    findings.warn(format!(
+                        "rpc {shown}: no `finalized` block (the node reads the member set at the finalized tag; use an endpoint that serves it)"
+                    ));
+                    return false;
+                }
+            },
+            Err(e) => {
+                findings.warn(format!(
+                    "rpc {shown}: no `finalized` block: {e} (the node reads the member set at the finalized tag)"
+                ));
+                return false;
+            }
+        }
+    } else {
+        let block = head.saturating_sub(confirmations);
+        (block, format!("block {block} (head - {confirmations})"))
+    };
+    if confirmations == 0 {
+        findings.ok(format!(
+            "rpc {shown}: chain {chain}, head {head}, finalized {block}"
+        ));
+    } else {
+        findings.ok(format!("rpc {shown}: chain {chain}, head {head}"));
+    }
+    let light = setting(env, "ROOT_PROVIDER") == Some("light")
+        && setting(env, "LIGHT_MODE") != Some("storageat");
+    if light {
+        let admit = setting(env, "ADMIT").unwrap_or("staked");
+        let mut contracts = Vec::new();
+        for (kind, key) in [
+            ("staked", "GROUP_CONTRACT"),
+            ("paid", "PAID_ACCESS_CONTRACT"),
+        ] {
+            if admit.split(',').any(|k| k.trim() == kind) {
+                for address in setting(env, key).unwrap_or("").split(',').map(str::trim) {
+                    if !knobs::is_eth_address(address) {
+                        findings.fail(format!("invalid {key}"));
+                        return false;
+                    }
+                    if !contracts.contains(&address) {
+                        contracts.push(address);
+                    }
+                }
+            }
+        }
+        for contract in contracts {
+            let proof = rpc_call(
+                url,
+                "eth_getProof",
+                json!([contract, [light::root_slot_hex()], format!("0x{block:x}")]),
+            );
+            match proof {
+                Ok(proof) if usable_proof(&proof) => {
+                    findings.ok(format!("rpc {shown}: serves eth_getProof at {tag}"));
+                }
+                Ok(_) => {
+                    findings.warn(format!(
+                    "rpc {shown}: no eth_getProof at {tag}: the reply carries no storage proof (the light root provider needs it)"
+                ));
+                    return false;
+                }
+                Err(e) => {
+                    findings.warn(format!(
+                    "rpc {shown}: no eth_getProof at {tag}: {e} (the light root provider needs it; use your own node or an archive-capable endpoint)"
+                ));
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// `check [--probe] [--json]`: validate the record, RPCs, Tor, disk and ports; print the plan.
@@ -253,31 +421,35 @@ fn check(probe: bool, as_json: bool) -> Result<bool, Error> {
         } else {
             findings.ok(format!("build {} matches the record's pin", short(&commit)));
         }
+        // The endpoints the node will actually read through: the operator's own override when
+        // one is set, else the record's list. The record's list is not dialed when overridden.
+        let explicit = explicit_vars();
+        env = record::derive_env(knobs, record, &explicit, &hs_dir);
+        let (urls, source) = rpcs_in_use(&env, &explicit);
+        let urls = urls.unwrap_or_else(|e| {
+            findings.fail(e);
+            Vec::new()
+        });
+        let overridden = source != "the record";
+        if overridden {
+            findings.ok(format!(
+                "rpc: {} endpoint{} from {source} (the record's list is not used)",
+                urls.len(),
+                if urls.len() == 1 { "" } else { "s" }
+            ));
+        }
         let mut good = 0;
-        for url in &record.rpc_urls {
-            match rpc_call(url, "eth_chainId")
-                .and_then(|chain| rpc_call(url, "eth_blockNumber").map(|head| (chain, head)))
-            {
-                Ok((chain, head)) => {
-                    let chain = hex_to_u64(&chain).unwrap_or(0);
-                    let head = hex_to_u64(&head).unwrap_or(0);
-                    match record.chain_id {
-                        Some(expected) if expected != chain => findings.fail(format!(
-                            "rpc {url}: chain {chain}, record expects {expected}"
-                        )),
-                        _ => {
-                            good += 1;
-                            findings.ok(format!("rpc {url}: chain {chain}, head {head}"));
-                        }
-                    }
-                }
-                Err(e) => findings.warn(format!(
-                    "rpc {url}: {e} (the node fails over to the next one)"
-                )),
+        for url in &urls {
+            // An operator's URL may carry an API key in its path: show the origin only.
+            let shown = rpc::origin(url);
+            if probe_rpc(url, &shown, record, &env, &mut findings) {
+                good += 1;
             }
         }
         if good == 0 {
-            findings.fail("no RPC in the record answers; the node cannot read the member set");
+            findings.fail(format!(
+                "no usable RPC in {source}; the node cannot read the member set"
+            ));
         }
         let builtin = verify::builtin_artifact_id();
         for artifact in &record.artifacts {
@@ -295,7 +467,6 @@ fn check(probe: bool, as_json: bool) -> Result<bool, Error> {
                 ));
             }
         }
-        env = record::derive_env(knobs, record, &explicit_vars(), &hs_dir);
     }
     let tor_info = tor::info();
     match &tor_info {
@@ -448,7 +619,8 @@ fn explicit_vars() -> BTreeMap<String, String> {
     let knob_names: Vec<&str> = knobs::KNOBS.iter().map(|k| k.env).collect();
     std::env::vars()
         .filter(|(key, value)| {
-            !value.trim().is_empty()
+            (!value.trim().is_empty()
+                || matches!(key.as_str(), "SHADENET_RPC_URL" | "SHADE_TREE_RPC_URL"))
                 && (key.starts_with("SHADE_TREE_")
                     || (key.starts_with("SHADENET_") && !knob_names.contains(&key.as_str())))
         })

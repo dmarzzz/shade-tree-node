@@ -33,6 +33,15 @@ Settings are the `SHADE_TREE_BOOTNODE_*` variables below, read under the `SHADEN
 the signer key, the store, the incidents file and the relay checkpoint default to
 `SHADENET_STATE` (`/state` in a container) when not set explicitly.
 
+With stake admission on chain (`SHADE_TREE_GATEWAY_REGISTRY` set) the Elder reads
+`isStaked(address)` through a list of Ethereum RPC endpoints and moves to the next one when an
+endpoint is down, so one dead RPC does not turn every staked announce into
+`stake-check-failed`. The list is `--rpc-url <url>` (repeatable or comma-separated, at most
+five), else `SHADENET_RPC_URL` / `SHADE_TREE_RPC_URL`, else the staked root's `rpcUrls` in the
+record `SHADENET_NETWORK` names (a bundled name or a `deployment.json` path), else
+`http://127.0.0.1:8545`. `shadenet-elder check` prints the origins in order and the source. The
+stake read needs a recent numbered header and contract state on the expected chain. Set `SHADENET_CHAIN_ID` if no named record supplies it. For the freshness limit, cache and remaining trust assumptions, see "Use your own Ethereum node" in `docs/OPERATOR.md`.
+
 ## What it verifies and what clients trust
 
 ### The onion is never on chain

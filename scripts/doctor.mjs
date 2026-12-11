@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import net from "node:net";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { checkRpcs, rpcsInUse } from "./doctor-rpc.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..");
@@ -69,6 +70,27 @@ existsSync(join(ROOT, "tor", "hs", "identity.local.json"))
 existsSync(join(ROOT, "contracts", "deployed.local.json"))
   ? okLine("contracts/deployed.local.json present (on-chain mode configured)")
   : warnLine("no deployed.local.json — running in members.json / mock-stake mode (fine for local dev)");
+
+// ethereum RPC: test the endpoints in use (an operator's own node when SHADENET_RPC_URL or
+// --rpc-url names one), never the record's public list in their place
+const network = (process.env.SHADENET_NETWORK || process.env.SHADE_TREE_NETWORK || "").trim();
+let defaults = {};
+let recordError = null;
+if (network) {
+  // loaded on demand: the record loader needs the installed dependencies, the checks above do not
+  try { defaults = (await import("../packages/node/lib/network-record.mjs")).networkEnvDefaults(network); }
+  catch (e) { recordError = e; }
+}
+const plan = rpcsInUse({
+  env: process.env,
+  argv: process.argv.slice(2),
+  recordDefaults: () => { if (recordError) throw recordError; return defaults; },
+});
+for (const line of await checkRpcs(plan)) {
+  if (line.level === "ok") okLine(line.what);
+  else if (line.level === "warn") warnLine(line.what);
+  else badLine(line.what);
+}
 
 console.log(`\n${bad ? "issues found" : "ready"}: ${bad} failure(s), ${warn} warning(s)`);
 process.exit(bad ? 1 : 0);

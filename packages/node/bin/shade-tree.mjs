@@ -104,7 +104,7 @@ const COMMANDS = {
   proxy:             { script: "packages/node/client/shim.mjs",           help: "run the local HTTP-CONNECT proxy", long: true },
   client:            { script: "packages/node/client/shim.mjs",           help: "legacy alias for `proxy`", long: true },
   shim:              { script: "packages/node/client/shim.mjs",           help: "legacy alias for `proxy`", long: true },
-  doctor:            { script: "scripts/doctor.mjs",        help: "check the local setup (node, tor, keys, deps)" },
+  doctor:            { script: "scripts/doctor.mjs",        help: "check the local setup (node, tor, keys, deps) and the Ethereum RPC in use" },
   // backup/restore share one script (scripts/backup.mjs); `prepend` selects the mode. The
   // passphrase is passed only via SHADE_TREE_BACKUP_PASSPHRASE (never on argv), inherited into the child.
   backup:            { script: "scripts/backup.mjs", prepend: ["backup"],  help: "encrypt & back up secret key material (onion seeds + signer key): shade-tree-node backup <srcDir> <outFile> (SHADE_TREE_BACKUP_PASSPHRASE)" },
@@ -138,10 +138,15 @@ const CLIENT_FLAG_ENV = {
   identity: "SHADE_TREE_IDENTITY",
 };
 
-function parse(argv) {
-  const flags = {}, positionals = [];
+function parse(argv, keepRpc = false) {
+  const flags = {}, positionals = [], rpcArgs = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
+    if (keepRpc && (a === "--rpc-url" || a.startsWith("--rpc-url="))) {
+      const value = a === "--rpc-url" ? (argv[i + 1] !== undefined && !argv[i + 1].startsWith("--") ? argv[++i] : "") : a.slice(10);
+      rpcArgs.push(`--rpc-url=${value}`);
+      continue;
+    }
     if (a === "--help" || a === "-h") { flags.help = true; continue; }
     if (a.startsWith("--")) {
       const eq = a.indexOf("=");
@@ -150,7 +155,7 @@ function parse(argv) {
       else { flags[a.slice(2)] = "true"; }
     } else positionals.push(a);
   }
-  return { flags, positionals };
+  return { flags, positionals, rpcArgs };
 }
 
 function topHelp() {
@@ -208,7 +213,7 @@ function nodeHelp(command = "node") {
 
 function elderHelp(command = "elder") {
   console.log(`shade-tree ${command}: run the Elder Tree (the bootnode), the live node directory behind an onion\n`);
-  console.log("usage: shade-tree-node elder [--port N] [--admission open|stake] [--stake-mode onchain|mock] [--gateway-registry 0x..] [--rpc-url URL]\n");
+  console.log("usage: shade-tree-node elder [--port N] [--admission open|stake] [--stake-mode onchain|mock] [--gateway-registry 0x..] [--rpc-url URL[,URL...]]\n");
   console.log("The Elder is the Rust `shadenet-elder` binary (ADR 0015): a build in this checkout, else the one on PATH.");
   console.log("Every flag becomes its SHADE_TREE_BOOTNODE_* variable (docs/CONFIG.md); federation, probing and the");
   console.log("incident webhook are environment-only knobs (docs/BOOTNODE.md).");
@@ -414,7 +419,8 @@ async function main() {
   if (cmd === "drain") { await drainCommand(rest); return; }
   if (entry.retired) { console.error(`shade-tree ${cmd}: ${entry.retired}`); process.exit(2); }
 
-  const { flags, positionals } = parse(rest);
+  const keepRpc = ["doctor", "elder", "bootnode"].includes(cmd);
+  const { flags, positionals, rpcArgs } = parse(rest, keepRpc);
   if (flags.help) {
     if (["proxy", "client", "shim"].includes(cmd)) proxyHelp(cmd);
     else if (["node", "gateway"].includes(cmd)) nodeHelp(cmd);
@@ -429,7 +435,7 @@ async function main() {
   delete flags["no-validate"];
 
   const env = { ...process.env };
-  const passthrough = []; // flags the module parses itself (e.g. keygen --label)
+  const passthrough = [...rpcArgs]; // flags the module parses itself (e.g. keygen --label)
   if (Object.hasOwn(flags, "quiet")) {
     if (!Object.hasOwn(flags, "log-level")) env.SHADE_TREE_LOG_LEVEL = "warn";
     delete flags.quiet;
@@ -477,10 +483,19 @@ async function main() {
     }
   }
 
+  // These readers resolve their own RPC list. Do not turn a record default into an explicit
+  // override, nor let launcher validation reject a shadowed environment value.
+  if (keepRpc) {
+    if (rpcArgs.length || process.env.SHADE_TREE_RPC_URL === undefined) delete env.SHADE_TREE_RPC_URL;
+    else env.SHADE_TREE_RPC_URL = process.env.SHADE_TREE_RPC_URL;
+    if (rpcArgs.length) delete env.SHADENET_RPC_URL;
+  }
+
   // Fail fast on invalid config BEFORE spawning a service: print exactly which SHADE_TREE_* var is
   // wrong and why, then exit nonzero (never start the long-running process on a known-bad env).
   if (role && !skipValidate) {
-    const result = validateConfig(role, env);
+    // The native Elder owns RPC alias conflicts, ordered deduplication and the list limit.
+    const result = validateConfig(role, keepRpc ? { ...env, SHADE_TREE_RPC_URL: undefined } : env);
     if (!result.ok) {
       console.error(`shade-tree ${cmd}: config invalid for role "${role}":`);
       console.error(formatErrors(result));
