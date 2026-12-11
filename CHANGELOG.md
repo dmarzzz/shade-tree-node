@@ -26,6 +26,8 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
   block, log, proof or transaction passes through it, the call fails over to the next endpoint,
   and the log names the endpoint once. An endpoint that gives no chain id (an outage, a JSON-RPC
   error, a value that is not a hex quantity) serves nothing and is asked again when next tried.
+  A refused endpoint is not one left to fail over to: a rate limit (HTTP 429) on the last
+  endpoint that can still serve is waited out, as it is on the last endpoint of any list.
 - New metric `shade_tree_rpc_wrong_chain_endpoints_total{endpoint}`: endpoints refused for
   reporting another chain, by list index. A refusal also counts in
   `shade_tree_rpc_failovers_total`.

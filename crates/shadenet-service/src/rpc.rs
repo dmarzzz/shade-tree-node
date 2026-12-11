@@ -147,7 +147,10 @@ impl Rpc {
         let mut last = String::new();
         for step in 0..count {
             let index = (start + step) % count;
-            let retries = if step + 1 == count { self.retries } else { 0 };
+            // a throttle is waited out only where there is nowhere left to fail over to, and an
+            // endpoint refused for its chain (rpc/chain.rs) is not somewhere to fail over to
+            let none_left = (step + 1..count).all(|later| self.refused((start + later) % count));
+            let retries = if none_left { self.retries } else { 0 };
             // a bound client sends an endpoint nothing until it has shown the chain (rpc/chain.rs)
             let attempt = match self.admit(index, retries).await {
                 Ok(()) => {
