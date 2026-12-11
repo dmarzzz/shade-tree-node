@@ -211,6 +211,7 @@ try {
     ok(displayName("https://eth-mainnet.example.com/v2/abcdefghijklmnopqrstuvwxyz012345") === "eth-mainnet.example.com/v2/<redacted>", "an unlabelled key-shaped path segment is redacted");
     ok(displayName("https://rpc.example.com:8443/eth?apikey=s3cr3t") === "rpc.example.com:8443/eth?<redacted>" && displayName("https://rpc.mevblocker.io") === "rpc.mevblocker.io", "a query string is dropped, a port is kept, a bare host stays bare");
     ok(displayName("https://endpoints.omniatech.io/v1/eth/mainnet/public") === "endpoints.omniatech.io/v1/eth/mainnet/public", "an ordinary public path is printed whole");
+    ok(displayName("https://mainnet.gateway.example.com/V1StGXR8_Z5jdHi6B-myT") === "mainnet.gateway.example.com/<redacted>" && displayName("https://rpc.example.com/eth/0123456789abcdefABCD/logs") === "rpc.example.com/eth/<redacted>/logs" && displayName("https://rpc.example.com/ethereum-mainnet-v1") === "rpc.example.com/ethereum-mainnet-v1", "a 20 or 21 character key (a nanoid) is redacted too, a 19 character path name is not");
     ok(parseEndpoint("https://x.example/y?a=b").name === "x.example/y?<redacted>", "an = inside a URL is not taken for a label");
 
     const bad = ["", "   ", "not a url", "ftp://host/x", "file:///etc/passwd", "javascript:alert(1)", "https://user:pw@host/x", "https://", "label=", "label=ftp://x", "=https://x", "//host/path", "\u0000", "https://ho st/"];

@@ -19,7 +19,9 @@
 // For a refused log page it prints the provider's cap text and says whether the client would
 // act on it: the range-error matcher has to recognise the text (isLogRangeError; the Rust twin
 // is range_error), and the answer has to be HTTP 2xx, because both clients drop the body of any
-// other status. A cap text marked "not recognised" belongs in testdata/log-range-errors.json.
+// other status. "Recognised" is the JS matcher's answer. The Rust one is only known to agree on
+// the texts in testdata/log-range-errors.json, so a cap text that is not in that file yet belongs
+// there whichever way it is marked: both tests then have to agree on it.
 //
 //   node scripts/rpc-endpoint-probe.mjs [options] <url | label=url> ...
 //
@@ -45,7 +47,9 @@
 //   --max-bytes <n>        largest response read (default 67108864); more is too_large
 //   --delay-ms <n>         pause between calls to one endpoint (default 400)
 //   --concurrency <n>      endpoints probed at once (default 8)
-//   --out <file>           append one JSON line per call. No response body is ever written.
+//   --out <file>           append one JSON line per call: its status, a one-line summary of
+//                          what was read, and about 200 characters of a refusal's text. A whole
+//                          response body is never written.
 //   --json                 print the summary as JSON (default: a Markdown table)
 //
 // Stand-in defaults. Before a set is deployed on a chain there is nothing of ShadeNet's to read
@@ -60,8 +64,10 @@
 // stream); a client that keeps one connection open pays that once.
 //
 // Privacy and secrets. Without --socks the endpoints see this machine's address. An endpoint is
-// printed as host and path with long path segments replaced by <redacted>, and its query string
-// dropped; give a keyed URL a label (name=https://...) and only the label is printed.
+// printed as host and path, with every path segment of 20 or more letters, digits, - and _
+// replaced by <redacted> and its query string dropped. That is a guess at what a key looks like:
+// a shorter key, or one in the host name, is printed. Give a keyed URL a label
+// (name=https://...) and only the label is printed.
 //
 // Exit code: 0 when the run finished, whatever the endpoints answered (this measures, it does
 // not gate); 1 when no endpoint gave a head block and --head was not passed; 2 for bad
@@ -110,10 +116,11 @@ class UsageError extends Error {}
 const LABEL = /^[A-Za-z0-9._-]{1,40}$/;
 
 // host[:port]/path with anything key-shaped removed. A public endpoint's path names it
-// (1rpc.io/eth); a keyed one carries the key as a long opaque segment or in the query.
+// (1rpc.io/eth); a keyed one carries the key as a long opaque segment or in the query. 20 is the
+// cut: provider keys start at about 21 characters (a nanoid), public path names stay well under.
 export function displayName(url) {
   const u = new URL(url);
-  const path = u.pathname.split("/").map((segment) => (/^[A-Za-z0-9_-]{24,}$/.test(segment) ? "<redacted>" : segment)).join("/");
+  const path = u.pathname.split("/").map((segment) => (/^[A-Za-z0-9_-]{20,}$/.test(segment) ? "<redacted>" : segment)).join("/");
   return u.host + (path === "/" ? "" : path) + (u.search ? "?<redacted>" : "");
 }
 
