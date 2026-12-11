@@ -86,9 +86,12 @@ the run before any RPC call, and the message says which. No such file is committ
 [`docs/ONCHAIN-DEPLOY.md`](../docs/ONCHAIN-DEPLOY.md).
 
 `libraries-checkpoint.json` appears in a network directory only while a library deploy
-(`--deploy-libraries --broadcast`) is unfinished: it records each creation as it is sent and
-confirmed, the next run of the same command verifies and adopts it, and it is removed when the
-pair is pinned. It is not a record and is not meant to be committed.
+(`--deploy-libraries --broadcast`) is unfinished. It holds each creation as it was signed (hash
+and signed bytes, written before the transaction is submitted) and then as it was confirmed. The
+next run of the same command settles every entry against the chain, submits saved bytes again
+only when the chain never got them, and removes the file once the pair is pinned. It is written
+owner-only (mode 0600) and refused if group or others can read it, it is not edited by hand, and
+it is not a record and is not meant to be committed.
 
 Local anvil deploys write `contracts/deployed.local.json` (gitignored) instead — only
 real networks get a committed `network/<name>/` record.

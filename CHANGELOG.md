@@ -175,14 +175,28 @@ Sepolia; it takes the chain from the network and holds it to one allowlist.
   writes the pair into the manifest and the transactions and gas into
   `network/<net>/libraries-deploy.json`. A contract deploy on a chain with no pinned pair is
   refused; a `--fork` rehearsal there creates them on the fork first.
-- **A checkpoint between the two library creations.** The pair was written to the manifest only
-  after both creations, so a run that stopped after the first left a paid creation that no file
-  recorded, and the next run created it again. Each creation is now written to
-  `network/<net>/libraries-checkpoint.json` when it is sent and when it is confirmed (name, chain
-  id, transaction hash, address, block). The next run verifies the chain id, each receipt and the
-  code at each address against the manifest's hash, adopts what verifies, creates only what is
-  missing, and removes the checkpoint once the pair is pinned. A checkpoint that does not verify
-  is a refusal with nothing sent.
+- **A checkpoint written before each library creation is submitted.** The pair was written to the
+  manifest only after both creations, so a run that stopped after the first left a paid creation
+  that no file recorded, and the next run created it again. Each creation is now signed by the
+  script (nonce, gas limit, fees and chain id fixed), and its hash and signed bytes are written to
+  `network/<net>/libraries-checkpoint.json` before `eth_sendRawTransaction` is called, so a node
+  that takes the transaction while its answer is lost still leaves a hash to look for. The next
+  run settles every entry first: a mined creation is verified (receipt, and code against the
+  manifest's hash) and adopted; a signed one the chain never got is submitted again as the same
+  bytes; a failed one, or one whose nonce another transaction used, is a refusal. A fresh
+  creation is never signed for a library that has an entry, and fees are never raised. A
+  checkpoint that does not verify is a refusal with nothing sent. A rerun saves the checkpoint
+  again itself before it submits saved bytes or waits for them, so nothing is submitted on top of
+  a file an earlier run could not make durable. The four contracts still go through `forge
+  script` and do not have this protection (see the runbook).
+- **The library stage's files are durable.** The checkpoint, `libraries-deploy.json` and the
+  manifest are written through one writer: a temp file created exclusively, every byte written,
+  fsync, rename, then an fsync of the directory, which must succeed (only win32 skips it). A
+  failure before a submission means the submission is not made. The checkpoint is mode 0600 and
+  one that group or others can access is refused. The stage finishes in the order audit file,
+  manifest pin, checkpoint removal, and a rerun handles a stop at each point: an audit file with
+  no pin is kept and the pin is made from the verified checkpoint; a pin with a checkpoint still
+  on disk is checked against the pair and the checkpoint removed.
 - **Gas gate for all six creations.** `DEPLOY_GAS` (5,000,000) covers the four contracts only. The
   library broadcast now requires 8,000,000 for the libraries (or 1.3x the node's own estimate when
   higher) plus the 5,000,000, at four times the gas price. Measured on a chain id 1 Anvil
@@ -191,8 +205,9 @@ Sepolia; it takes the chain from the network and holds it to one allowlist.
   Sepolia numbers, and a `decisionRef` that says nobody has decided them. The gate refuses to
   broadcast from it. There is no mainnet record.
 - Tests: `stake-profiles.selftest.mjs` (new), `deploy-contracts.anvil.selftest.mjs` (new: the
-  whole path on an Anvil with `--chain-id 1`, no fork, including the launch approval per stage, a
-  library run killed after its first creation and finished from the checkpoint, tampered
+  whole path on an Anvil with `--chain-id 1`, no fork, including the launch approval per stage,
+  library runs stopped before a submission, after a lost answer (a proxy that drops it), after a
+  failed directory sync and between the audit file and the pin, tampered and group-readable
   checkpoints, and a real GatewayRegistry beside contracts that are not one; it runs in the
   Foundry CI job),
   `test/DeployRegistry.profile.t.sol` (chain 1 deploys, every unlisted chain and the wrong allowed

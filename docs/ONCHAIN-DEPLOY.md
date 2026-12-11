@@ -114,17 +114,69 @@ node scripts/deploy-contracts.mjs --network <network> --deploy-libraries --fork 
 node scripts/deploy-contracts.mjs --network <network> --deploy-libraries --broadcast --rpc-url <url>
 ```
 
-The two creations are separate transactions, and the pair is pinned only when both are in. So
-each creation is written to `network/<network>/libraries-checkpoint.json` when it is sent and
-again when it is confirmed (name, chain id, transaction hash, address, block). If the run stops
-between the two (a dropped connection, a closed terminal, an RPC error), run the same command
-again: it reads the checkpoint, checks the chain id, the receipt of each recorded transaction
-and that the code at the address matches the manifest's hash for that library, adopts what
-verifies and creates only what is missing. Once the pair is pinned and `libraries-deploy.json`
-is written, the checkpoint is removed. A checkpoint that does not verify stops the run with
-nothing sent; it is never treated as a reason to create the library again. Do not delete it to
-get past a refusal before looking up the transaction it names: without it the next run creates
-both libraries. A `--fork` run reads a checkpoint the same way and writes nothing.
+The two creations are separate transactions, and the pair is pinned only when both are in. A
+node can also take a transaction while its answer is lost on the way back. So the script signs
+each creation itself, with the nonce, gas limit, fees and chain id fixed, and writes its hash
+and signed bytes to `network/<network>/libraries-checkpoint.json` before it submits anything
+(`eth_sendRawTransaction` of exactly those bytes). The entry is completed with the address and
+block when the receipt is in. There is no moment at which a creation may exist that the file
+does not name.
+
+If the run stops anywhere (a kill, a closed terminal, a dropped connection, an RPC error), run
+the same command again. Before it signs anything it settles every entry against the chain:
+
+| Entry | What the chain says | What the run does |
+|---|---|---|
+| confirmed | receipt, address, block and code hash match | adopts it |
+| confirmed | anything else | refuses; nothing is sent |
+| signed | mined and successful, code matches the manifest's hash | adopts it |
+| signed | mined and failed | refuses and names the hash |
+| signed | no receipt, the node knows the transaction | waits for it |
+| signed | no receipt, the nonce is unused, nothing else is pending on it | submits the same saved bytes again and waits; the hash is the same, so it cannot pay twice |
+| signed | no receipt, the nonce was used by another transaction | refuses: the saved transaction can never be mined |
+
+Before it submits saved bytes again, or waits for a pending transaction, the run saves the
+checkpoint again itself: the entry it read was written by another run, which may have stopped
+because the file could not be made durable. If that save fails nothing is submitted. No
+`eth_sendRawTransaction` leaves the process unless the same process has, in that run, written
+and synced the entry for exactly those bytes.
+
+It then signs only the libraries that have no entry. It never signs a second creation for a
+library that has an entry, and it never raises the fees of a saved transaction. If one is stuck
+on its fee, replacing it is the operator's decision: send your own transaction from the deployer
+with that nonce; the next run reports the nonce as used and says how to go on. A wait gives up
+after ten minutes and the next run goes on waiting.
+
+The checkpoint holds the signed transactions. Once broadcast they are public, but before
+submission a signed creation is a spend authorization that anyone holding the file could submit.
+So the file is written owner-only (mode 0600), and a checkpoint that group or others can read or
+write is refused until it is `chmod 600` again. Do not edit it by hand: every entry is held to
+its own signed bytes (hash, signer, nonce, chain id) and to the chain, and an edit is a refusal.
+The one exception is the one a refusal itself names, removing a signed entry whose nonce another
+transaction has used. Do not delete the file to get past a refusal either: without it the next
+run creates both libraries again.
+
+Every file this stage writes (checkpoint, audit file, manifest) goes to a temp file beside it,
+is fsynced and renamed into place, and the directory is fsynced; an error at any of those steps
+stops the run, and before a submission it means the submission is not made. The stage finishes
+in this order: `libraries-deploy.json`, then the pair in the manifest, then the checkpoint's
+removal. A run that stops after the audit file pins the manifest on the next run and keeps the
+audit file. A run that stops after the pin leaves a checkpoint beside a pinned pair; the next
+run checks that the checkpoint agrees with the pair on chain and removes it. With the pair
+pinned and no checkpoint there is nothing to deploy, and the command says so. A `--fork` run
+reads a checkpoint the same way and writes nothing.
+
+The four contracts do not have this protection. They are sent by `forge script --broadcast
+--slow`, which writes its broadcast file before the first submission with each transaction's
+nonce and predicted address but no hash: forge signs at submission and records the hash only
+when the node answers. If the node takes a creation and the answer is lost, forge stops, the
+file names no hash for it, `--from-broadcast` refuses that file ("has no successful receipt in
+the broadcast file"), and running `--broadcast` again starts a new forge run that creates all
+four again at the next nonces, so the creation whose answer was lost is paid for twice and left
+unused (seen with forge 1.3.2 on a local chain, with the answer to the first of the four
+dropped). Before running `--broadcast` again after a failed contract stage, compare the
+deployer's nonce with the nonces in `broadcast/DeployRegistry.s.sol/<chain id>/run-latest.json`
+to see which creations the chain already holds.
 
 The library broadcast starts only when the deployer can pay for all six creations (the two
 libraries, then the four contracts) at four times the current gas price. Measured on a chain id 1
@@ -170,8 +222,9 @@ network gets a registry of its own is not decided (#478).
 
 `scripts/deploy-contracts.anvil.selftest.mjs` runs this whole path, libraries included, on an
 Anvil started with `--chain-id 1` (no fork), with a network called `mainnet` in a temp directory:
-the launch approval for each stage, a library run killed between the two creations and finished
-from its checkpoint, and a real GatewayRegistry in the record. It needs `anvil` and `forge` and
+the launch approval for each stage, library runs stopped before a submission, after a lost
+answer, between the two creations and between the audit file and the pin, each finished from the
+checkpoint, and a real GatewayRegistry in the record. It needs `anvil` and `forge` and
 sends nothing to a live chain.
 
 The launch (M8) reruns exactly these commands against `sepolia` after H2 sets
