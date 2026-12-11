@@ -57,7 +57,7 @@ echo "set: $SET"
 export SHADENET_SLOT_STATE_DIR="$WORK/slots"
 COMMON=(--contract "$SET" --rpc-url "$URL")
 
-echo "== enroll + register-member (the loopback RPC selects Anvil's key 0) =="
+echo "== enroll + register-member (a loopback RPC on chain id 31337 selects Anvil's key 0) =="
 "$SHADENET" enroll --limit 8 --out "$WORK/identity.json" > "$WORK/leaf.txt"
 "$SHADENET" register-member --identity "$WORK/identity.json" "${COMMON[@]}"
 "$SHADENET" member-status --identity "$WORK/identity.json" --json "${COMMON[@]}" > "$WORK/s1.json"
@@ -85,5 +85,29 @@ AFTER="$(rpc eth_getBalance "[\"$RECIPIENT\",\"latest\"]" | field result)"
 node -e 'const [b,a,bond]=process.argv.slice(1).map(BigInt); if (a-b!==bond){console.error(`FAIL: recipient gained ${a-b}, expected the bond ${bond}`);process.exit(1)} console.log(`recipient gained exactly the bond: ${bond} wei`)' "$BEFORE" "$AFTER" "$BOND"
 "$SHADENET" member-status --identity "$WORK/identity.json" --json "${COMMON[@]}" > "$WORK/s3.json"
 [ "$(field status < "$WORK/s3.json")" = absent ] || { cat "$WORK/s3.json"; echo "FAIL: member still present after withdrawal"; exit 1; }
+
+echo "== a loopback RPC on any other chain id gets the funding wallet, never Anvil's key (#478 MN1) =="
+# The same node, told to report Sepolia's and then mainnet's chain id: what a node of one's own
+# on 127.0.0.1 looks like. Without a key the command must quote its own funding wallet (exit 4,
+# unfunded) and must not sign with the public account 0, which is rich on this chain.
+ANVIL_0_ADDRESS="f39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+on_chain() { # <chain id> <expected exit code> <text the output must hold> <command...>
+  local chain="$1" want="$2" text="$3" code=0; shift 3
+  rpc anvil_setChainId "[$chain]" >/dev/null
+  "$@" > "$WORK/chain.out" 2>&1 || code=$?
+  [ "$code" -eq "$want" ] || { cat "$WORK/chain.out"; echo "FAIL: chain $chain: exit $code, expected $want"; exit 1; }
+  grep -q -- "$text" "$WORK/chain.out" || { cat "$WORK/chain.out"; echo "FAIL: chain $chain: output lacks '$text'"; exit 1; }
+  if grep -qi "$ANVIL_0_ADDRESS" "$WORK/chain.out"; then cat "$WORK/chain.out"; echo "FAIL: chain $chain: Anvil's account 0 was selected"; exit 1; fi
+}
+STAKE=("$SHADENET" register-member --identity "$WORK/identity.json" --funding-key "$WORK/funding.key" --wait-timeout 0 "${COMMON[@]}")
+# 11155111 is the bundled record's chain, so --contract needs nothing more.
+on_chain 11155111 4 "funding wallet pays" "${STAKE[@]}"
+[ -f "$WORK/funding.key" ] || { echo "FAIL: no funding wallet was created on chain 11155111"; exit 1; }
+# Chain 1 is not the record's: refused at the chain check until it is named.
+on_chain 1 1 "chainId 1 does not match configured chainId 11155111" "${STAKE[@]}"
+on_chain 1 4 "funding wallet pays" env SHADENET_CHAIN_ID=1 "${STAKE[@]}"
+# member-status with --contract is held to the record's chain the same way.
+on_chain 1 1 "chainId 1 does not match configured chainId 11155111" "$SHADENET" member-status --identity "$WORK/identity.json" --json "${COMMON[@]}"
+on_chain 31337 0 '"status":"absent"' "$SHADENET" member-status --identity "$WORK/identity.json" --json "${COMMON[@]}"
 
 echo "== MEMBER LIFECYCLE OK: register, exit, withdraw signed by shadenet::eth on the real contracts =="
