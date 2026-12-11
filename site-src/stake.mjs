@@ -30,9 +30,10 @@ const SLOT_SECONDS = 12;
 // Gas a register call is priced at when the page says whether the wallet can pay. It is the
 // ceiling the clients reserve for the same call (REGISTER_GAS_CEILING in
 // crates/shadenet/src/member.rs and packages/node/lib/funding-wallet.mjs; the selftest holds the
-// three equal). Measured registrations cost 0.95M to 1.77M gas (docs/ECONOMICS.md), and the
-// wallet signs with its own estimate, so a figure under the real cost would call a wallet
-// "enough" that the send path then refuses. Only the verdict uses it; nothing is sent with it.
+// three equal). Registrations measured on Sepolia cost 0.95M to 1.77M gas (docs/ECONOMICS.md
+// records the first two, 1 317 674 and 956 445), and the wallet signs with its own estimate, so a
+// figure under the real cost would call a wallet "enough" that the send path then refuses. Only
+// the verdict uses it; nothing is sent with it.
 export const REGISTER_GAS = 1_800_000n;
 const STEPS = ["setup", "stake", "start"];
 const PANELS = ["choose", ...STEPS, "details"];

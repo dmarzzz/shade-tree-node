@@ -19,8 +19,9 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
   currency label from the same row; two of them had "Sepolia" written in.
 - The balance check prices registration at 1,800,000 gas, the ceiling `shadenet register-member`
   and `shade-tree register-member` already reserve (`REGISTER_GAS_CEILING`), in place of 200,000.
-  Measured registrations cost 0.95M to 1.77M gas (`docs/ECONOMICS.md`), so the old figure told a
-  wallet it had "enough for the bond and gas" and the send path then refused it.
+  Registrations measured on Sepolia cost 0.95M to 1.77M gas (`docs/ECONOMICS.md` records the first
+  two, 1 317 674 and 956 445), so the old figure told a wallet it had "enough for the bond and gas"
+  and the send path then refused it.
 - "What each party learns" now says that the wallet's RPC sees the visitor's IP address and that
   the page looks up the identity's leaf through that RPC. The page has no RPC of its own, so the
   balance and the leaf's status are both read through the wallet. When a wallet does not have the
