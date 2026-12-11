@@ -5922,6 +5922,7 @@ dependencies = [
  "shadenet-proto",
  "shadenet-rln",
  "shadenet-service",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

@@ -11,8 +11,9 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
   repeats a snapshot field (for example a second `entries`), or holds an invalid live or slashed entry. Before, they logged a
   warning and started with an empty spent set. A missing file is still a first start. The error
   names the file.
-- Recovery: keep the rejected snapshot file. Moving it aside or deleting it lets the node start,
-  but reopens every live member budget for up to two epochs; do that only if you accept it.
+- Both runtimes sync a completed snapshot before replacing the previous file, then sync the
+  parent directory on Unix. The [recovery procedure](docs/INCIDENT.md#recovering-an-unreadable-spent-snapshot)
+  covers restoring service with an unreadable snapshot.
 - Tunnel and session proofs whose public signals are not canonical decimal strings (`01`,
   `0x..`, surrounding whitespace, JSON numbers) are refused with `invalid-proof` before pairing.
   Before, they reached admission. A client that sends those spellings must switch to canonical

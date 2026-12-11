@@ -3,7 +3,8 @@
 //! second distinct share, and a restart snapshot that keeps budgets closed across a restart.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -283,6 +284,7 @@ impl SpentSet {
             return;
         }
         if let Err(e) = write_private(path, body.as_bytes()) {
+            inner.last_written.clear();
             tracing::warn!("spent set snapshot write failed: {e}");
             return;
         }
@@ -297,20 +299,19 @@ impl SpentSet {
     }
 }
 
-fn write_private(path: &PathBuf, body: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        use std::io::Write;
-        options.open(&tmp)?.write_all(body)?;
-    }
-    std::fs::rename(tmp, path)
+fn write_private(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(body)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    // On Unix, the directory sync commits the rename after the contents reach disk.
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -410,6 +411,27 @@ mod tests {
         assert!(error.contains(&path.display().to_string()), "{error}");
         assert!(error.contains("do not delete"), "{error}");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn failed_snapshot_replacement_cleans_up_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spent-set.json");
+        let set = set_for_test(120, Duration::ZERO, Some(path.clone()));
+        std::fs::create_dir(&path).unwrap();
+        set.flush();
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        std::fs::remove_dir(&path).unwrap();
+        set.flush();
+        let snapshot: Snapshot = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(snapshot.version, 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
     }
 
     #[test]
