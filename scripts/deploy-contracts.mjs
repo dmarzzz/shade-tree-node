@@ -256,8 +256,10 @@ export const DEPLOY_GAS = 5_000_000n; // the four CREATE gas limits forge sets s
 // 1.3.2 locally and 1.10.1 in CI, because the addresses there never change. The four contracts'
 // figure is not one number on every chain: their creation calldata carries addresses (the linked
 // libraries, constructor arguments), a zero byte of calldata costs 4 gas and any other byte 16, so
-// it moves in steps of 12 with the addresses a run gets. On a mainnet fork those follow the
-// deployer's nonce at the time: two fork runs on 2026-12-11 measured 3,733,485 and 3,733,425.
+// it moves in steps of 12 with the addresses a run gets. On the same Anvil with the deployer's
+// nonce moved, a run whose created addresses hold one more zero byte used 3,733,485 (9,669,579
+// for all six) and a run with none 3,733,509. On a mainnet fork the addresses follow the
+// deployer's nonce at the time: a fork run on 2026-12-11 measured 3,733,425.
 // Both constants are measured under mainnet's gas rules of that date; a chain with other rules
 // (Sepolia since 2026-10-06) needs more, which is why the library gate also asks the node.
 export const LIBRARY_GAS = 8_000_000n;
