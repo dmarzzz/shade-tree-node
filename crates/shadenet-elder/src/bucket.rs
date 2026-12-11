@@ -80,9 +80,10 @@ mod tests {
         let mut b = Bucket::new(0.5, 3.0, t);
         assert!(b.take(t) && b.take(t) && b.take(t));
         assert!(!b.take(t), "fourth in the same instant refused");
-        assert!(b.retry_after_secs() >= 1);
+        assert_eq!(b.retry_after_secs(), 2);
         t += 1;
         assert!(!b.take(t), "half a token after one second");
+        assert_eq!(b.retry_after_secs(), 1);
         t += 1;
         assert!(b.take(t), "one token after two seconds");
         t += 100;
