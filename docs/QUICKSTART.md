@@ -99,8 +99,9 @@ unset SHADE_TREE_REGISTER_KEY
 ```
 
 Paste the funded registration key at the hidden prompt. It is passed only to the registration
-process and cleared before the Proxy starts. A non-loopback RPC refuses the public Anvil key and
-requires this explicit key.
+process and cleared before the Proxy starts. The public Anvil key is used only on a loopback RPC
+that reports chain id 31337; any other RPC, a node of your own on `127.0.0.1` included, needs this
+explicit key or the funding wallet.
 
 The Proxy fetches the signed canopy directory over Tor, verifies it against the pinned signer, and
 selects a node per tunnel. Member page: [JOIN.md](JOIN.md); buying: [PAYMENTS.md](PAYMENTS.md).

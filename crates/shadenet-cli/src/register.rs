@@ -7,8 +7,7 @@
 
 use shadenet::eth::{Address, Wallet, U256};
 use shadenet::member::{
-    self, is_loopback_rpc, parse_uint, rpc_label, Funding, FundingQuote, HttpRpc, Progress,
-    RegisterOutcome,
+    self, parse_uint, rpc_label, Funding, FundingQuote, HttpRpc, Progress, RegisterOutcome,
 };
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
@@ -74,10 +73,13 @@ read from --key-file or SHADENET_REGISTER_KEY and signs
 locally; it is never accepted as an argument or sent to the RPC. Without an
 explicit contract/RPC, the bundled network's staking profile is used.
 SHADENET_GROUP_CONTRACT, SHADENET_RPC_URL, SHADENET_LIMIT, and
-SHADENET_BOND are the environment equivalents. SHADENET_CHAIN_ID overrides
-the expected chain; the bundled public contract is pinned to Sepolia. A public Anvil development key
-is selected only for a loopback RPC. The default tier is the network record's
-staked defaultLimit."#;
+SHADENET_BOND are the environment equivalents. The RPC must report the network
+record's chain id, also with --contract or --rpc-url; SHADENET_CHAIN_ID names
+another chain. A loopback RPC that reports chain id 31337 is a local
+development chain: there, and only there, a --contract of your own needs no
+SHADENET_CHAIN_ID and a public Anvil development key pays when no key is
+given. A loopback RPC on any other chain gets the funding wallet. The default
+tier is the network record's staked defaultLimit."#;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct CliOptions {
@@ -307,17 +309,11 @@ fn resolve_registration(cli: &CliOptions) -> Result<Registration, String> {
         .or_else(|| std::env::var("SHADE_TREE_BOND").ok())
         .map(|value| parse_u256(&value, "bond"))
         .transpose()?;
-    let expected_chain_id = match std::env::var("SHADE_TREE_CHAIN_ID").ok() {
-        Some(value) if !value.trim().is_empty() => Some(
-            value
-                .parse::<u64>()
-                .ok()
-                .filter(|chain_id| *chain_id > 0)
-                .ok_or_else(|| "SHADE_TREE_CHAIN_ID must be a positive integer".to_string())?,
-        ),
-        _ if bundled_address == Some(contract) => bundled_chain_id,
-        _ => None,
-    };
+    let expected_chain_id = expected_chain_id(
+        bundled_chain_id,
+        bundled_address == Some(contract),
+        &rpc_url,
+    )?;
     Ok(Registration {
         registration: member::Registration {
             identity_commitment,
@@ -355,9 +351,56 @@ pub(crate) fn key_file(path: &Path) -> Result<String, String> {
         .map_err(|e| format!("read funding key {}: {e}", path.display()))
 }
 
-/// The wallet an explicit key names: `--key-file`, `SHADENET_REGISTER_KEY`, or the public Anvil
-/// key on a loopback RPC. `None` means no key was given and the funding wallet pays.
-fn wallet_for(cli: &CliOptions, rpc_url: &str) -> Result<Option<Wallet>, String> {
+/// The chain a staking command must find behind its RPC.
+///
+/// `SHADENET_CHAIN_ID` wins. Without it the network record's chain is expected, also when
+/// `--contract` names a set the record does not: that case used to carry no expectation, so the
+/// command signed for whatever chain the RPC reported. One chain the record does not name
+/// stays usable without the variable: a set of one's own on a local development chain.
+pub(crate) fn expected_chain_id(
+    record_chain_id: Option<u64>,
+    contract_is_the_records: bool,
+    rpc_url: &str,
+) -> Result<Option<u64>, String> {
+    expected_chain_id_from(
+        std::env::var("SHADE_TREE_CHAIN_ID").ok().as_deref(),
+        record_chain_id,
+        contract_is_the_records,
+        // A loopback RPC that does not answer is no development chain; the command's own
+        // chain check reports it as unreachable a moment later.
+        || {
+            http_rpc(rpc_url)
+                .and_then(|mut rpc| member::is_dev_chain(rpc_url, &mut rpc))
+                .unwrap_or(false)
+        },
+    )
+}
+
+/// [`expected_chain_id`] over its inputs. `dev_chain` is asked only for a contract that is not
+/// the record's, with no chain named.
+fn expected_chain_id_from(
+    named: Option<&str>,
+    record_chain_id: Option<u64>,
+    contract_is_the_records: bool,
+    dev_chain: impl FnOnce() -> bool,
+) -> Result<Option<u64>, String> {
+    if let Some(value) = named.filter(|value| !value.trim().is_empty()) {
+        return value
+            .parse::<u64>()
+            .ok()
+            .filter(|chain_id| *chain_id > 0)
+            .map(Some)
+            .ok_or_else(|| "SHADENET_CHAIN_ID must be a positive integer".to_string());
+    }
+    if !contract_is_the_records && dev_chain() {
+        return Ok(Some(member::DEV_CHAIN_ID));
+    }
+    Ok(record_chain_id)
+}
+
+/// The wallet an explicit key names: `--key-file` or `SHADENET_REGISTER_KEY`. `None` means no
+/// key was given: [`dev_wallet`] or the funding wallet pays.
+fn wallet_for(cli: &CliOptions) -> Result<Option<Wallet>, String> {
     let key = Zeroizing::new(if let Some(path) = &cli.key_file {
         key_file(path)?
     } else if let Some(key) = shadenet::env::var("REGISTER_KEY")? {
@@ -365,12 +408,21 @@ fn wallet_for(cli: &CliOptions, rpc_url: &str) -> Result<Option<Wallet>, String>
             return Err("SHADENET_REGISTER_KEY is empty".into());
         }
         key
-    } else if is_loopback_rpc(rpc_url) {
-        ANVIL_KEY_0.to_string()
     } else {
         return Ok(None);
     });
     Wallet::from_hex(&key).map(Some)
+}
+
+/// The public Anvil key, for a local development chain and nothing else: a loopback RPC that
+/// reports chain id 31337. The host alone used to select it, and a node of one's own for
+/// mainnet or Sepolia is on 127.0.0.1 too; there `None` hands the stake to the funding wallet.
+/// A remote RPC is never asked.
+fn dev_wallet<R: member::Rpc>(rpc_url: &str, rpc: &mut R) -> Result<Option<Wallet>, String> {
+    if !member::is_dev_chain(rpc_url, rpc)? {
+        return Ok(None);
+    }
+    Wallet::from_hex(ANVIL_KEY_0).map(Some)
 }
 
 /// Where the funding wallet's key lives: `--funding-key`, else next to the identity file, else
@@ -664,11 +716,25 @@ pub fn cmd_register_member(args: &[String]) -> ExitCode {
     };
     // Resolve and validate the key before the first network request. This keeps a
     // missing/malformed key from leaking any membership intent to a public RPC.
-    let explicit = match wallet_for(&cli, &registration.set.rpc_url) {
+    let explicit = match wallet_for(&cli) {
         Ok(wallet) => wallet,
         Err(error) => {
             eprintln!("register-member: {error}");
             return ExitCode::from(2);
+        }
+    };
+    // No key: a loopback RPC is asked for its chain id, and only chain 31337 gets the Anvil key.
+    let explicit = match explicit {
+        Some(wallet) => Some(wallet),
+        None => {
+            let rpc_url = &registration.set.rpc_url;
+            match http_rpc(rpc_url).and_then(|mut rpc| dev_wallet(rpc_url, &mut rpc)) {
+                Ok(wallet) => wallet,
+                Err(error) => {
+                    eprintln!("register-member: {error}");
+                    return ExitCode::from(1);
+                }
+            }
         }
     };
     let timeout = match wait_timeout(&cli) {
@@ -678,8 +744,8 @@ pub fn cmd_register_member(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // No explicit key: the funding wallet is loaded or created before any network request,
-    // for the same reason.
+    // No explicit key: the funding wallet is loaded or created before any request to a public
+    // RPC, for the same reason.
     let funding = match &explicit {
         Some(_) => None,
         None => {
@@ -850,13 +916,83 @@ mod tests {
         assert_eq!(bare, PathBuf::from("./funding.key"));
     }
 
+    /// An RPC that answers `eth_chainId` and counts how often it was asked.
+    struct ChainRpc(&'static str, usize);
+
+    impl member::Rpc for ChainRpc {
+        fn call(&mut self, method: &str, _params: Value) -> Result<Value, String> {
+            assert_eq!(method, "eth_chainId");
+            self.1 += 1;
+            Ok(json!(self.0))
+        }
+    }
+
     #[test]
-    fn missing_key_on_a_remote_rpc_means_the_funding_wallet_pays() {
-        let cli = CliOptions::default();
-        assert!(wallet_for(&cli, "https://rpc.sepolia.example")
+    fn missing_key_means_the_funding_wallet_pays_except_on_a_development_chain() {
+        // No key given: `None` from both is the funding wallet.
+        assert!(wallet_for(&CliOptions::default()).unwrap().is_none());
+        let loopback = "http://127.0.0.1:8545";
+        let anvil = Wallet::from_hex(ANVIL_KEY_0).unwrap().address;
+        // A local Anvil: the public development key, as before.
+        let mut rpc = ChainRpc("0x7a69", 0);
+        assert_eq!(
+            dev_wallet(loopback, &mut rpc).unwrap().unwrap().address,
+            anvil
+        );
+        // A node of one's own on loopback for mainnet, Sepolia or Holesky: the funding wallet.
+        for chain in ["0x1", "0xaa36a7", "0x4268"] {
+            let mut rpc = ChainRpc(chain, 0);
+            assert!(dev_wallet(loopback, &mut rpc).unwrap().is_none(), "{chain}");
+            assert_eq!(rpc.1, 1);
+        }
+        // A remote RPC is never asked, whatever it would claim.
+        let mut remote = ChainRpc("0x7a69", 0);
+        assert!(dev_wallet("https://rpc.sepolia.example", &mut remote)
             .unwrap()
             .is_none());
-        assert!(wallet_for(&cli, "http://127.0.0.1:8545").unwrap().is_some());
+        assert_eq!(remote.1, 0);
+        // An answer that is no chain id stops the command; it does not fall through to a key.
+        assert!(dev_wallet(loopback, &mut ChainRpc("anvil", 0)).is_err());
+    }
+
+    #[test]
+    fn a_contract_override_keeps_the_records_chain_unless_it_is_a_development_chain() {
+        let sepolia = Some(11_155_111);
+        let never = || -> bool { panic!("the RPC is not asked") };
+        // The record's own set: its chain, as before.
+        assert_eq!(
+            expected_chain_id_from(None, sepolia, true, never).unwrap(),
+            sepolia
+        );
+        // Another set used to carry no expectation; now the record's chain is expected.
+        assert_eq!(
+            expected_chain_id_from(None, sepolia, false, || false).unwrap(),
+            sepolia
+        );
+        assert_eq!(
+            expected_chain_id_from(Some(" "), sepolia, false, || false).unwrap(),
+            sepolia
+        );
+        // A set of one's own on a local development chain is pinned to that chain.
+        assert_eq!(
+            expected_chain_id_from(None, sepolia, false, || true).unwrap(),
+            Some(member::DEV_CHAIN_ID)
+        );
+        // SHADENET_CHAIN_ID names another chain and wins, for either kind of set.
+        for own in [true, false] {
+            assert_eq!(
+                expected_chain_id_from(Some("1"), sepolia, own, never).unwrap(),
+                Some(1)
+            );
+        }
+        for bad in ["0", "-1", "0x1", "mainnet", "1 "] {
+            assert!(
+                expected_chain_id_from(Some(bad), sepolia, true, never)
+                    .unwrap_err()
+                    .contains("SHADENET_CHAIN_ID"),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

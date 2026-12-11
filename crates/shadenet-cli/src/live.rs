@@ -1181,12 +1181,20 @@ fn leaves(args: LeavesArgs) -> ExitCode {
         .rln_identifier
         .or_else(|| shadenet::env::parse("RLN_IDENTIFIER"))
         .unwrap_or(1);
-    let discovered = match shadenet::leaves::fetch_members(
+    // The selected record's own set is on the record's chain; any other contract is read from
+    // whatever chain the RPC serves, since no record names its chain.
+    let chain_id = selected_network()
+        .ok()
+        .and_then(|network| network.public_profile().ok())
+        .filter(|profile| profile.contract.eq_ignore_ascii_case(&contract))
+        .map(|profile| profile.chain_id);
+    let discovered = match shadenet::leaves::fetch_members_on_chain(
         &rpc_url,
         &contract,
         from_block,
         &args.block_tag,
         rln_identifier,
+        chain_id,
     ) {
         Ok(value) => value,
         Err(e) => {
