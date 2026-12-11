@@ -92,6 +92,36 @@ fn contract_counters(
     Ok(Some((counters[0], counters[1])))
 }
 
+/// Prefix of the error for an endpoint that serves another chain than the caller named.
+const WRONG_CHAIN: &str = "wrong chain: ";
+
+/// True when [`fetch_members_on_chain`] refused the endpoint for serving another chain.
+pub fn is_wrong_chain(error: &str) -> bool {
+    error.starts_with(WRONG_CHAIN)
+}
+
+/// Refuse an endpoint that is not on chain `expected`, before a block or a log is read from it.
+/// A set's address says nothing about the chain: the same deployer and nonce give the same
+/// address on two chains, and an endpoint for the other one answers every later call with that
+/// chain's members. An answer that is not a hex chain id is an error as well.
+fn require_chain(rpc: &mut Rpc, expected: u64) -> Result<(), String> {
+    let answer = rpc.call("eth_chainId", json!([]))?;
+    let reported = answer
+        .as_str()
+        .and_then(|quantity| quantity.strip_prefix("0x"))
+        .filter(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .ok_or_else(|| format!("eth_chainId returned {answer}, which is not a chain id"))?;
+    if reported != expected {
+        return Err(format!(
+            "{WRONG_CHAIN}the endpoint reports chain id {reported}, the member set is on chain id {expected}"
+        ));
+    }
+    Ok(())
+}
+
+/// Replay a member set from `rpc_url` without asking which chain the endpoint serves. For a set
+/// whose chain is known (every set a network record names), use [`fetch_members_on_chain`].
 pub fn fetch_members(
     rpc_url: &str,
     contract: &str,
@@ -99,11 +129,35 @@ pub fn fetch_members(
     block_tag: &str,
     rln_identifier: u64,
 ) -> Result<DiscoveredMembers, String> {
+    fetch_members_on_chain(
+        rpc_url,
+        contract,
+        from_block,
+        block_tag,
+        rln_identifier,
+        None,
+    )
+}
+
+/// [`fetch_members`] for a set on a known chain: with `expected_chain_id`, an endpoint whose
+/// `eth_chainId` differs is refused before anything else is read from it (see
+/// [`is_wrong_chain`]), so a caller with a list of endpoints moves on to the next one.
+pub fn fetch_members_on_chain(
+    rpc_url: &str,
+    contract: &str,
+    from_block: u64,
+    block_tag: &str,
+    rln_identifier: u64,
+    expected_chain_id: Option<u64>,
+) -> Result<DiscoveredMembers, String> {
     let address = contract.to_ascii_lowercase();
     if address.len() != 42 || !address.starts_with("0x") || hex::decode(&address[2..]).is_err() {
         return Err(format!("not an Ethereum address: {contract}"));
     }
     let mut rpc = Rpc::new(rpc_url)?;
+    if let Some(expected) = expected_chain_id {
+        require_chain(&mut rpc, expected)?;
+    }
     let block = rpc.call("eth_getBlockByNumber", json!([block_tag, false]))?;
     let to_hex = block
         .get("number")
@@ -176,4 +230,150 @@ fn scan_logs(
         }
     }
     Ok(logs)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    const SET: &str = "0x1111111111111111111111111111111111111111";
+
+    /// A JSON-RPC endpoint on loopback. `reply` gives the `result` for a method and its
+    /// params. The methods asked are recorded in order, so a test can say what an endpoint was
+    /// asked and what it never was.
+    pub(crate) fn fake_rpc(
+        mut reply: impl FnMut(&str, &Value) -> Value + Send + 'static,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = vec![0u8; 65536];
+                let mut total = 0;
+                while total < buf.len() {
+                    let n = stream.read(&mut buf[total..]).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    let text = String::from_utf8_lossy(&buf[..total]);
+                    if let Some(idx) = text.find("\r\n\r\n") {
+                        let len: usize = text
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if total >= idx + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf[..total]).to_string();
+                let body_start = text.find("\r\n\r\n").map(|i| i + 4).unwrap_or(text.len());
+                let request: Value =
+                    serde_json::from_str(&text[body_start..]).unwrap_or(Value::Null);
+                let Some(method) = request["method"].as_str() else {
+                    continue;
+                };
+                seen.lock().unwrap().push(method.to_string());
+                let result = reply(method, &request["params"]);
+                let body = json!({"jsonrpc":"2.0","id":request["id"],"result":result}).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (url, asked)
+    }
+
+    /// An endpoint that answers `eth_chainId` with `chain` and holds an empty set at block 100.
+    pub(crate) fn empty_set_on(chain: Value) -> (String, Arc<Mutex<Vec<String>>>) {
+        fake_rpc(move |method, _| match method {
+            "eth_chainId" => chain.clone(),
+            "eth_getBlockByNumber" => json!({"number": "0x64"}),
+            "eth_call" => json!(format!("0x{:064x}", 0)),
+            "eth_getLogs" => json!([]),
+            _ => Value::Null,
+        })
+    }
+
+    #[test]
+    fn an_endpoint_on_another_chain_is_refused_before_any_block_or_log_read() {
+        // A mainnet endpoint offered for a Sepolia set, the reverse, and a development chain.
+        for (reported, expected) in [("0x1", 11_155_111), ("0xaa36a7", 1), ("0x7a69", 1)] {
+            let (url, asked) = empty_set_on(json!(reported));
+            let error =
+                fetch_members_on_chain(&url, SET, 10, "finalized", 1, Some(expected)).unwrap_err();
+            assert!(is_wrong_chain(&error), "{error}");
+            assert!(
+                error.contains(&format!("the member set is on chain id {expected}")),
+                "{error}"
+            );
+            assert_eq!(*asked.lock().unwrap(), ["eth_chainId"], "{reported}");
+        }
+    }
+
+    #[test]
+    fn an_endpoint_on_the_named_chain_is_asked_once_and_then_read() {
+        let (url, asked) = empty_set_on(json!("0xaa36a7"));
+        let set = fetch_members_on_chain(&url, SET, 10, "finalized", 1, Some(11_155_111)).unwrap();
+        assert_eq!(set.live_count, 0);
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked[..2], ["eth_chainId", "eth_getBlockByNumber"]);
+        assert!(asked.iter().any(|method| method == "eth_getLogs"));
+        assert_eq!(
+            asked
+                .iter()
+                .filter(|method| *method == "eth_chainId")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_answer_that_is_not_a_chain_id_is_refused_before_any_read() {
+        let answers = [
+            Value::Null,
+            json!(11_155_111),
+            json!("11155111"),
+            json!("aa36a7"),
+            json!("0x"),
+            json!("0xzz"),
+            json!("0x+aa36a7"),
+            json!("0X1"),
+            json!("0x1ffffffffffffffff"),
+            json!(["0xaa36a7"]),
+            json!({"chainId": "0xaa36a7"}),
+        ];
+        for answer in answers {
+            let (url, asked) = empty_set_on(answer.clone());
+            let error = fetch_members_on_chain(&url, SET, 10, "finalized", 1, Some(11_155_111))
+                .unwrap_err();
+            assert!(error.contains("not a chain id"), "{answer}: {error}");
+            assert!(!is_wrong_chain(&error), "{answer}: {error}");
+            assert_eq!(*asked.lock().unwrap(), ["eth_chainId"], "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_set_with_no_named_chain_is_read_without_the_question() {
+        let (url, asked) = empty_set_on(json!("0x1"));
+        let set = fetch_members(&url, SET, 10, "finalized", 1).unwrap();
+        assert_eq!(set.live_count, 0);
+        assert!(!asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|method| method == "eth_chainId"));
+    }
 }

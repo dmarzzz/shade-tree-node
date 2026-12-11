@@ -4,6 +4,8 @@ import {
   DEFAULT_RPC_RETRIES,
   DEFAULT_RPC_TIMEOUT_MS,
   DEFAULT_TX_RECEIPT_TIMEOUT_MS,
+  DEV_CHAIN_ID,
+  isDevChain,
   isLoopbackRpcUrl,
   isTransactionReceiptTimeout,
   jsonRpcCall,
@@ -29,12 +31,36 @@ assert.equal(isLoopbackRpcUrl("http://[::1]:8545"), true);
 assert.equal(isLoopbackRpcUrl("https://rpc.example"), false);
 assert.equal(isLoopbackRpcUrl("not a URL"), false);
 
-assert.equal(registrationKey({ rpcUrl: "http://127.0.0.1:8545", developmentKey: "dev" }), "dev");
-assert.equal(registrationKey({ rpcUrl: "https://rpc.example", explicitKey: "secret", developmentKey: "dev" }), "secret");
+// #478 MN1: the public Anvil key needs a loopback RPC AND chain id 31337. The host alone used to
+// select it, which signs a bond with a public key on a mainnet or Sepolia node run on localhost.
+assert.equal(DEV_CHAIN_ID, 31337n);
+for (const devChain of [31337n, 31337, "31337", "0x7a69"]) {
+  assert.equal(isDevChain("http://127.0.0.1:8545", devChain), true, `chain ${devChain} on loopback is a development chain`);
+  assert.equal(registrationKey({ rpcUrl: "http://127.0.0.1:8545", chainId: devChain, developmentKey: "dev" }), "dev");
+}
+assert.equal(isDevChain("http://localhost:8545,http://[::1]:8546", 31337n), true);
+for (const realChain of [1n, 11155111n, 17000n, "0x1", "0xaa36a7"]) {
+  assert.equal(isDevChain("http://127.0.0.1:8545", realChain), false, `chain ${realChain} on loopback is not a development chain`);
+  assert.throws(
+    () => registrationKey({ rpcUrl: "http://127.0.0.1:8545", chainId: realChain, developmentKey: "dev", label: "member registration" }),
+    /member registration requires SHADE_TREE_REGISTER_KEY.*only on a loopback RPC that reports chain id 31337/,
+  );
+}
+// No chain id, or one that is not a number, never selects the development key.
+for (const noChain of [undefined, null, "", "anvil", "0x", NaN, 31337.5, {}, [], ["31337"], true, -31337n, "31337n"]) {
+  assert.equal(isDevChain("http://127.0.0.1:8545", noChain), false, `chain ${String(noChain)} is not a development chain`);
+  assert.throws(() => registrationKey({ rpcUrl: "http://127.0.0.1:8545", chainId: noChain, developmentKey: "dev" }), /requires SHADE_TREE_REGISTER_KEY/);
+}
+// A remote RPC that claims 31337, and a list with one remote entry, are not development chains.
+assert.equal(isDevChain("https://rpc.example", 31337n), false);
+assert.equal(isDevChain("http://127.0.0.1:8545,https://rpc.example", 31337n), false);
+assert.equal(isDevChain("not a URL", 31337n), false);
 assert.throws(
-  () => registrationKey({ rpcUrl: "https://rpc.example", developmentKey: "dev", label: "member registration" }),
-  /requires SHADE_TREE_REGISTER_KEY.*never used remotely/,
+  () => registrationKey({ rpcUrl: "https://rpc.example", chainId: 31337n, developmentKey: "dev", label: "member registration" }),
+  /requires SHADE_TREE_REGISTER_KEY/,
 );
+assert.equal(registrationKey({ rpcUrl: "https://rpc.example", chainId: 1n, explicitKey: "secret", developmentKey: "dev" }), "secret");
+assert.equal(registrationKey({ rpcUrl: "http://127.0.0.1:8545", chainId: 1n, explicitKey: "secret", developmentKey: "dev" }), "secret");
 
 assert.equal(rpcTimeoutMs({}), DEFAULT_RPC_TIMEOUT_MS);
 assert.equal(rpcTimeoutMs({ SHADE_TREE_RPC_TIMEOUT_MS: "37" }), 37);

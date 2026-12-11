@@ -14,14 +14,19 @@
 //   SHADE_TREE_RPC_URL           JSON-RPC endpoint            (default: deployed.rpcUrl or anvil)
 //   SHADE_TREE_GATEWAY_REGISTRY  GatewayRegistry address      (default: network/<SHADE_TREE_NETWORK>/contracts.json
 //                                                        contracts.gatewayRegistry, else deployed.gatewayRegistry)
-//   SHADE_TREE_REGISTER_KEY      operator private key         (default: anvil account #1)
+//   SHADE_TREE_REGISTER_KEY      operator private key         (default: anvil account #1, only on a loopback RPC
+//                                                        that reports chain id 31337; required anywhere else)
+//   SHADE_TREE_CHAIN_ID          chain the RPC must report    (default: the SHADE_TREE_NETWORK record's, a local deploy
+//                                                        file's, else the bundled network's; a loopback RPC on
+//                                                        chain id 31337 needs none)
 //   SHADE_TREE_BOND              bond in wei                  (default: on-chain BOND())
 
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { networkDefault } from "../packages/node/lib/network-record.mjs";
-import { makeBoundedJsonRpcProvider, registrationKey, waitForTransactionReceipt } from "../packages/node/lib/rpc-safety.mjs";
+import { isLoopbackRpcUrl, makeBoundedJsonRpcProvider, registrationKey, waitForTransactionReceipt } from "../packages/node/lib/rpc-safety.mjs";
+import { requireRegistrationChain } from "../packages/node/lib/registration-chain.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEPLOYED_PATH = join(HERE, "..", "contracts", "deployed.local.json");
@@ -37,12 +42,10 @@ async function main() {
   // Resolution: explicit env > committed network record (SHADE_TREE_NETWORK) > deployer-local cache.
   const rpcUrl = process.env.SHADE_TREE_RPC_URL || networkDefault("SHADE_TREE_RPC_URL") || deployed.rpcUrl || "http://127.0.0.1:8545";
   const address = process.env.SHADE_TREE_GATEWAY_REGISTRY || networkDefault("SHADE_TREE_GATEWAY_REGISTRY") || deployed.gatewayRegistry || deployed.GatewayRegistry;
-  const key = registrationKey({
-    rpcUrl,
-    explicitKey: process.env.SHADE_TREE_REGISTER_KEY,
-    developmentKey: ANVIL_KEY_1,
-    label: "gateway registration",
-  });
+  // A remote RPC is never a development chain, so a missing key is refused here, before any
+  // request is made to it. Only a loopback RPC is asked for its chain id without a key.
+  const explicitKey = process.env.SHADE_TREE_REGISTER_KEY;
+  if (!explicitKey && !isLoopbackRpcUrl(rpcUrl)) registrationKey({ rpcUrl, developmentKey: ANVIL_KEY_1, label: "gateway registration" });
   if (!address) {
     console.error("no GatewayRegistry address: set SHADE_TREE_GATEWAY_REGISTRY, or SHADE_TREE_NETWORK=<name> with contracts.gatewayRegistry recorded, or write contracts/deployed.local.json");
     process.exit(1);
@@ -53,6 +56,22 @@ async function main() {
   catch { console.error("register-gateway needs the `ethers` dependency."); process.exit(1); }
 
   const provider = await makeBoundedJsonRpcProvider(ethers, rpcUrl);
+  // #478 MN1: this command used to sign for whatever chain the RPC reported. The chain is now
+  // checked first, and the public Anvil key is chosen from what the RPC reported (chain id 31337
+  // on loopback), not from its host alone.
+  const chainId = requireRegistrationChain({
+    rpcUrl,
+    actual: (await provider.getNetwork()).chainId,
+    deployedChainId: deployed.chainId,
+    label: "gateway registry RPC",
+  });
+  const key = registrationKey({
+    rpcUrl,
+    chainId,
+    explicitKey,
+    developmentKey: ANVIL_KEY_1,
+    label: "gateway registration",
+  });
   const wallet = new ethers.Wallet(key, provider);
   const abi = ["function register() payable", "function BOND() view returns (uint256)", "function isStaked(address) view returns (bool)"];
   const contract = new ethers.Contract(address, abi, wallet);
