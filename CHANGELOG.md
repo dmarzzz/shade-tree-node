@@ -9,6 +9,34 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 - The Foundry job runs both gateway selftests against local contracts. Set
   `SHADENET_REQUIRE_FOUNDRY=1` locally to fail instead of skipping unavailable prerequisites.
 
+### Dependencies: RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659, RUSTSEC-2026-0664
+
+- `serde_json` 1.0.154 -> 1.0.157, lock only. Clears RUSTSEC-2026-0649 (deserializing `RawValue`
+  from a map skipped JSON validation; `shadenet-elder` enables `raw_value`), RUSTSEC-2026-0650 (stack
+  overflow parsing a `Value` from untrusted input) and RUSTSEC-2026-0659 (non-UTF-8 error message for
+  a `bool` map key).
+- `ark-crypto-primitives` 0.5.0 -> 0.5.1, lock only (RUSTSEC-2026-0664, `MultiPath::verify`
+  accepted Merkle multi-proofs where only the first opening was valid). It arrives through
+  `ark-circom` and `ark-groth16` under `shadenet-rln`.
+- No new ignores. All four kept `cargo deny --locked check` and `cargo audit` red repo-wide (seen
+  2026-12-10); both pass again.
+
+### Dependencies: RUSTSEC-2026-0620, GHSA-37g9-w4hg-h9qr
+
+- `curve25519-dalek` 5.0.0 -> 5.1.0 (RUSTSEC-2026-0620, wrong results from the AVX-512 backend on an
+  attacker-chosen point), lock only. This is the copy ShadeNet signs with (`shadenet-proto` ->
+  `ed25519-dalek` 3).
+- The 4.1.3 copy arrives through arti (`tor-llcrypto` 0.46 -> `ed25519-dalek` 2 / `x25519-dalek` 2) and
+  has no patched 4.x release; `tor-llcrypto` moves to ^5.0 at 0.48. On 4.x the AVX-512 backend is only
+  selected when the crate is built with a nightly rustc, and every build here is on stable 1.98.0, so
+  `deny.toml` and `.cargo/audit.toml` ignore it with the reason until an arti bump to 0.48 or later
+  (#410 targets 0.47).
+- `ws` override 8.21.3 -> 8.23.1 (GHSA-37g9-w4hg-h9qr, high, memory exhaustion through unbounded
+  automatic pong replies). It arrives through `ethers` 6 under `rlnjs`; `npm audit fix` proposed
+  ethers 5, which is a breaking downgrade. `npm audit --omit=dev --audit-level=high` is clean.
+- Both advisories turned the scheduled supply-chain audit on main red (cargo from 2026-11-30, npm
+  from 2026-12-02).
+
 ### `shadenet init --dir <relative path>` writes a config that loads (#436)
 
 - `init` wrote the `--dir` value into `config.toml` as given, while the loader resolves relative
