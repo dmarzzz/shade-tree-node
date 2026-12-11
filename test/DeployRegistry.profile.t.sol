@@ -5,6 +5,12 @@ import {Cheats} from "./Cheats.sol";
 import {DeployRegistry} from "../contracts/script/DeployRegistry.s.sol";
 import {StakedReputationSet} from "../contracts/StakedReputationSet.sol";
 
+/// The one filesystem cheatcode this file needs beyond test/Cheats.sol. It is declared here and
+/// not there because the deploy scripts import Cheats.sol too.
+interface VmFs {
+    function createDir(string calldata path, bool recursive) external;
+}
+
 /// Fail-closed tests for the public deployment entrypoint: the public-stake-v1 profile deploys
 /// only on a chain of its allowlist (Sepolia, Ethereum mainnet) and only when that chain is the
 /// one the wrapper expects. Both checks sit before startBroadcast(), so a wrong-network broadcast
@@ -29,7 +35,7 @@ contract DeployRegistryPublicProfileTest is Cheats {
         vm.setEnv("SHADE_TREE_BOND_WEI", "800000000000000000");
         vm.setEnv("SHADE_TREE_UNBONDING", "86400");
         vm.setEnv("SHADE_TREE_MIN_UNBONDING", "3720");
-        // A scratch file under the build output, never contracts/deployed.local.json.
+        // A scratch file under out/ (git-ignored), never contracts/deployed.local.json.
         vm.setEnv("SHADE_TREE_DEPLOY_OUT", "out/deploy-registry-profile-test.local.json");
     }
 
@@ -83,6 +89,10 @@ contract DeployRegistryPublicProfileTest is Cheats {
     /// economics the environment names and the registry it was told to reuse.
     function test_PublicProfileDeploysOnMainnetChainId() public {
         _profile();
+        // This is the one test that gets as far as the script's vm.writeFile, which does not
+        // create a parent directory. out/ is missing in a checkout whose build went elsewhere
+        // (forge test --out <dir>), so make it; an existing out/ is left as it is.
+        VmFs(address(vm)).createDir("out", true);
         vm.chainId(1);
         (address registry, address set, address verifier, address hasher) = script.run();
         assertEq(registry, 0x1111111111111111111111111111111111111111);
