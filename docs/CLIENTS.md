@@ -70,11 +70,14 @@ The same proof, slot, and Tor isolation credential are reused within one tunnel'
 Dial/framing failures rotate to the next onion. Which gateway refusals are routed around differs by
 client.
 
-The JavaScript client routes around node-local refusals (`too-many-connections`,
+The JavaScript client, on a plain tunnel, routes around node-local refusals (`too-many-connections`,
 `nullifier-conn-limit`, `gateway-error`, `bad-target-dns`, `upstream:*`) and the exact
 envelope-deadline reply `bad-envelope:envelope timeout`, which a node sends before the envelope
 reader completes, and before parsing, verification or admission (partial bytes may have arrived and
-are discarded); it tries the identical envelope at the next candidate. It also tries the identical
+are discarded); it tries the identical envelope at the next candidate. That identical-envelope
+failover applies to plain tunnels only: session initialization throws on
+`bad-envelope:envelope timeout`, ticket spend uses its own lost-ticket path, and node-bound
+envelopes are never forwarded to another onion. On a plain tunnel, it also tries the identical
 envelope at the next candidate after the exact `bad-target-policy` refusal (the node's operator
 egress policy excludes the target), without counting that refusal against the node's health. Every
 other `bad-envelope:` reply stays terminal, and so do proof, replay, and `payload-limit` refusals
@@ -148,13 +151,17 @@ shade-tree-node proxy --leaf-source paid --limit 32 \
 
 ### Session class (session tickets on)
 
-With `sessionTickets` on, the JS client asks for the best session class the node serves, in the
-order of `SESSION_CLASS_PREFERENCE`: `research-v2`, then `research-v1` (ADR 0013 decision 6, the
-same order as the Rust client). The two classes are the same book (six tickets, 90 s life); a
-`research-v2` book stays open after up to 60 s idle instead of 15 s, so a client that opens one
-tunnel at a time keeps its book across longer gaps instead of proving again. The client still
-stops using a book 1 s before its idle limit, when its tickets run out, or once less than
-`SESSION_NEW_STREAM_HEADROOM_MS` (45 s) of its life is left, whichever comes first.
+With `sessionTickets` on (off by default), the JS client asks for the best session class the node
+serves, in the order of `SESSION_CLASS_PREFERENCE`: `research-v2`, then `research-v1` (ADR 0013
+decision 6, the same order as the Rust client). Both classes keep the same six-ticket ceiling,
+single-node scope, and 90 s nominal book lifetime; `research-v2` raises the node's idle timeout
+from 15 s to 60 s so a client that opens one tunnel at a time can reuse the same book across longer
+gaps instead of proving again. The client still stops using a book 1 s before its idle limit, when
+its tickets run out, or once less than `SESSION_NEW_STREAM_HEADROOM_MS` (45 s) of its life is left,
+whichever comes first, so 60 s is a node idle policy rather than a promised client reuse window.
+Linkability tradeoff: because `research-v2` survives idle gaps longer than 15 s (for example, 20 s),
+a later tunnel can spend another ticket from the same book on the same circuit identity where
+`research-v1` would have opened a fresh book.
 
 - A directory candidate gets the best class its SIGNED caps advertise (`pickSessionClass`). A
   candidate whose caps list no class this client knows is not a session candidate.
