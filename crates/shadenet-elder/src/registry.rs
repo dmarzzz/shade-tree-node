@@ -4,7 +4,7 @@
 //! from the Elder's own store on restart; nothing on disk or from a peer grants trust the
 //! signature and stake checks would not.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -25,6 +25,10 @@ pub(crate) const MAX_WEIGHT: u64 = 1000;
 /// An announce larger than this is listed without its copy (WIRE-SPEC 4.5), so a few padded
 /// announces cannot push `/directory` past every client's response cap.
 const MAX_LISTED_ANNOUNCE_BYTES: usize = 4096;
+/// The announces one directory lists stay within this many bytes together (WIRE-SPEC 4.5).
+/// The per-announce cap alone lets about 500 padded announces pass the 2 MiB a client reads;
+/// half of that is left to the entries themselves.
+pub(crate) const MAX_LISTED_ANNOUNCES_TOTAL_BYTES: usize = 1024 * 1024;
 /// Seconds a live announce's `ts` may lead or lag the Elder's clock.
 const LIVE_SKEW: u64 = 120;
 const STORE_VERSION: u64 = 1;
@@ -48,6 +52,40 @@ impl Entry {
     pub(crate) fn listed(&self) -> Option<&RawValue> {
         (self.announce.get().len() <= MAX_LISTED_ANNOUNCE_BYTES).then_some(&*self.announce)
     }
+}
+
+/// Byte overhead of adding `,"announce":` to a serialized gateway entry.
+pub(crate) const ANNOUNCE_FIELD_OVERHEAD: usize = r#","announce":"#.len();
+
+/// The onions whose announce a directory over `live` carries: the smallest announces first,
+/// until `budget` encoded bytes (including `,"announce":` overhead) are spent. A padded announce
+/// is the first to lose its copy, so padding cannot crowd out the announces of ordinary nodes.
+/// Ties keep onion order.
+pub(crate) fn listed_within(live: &BTreeMap<String, Entry>, budget: usize) -> HashSet<&str> {
+    if budget == 0 {
+        return HashSet::new();
+    }
+    let mut sized: Vec<(usize, &str)> = live
+        .iter()
+        .filter_map(|(onion, entry)| {
+            let cost = entry
+                .listed()?
+                .get()
+                .len()
+                .saturating_add(ANNOUNCE_FIELD_OVERHEAD);
+            Some((cost, onion.as_str()))
+        })
+        .collect();
+    sized.sort_by_key(|(cost, _)| *cost);
+    let mut spent = 0_usize;
+    sized
+        .into_iter()
+        .take_while(|(cost, _)| {
+            spent = spent.saturating_add(*cost);
+            spent <= budget
+        })
+        .map(|(_, onion)| onion)
+        .collect()
 }
 
 /// What `/announce` answers.
@@ -107,6 +145,10 @@ pub(crate) struct Registry {
     max_entries: usize,
     min_reannounce_secs: u64,
     store: Option<PathBuf>,
+    /// Test hook: every admission waits here after verification, before it takes the insert
+    /// lock, so a test can line up concurrent admissions at the one point that matters.
+    #[cfg(test)]
+    before_insert: Mutex<Option<Arc<tokio::sync::Barrier>>>,
 }
 
 /// An announce parsed leniently, with the reason the JavaScript verifier would give for a
@@ -239,6 +281,8 @@ impl Registry {
             max_entries: settings.max_entries,
             min_reannounce_secs: settings.min_reannounce_secs,
             store: settings.store,
+            #[cfg(test)]
+            before_insert: Mutex::new(None),
         }
     }
 
@@ -367,8 +411,28 @@ impl Registry {
             last_at: now,
         };
         let onion = announce.onion.clone();
+        #[cfg(test)]
+        {
+            let barrier = self
+                .before_insert
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(barrier) = barrier {
+                barrier.wait().await;
+            }
+        }
         {
             let mut inner = self.lock();
+            // The early capacity check ran before the signature and stake checks, which await;
+            // other admissions may have filled the registry since. Check again under the insert
+            // lock so `max_entries` holds across concurrent verifications.
+            if !inner.live.contains_key(&onion) && inner.live.len() >= self.max_entries {
+                self.sweep_inner(&mut inner, now);
+                if inner.live.len() >= self.max_entries {
+                    return reject("registry-full".into());
+                }
+            }
             if !matches!(source, Source::Gossip { .. }) {
                 inner.nonces.insert(replay_key, now);
             }
@@ -963,6 +1027,38 @@ pub(crate) mod tests {
             ),
             "accepted",
             "a listed onion still refreshes when full"
+        );
+    }
+
+    /// The count cap holds across admissions that pass the early check together and finish
+    /// their (awaiting) stake verification in any order: the insert rechecks it under the lock.
+    #[tokio::test]
+    async fn the_count_cap_holds_across_concurrent_verifications() {
+        let now = 7_000_000;
+        let registry = make(mock(None), false, 900, 1, 0, now);
+        *registry.before_insert.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(2)));
+        let (a, b) = (Node::new(31), Node::new(32));
+        let (ra, rb) = (
+            raw(&a.announce(100, now, "c1", None, None)),
+            raw(&b.announce(100, now, "c2", None, None)),
+        );
+        let (first, second) =
+            tokio::join!(registry.announce(&ra, now), registry.announce(&rb, now));
+        let mut outcomes = vec![reason(first), reason(second)];
+        outcomes.sort();
+        assert_eq!(outcomes, vec!["accepted", "registry-full"]);
+        assert_eq!(registry.size(), 1, "max_entries is a hard cap");
+
+        // An onion already listed still refreshes through the same final check.
+        *registry.before_insert.lock().unwrap() = None;
+        let listed = if registry.has(&a.onion) { &a } else { &b };
+        assert_eq!(
+            reason(
+                registry
+                    .announce(&raw(&listed.announce(100, now, "c3", None, None)), now)
+                    .await
+            ),
+            "accepted"
         );
     }
 

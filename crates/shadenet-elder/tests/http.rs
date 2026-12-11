@@ -352,6 +352,56 @@ fn the_delta_ships_what_changed_since_the_clients_etag() {
     assert_eq!(elder.get("/directory/delta").json()["full"], true);
 }
 
+/// #411 (review round 2): both clients cap the whole HTTP response, status line and headers
+/// included, at `MAX_HTTP_RESP`. With enough nodes that the announce budget is bound by the
+/// remaining response room, the served `/directory` still fits, read the way the Rust client
+/// reads it, and still verifies.
+#[test]
+fn a_near_limit_directory_fits_the_client_response_cap_with_its_headers() {
+    let elder = Elder::spawn(&[
+        ("SHADE_TREE_BOOTNODE_ANNOUNCE_RATE", "100000"),
+        ("SHADE_TREE_BOOTNODE_ANNOUNCE_BURST", "100000"),
+    ]);
+    let cap = shadenet::dircache::MAX_HTTP_RESP;
+    for index in 0..6000_u16 {
+        let mut seed = [9_u8; 32];
+        seed[..2].copy_from_slice(&index.to_be_bytes());
+        let node = Node {
+            onion: pubkey_to_onion(&ed25519_public_key(&seed)),
+            seed,
+        };
+        let reply = elder.post("/announce", &node.announce(100, "near"));
+        assert_eq!(reply.status, 200, "announce {index}");
+    }
+    let mut stream = elder.connect();
+    stream
+        .write_all(b"GET /directory HTTP/1.1\r\nHost: elder\r\nConnection: close\r\nAccept: application/json\r\n\r\n")
+        .expect("write request");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read response");
+    assert!(
+        raw.len() <= cap,
+        "the whole response is {} bytes, past the {cap} a client reads",
+        raw.len()
+    );
+    let body = shadenet::dircache::parse_http_body(&raw).expect("a 200 with a body");
+    assert!(
+        body.len() > cap - 2048,
+        "the budget binds near the cap: {} bytes",
+        body.len()
+    );
+    let value: Value = serde_json::from_str(&body).expect("json");
+    let gateways = value["gateways"].as_array().expect("gateways");
+    assert_eq!(gateways.len(), 6000, "every node is listed");
+    let listed = gateways.iter().filter(|g| !g["announce"].is_null()).count();
+    assert!(
+        listed > 0 && listed < 6000,
+        "the response room, not the total, bounds the copies: {listed}"
+    );
+    let signer = value["signer"].as_str().expect("signer");
+    shadenet::dircache::parse_and_verify_document(&body, signer).expect("verifies");
+}
+
 #[test]
 fn a_throttled_announce_is_429_with_retry_after() {
     let elder = Elder::spawn(&[

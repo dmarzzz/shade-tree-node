@@ -15,10 +15,17 @@ use shadenet_proto::{
     canonical_caps_json_text, canonical_directory_bytes, Directory, GatewayEntry,
 };
 
-use crate::registry::{Entry, Registry};
+use crate::registry::{listed_within, Entry, Registry, MAX_LISTED_ANNOUNCES_TOTAL_BYTES};
 use crate::signer::Signer;
 
 const DIRECTORY_VERSION: u64 = 1;
+/// Client HTTP response cap for `/directory` (matches `shadenet::dircache::MAX_HTTP_RESP`). Both
+/// clients count the status line and the headers against it, not only the body.
+pub(crate) const MAX_DIRECTORY_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// Bytes of the response cap left to the HTTP framing of `/directory` (status line, content
+/// type and length, ETag, the canopy headers and the date hyper adds, about 250 bytes today).
+/// The body is budgeted against the cap minus this reserve (WIRE-SPEC 4.5).
+pub(crate) const DIRECTORY_FRAMING_RESERVE: usize = 1024;
 
 /// A served directory: its bytes, its ETag and what the delta protocol needs to remember.
 pub(crate) struct Served {
@@ -105,13 +112,60 @@ impl Canopy {
     /// The signed directory over the live set at `now`, recorded into the delta history.
     pub(crate) fn directory(&self, now: u64) -> Served {
         let down = self.down.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let prefix = format!("{{\"version\":{DIRECTORY_VERSION},\"issued\":{now},\"gateways\":[");
+        // An ed25519 signature is always 64 bytes = 128 hex chars, so the suffix length is exact
+        // before signing. Everything runs inside a single `with_live` snapshot so the signed
+        // gateways and the serialized entries can never diverge under concurrent announces.
+        let suffix_len = format!(
+            "],\"signer\":\"{}\",\"signature\":\"{}\"}}",
+            self.signer.public_hex(),
+            "0".repeat(128)
+        )
+        .len();
         let (entries, signed) = self.registry.with_live(now, |live| {
-            let mut entries = Vec::with_capacity(live.len());
-            let mut signed = Vec::with_capacity(live.len());
-            for (onion, entry) in live {
-                entries.push((onion.clone(), entry_json(onion, entry, &down)));
-                signed.push(gateway_entry(onion, entry, &down));
+            let signed: Vec<GatewayEntry> = live
+                .iter()
+                .map(|(onion, entry)| gateway_entry(onion, entry, &down))
+                .collect();
+            let base: Vec<(String, Box<RawValue>)> = live
+                .iter()
+                .map(|(onion, entry)| (onion.clone(), entry_json(onion, entry, None, &down)))
+                .collect();
+            let base_gateways_len: usize = base
+                .iter()
+                .map(|(_, e)| e.get().len())
+                .sum::<usize>()
+                .saturating_add(base.len().saturating_sub(1));
+            let base_total = prefix
+                .len()
+                .saturating_add(base_gateways_len)
+                .saturating_add(suffix_len);
+            let body_cap = MAX_DIRECTORY_RESPONSE_BYTES - DIRECTORY_FRAMING_RESERVE;
+            let remaining = body_cap.saturating_sub(base_total);
+            let budget = MAX_LISTED_ANNOUNCES_TOTAL_BYTES.min(remaining);
+            if budget == 0 {
+                // The entries alone fill the reserved body budget: the directory is served without
+                // any announce copy, and clients may refuse it once its real framing takes it past
+                // their 2 MiB response cap. Only `max_entries` bounds this; an operator sizes it
+                // from the bytes the entries take (WIRE-SPEC 4.5).
+                if base_total > body_cap {
+                    tracing::warn!(
+                        bytes = base_total,
+                        body_budget = body_cap,
+                        entries = base.len(),
+                        "the directory body is past the reserved body budget even without announces; clients may refuse it"
+                    );
+                }
+                return (base, signed);
             }
+            let listed = listed_within(live, budget);
+            let entries = live
+                .iter()
+                .map(|(onion, entry)| {
+                    let announce = entry.listed().filter(|_| listed.contains(onion.as_str()));
+                    (onion.clone(), entry_json(onion, entry, announce, &down))
+                })
+                .collect();
             (entries, signed)
         });
         let directory = Directory {
@@ -125,17 +179,19 @@ impl Canopy {
             threshold: None,
         };
         let signature = self.signer.sign(&canonical_directory_bytes(&directory));
-        let mut body = format!("{{\"version\":{DIRECTORY_VERSION},\"issued\":{now},\"gateways\":[");
+        let suffix = format!(
+            "],\"signer\":\"{}\",\"signature\":\"{signature}\"}}",
+            self.signer.public_hex()
+        );
+        debug_assert_eq!(suffix.len(), suffix_len);
+        let mut body = prefix;
         for (i, (_, entry)) in entries.iter().enumerate() {
             if i > 0 {
                 body.push(',');
             }
             body.push_str(entry.get());
         }
-        body.push_str(&format!(
-            "],\"signer\":\"{}\",\"signature\":\"{signature}\"}}",
-            self.signer.public_hex()
-        ));
+        body.push_str(&suffix);
         let body = body.into_bytes();
         let etag = format!("\"{}\"", hex::encode(Sha256::digest(&body)));
         self.record_version(&etag, &entries);
@@ -232,7 +288,12 @@ fn health(onion: &str, down: &HashSet<String>) -> &'static str {
     }
 }
 
-fn entry_json(onion: &str, entry: &Entry, down: &HashSet<String>) -> Box<RawValue> {
+fn entry_json(
+    onion: &str,
+    entry: &Entry,
+    announce: Option<&RawValue>,
+    down: &HashSet<String>,
+) -> Box<RawValue> {
     let json = EntryJson {
         onion,
         pubkey: &entry.pubkey,
@@ -245,7 +306,7 @@ fn entry_json(onion: &str, entry: &Entry, down: &HashSet<String>) -> Box<RawValu
             .as_ref()
             .and_then(|(caps, _)| RawValue::from_string(canonical_caps_json_text(caps)).ok()),
         caps_sig: entry.caps.as_ref().map(|(_, sig)| sig.as_str()),
-        announce: entry.listed(),
+        announce,
     };
     // the fields above are strings, numbers and valid json fragments, so this cannot fail
     RawValue::from_string(serde_json::to_string(&json).unwrap_or_default()).unwrap_or_else(|_| {
@@ -434,6 +495,85 @@ mod tests {
         canopy.set_down(HashSet::from([node.onion.clone()]));
         let demoted: Value = serde_json::from_slice(&canopy.directory(now).body).unwrap();
         assert_eq!(demoted["gateways"][0]["health"], "down");
+    }
+
+    /// #411: the per-announce cap alone lets about 500 padded announces push `/directory`
+    /// past the 2 MiB a client reads. The total budget keeps the listed announces within
+    /// `MAX_LISTED_ANNOUNCES_TOTAL_BYTES`, and the padded ones lose their copy first.
+    #[tokio::test]
+    async fn the_listed_announces_stay_within_a_total_budget() {
+        let now = 1_000_000;
+        let registry = Arc::new(make(mock(None), false, 900, 10_000, 0, now));
+        let signer = signer("canopy-budget");
+        let canopy = Canopy::new(Arc::clone(&signer), Arc::clone(&registry), 64);
+        let node = |index: u16| {
+            let mut seed = [7_u8; 32];
+            seed[..2].copy_from_slice(&index.to_be_bytes());
+            Node {
+                onion: shadenet_proto::pubkey_to_onion(&shadenet_proto::ed25519_public_key(&seed)),
+                seed,
+            }
+        };
+        // 520 announces padded to just under the per-announce cap, about 2.1 MiB together.
+        for index in 0..520 {
+            let padded = format!(
+                "{{\"pad\":\"{}\",{}",
+                "x".repeat(3800),
+                &node(index).announce(100, now, "pad", None, None)[1..]
+            );
+            assert!(padded.len() <= 4096 && padded.len() > 4000);
+            assert!(matches!(
+                registry.announce(&raw(&padded), now).await,
+                Outcome::Accepted { .. }
+            ));
+        }
+        let plain: Vec<Node> = (1000..1005).map(node).collect();
+        for node in &plain {
+            accept(&registry, node, now, "plain").await;
+        }
+
+        let served = canopy.directory(now);
+        assert!(
+            served.body.len() <= shadenet::dircache::MAX_HTTP_RESP,
+            "the directory is {} bytes, past the {} a client reads",
+            served.body.len(),
+            shadenet::dircache::MAX_HTTP_RESP
+        );
+        let text = String::from_utf8(served.body).unwrap();
+        let verified = parse_and_verify_document(&text, signer.public_hex()).unwrap();
+        assert_eq!(
+            verified.dir.gateways.len(),
+            525,
+            "every node is still listed"
+        );
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let gateways = value["gateways"].as_array().unwrap();
+        let listed_bytes: usize = gateways
+            .iter()
+            .filter(|g| !g["announce"].is_null())
+            .map(|g| {
+                registry
+                    .record(g["onion"].as_str().unwrap())
+                    .unwrap()
+                    .get()
+                    .len()
+            })
+            .sum();
+        assert!(
+            listed_bytes <= MAX_LISTED_ANNOUNCES_TOTAL_BYTES,
+            "{listed_bytes}"
+        );
+        assert!(
+            listed_bytes > MAX_LISTED_ANNOUNCES_TOTAL_BYTES - 8192,
+            "the budget is spent, not skipped: {listed_bytes}"
+        );
+        for node in &plain {
+            let entry = gateways.iter().find(|g| g["onion"] == node.onion).unwrap();
+            assert_eq!(
+                entry["announce"]["onion"], node.onion,
+                "an unpadded announce keeps its copy"
+            );
+        }
     }
 
     #[test]

@@ -4,6 +4,47 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### Discovery v1 follow-ups: the straggler deadline and the directory size budget (#411)
+
+- An Elder that answers first with an empty or all-expired canopy no longer starts the 3 s
+  straggler deadline in the JS client. A just-restarted Elder used to count as the first
+  verified canopy, so the slower Elders holding the live fleet were cut off and the client
+  installed an empty union. The deadline now starts at the first canopy with at least one entry
+  that passes its announce check; the empty canopy still joins the union.
+- The Rust client follows the same rule. `refresh_canopy` waited for every source, each up to
+  `tor_timeout` (180 s by default), so one unreachable Elder held every refresh. Once one Elder
+  serves a fresh canopy with a live entry, the others now get 3 s; an Elder that misses the
+  deadline is reported in the canopy problems and its fetch is dropped. A last-known-good
+  fallback, an empty canopy and a rolled-back canopy do not start the deadline.
+- The Rust Elder keeps the announces one directory lists within 1 MiB together
+  (`MAX_LISTED_ANNOUNCES_TOTAL_BYTES`, WIRE-SPEC 4.5), smallest first. About 500 announces padded
+  to the 4096-byte per-announce cap used to push `/directory` past the 2 MiB a client reads.
+  Entries over the budget are served without their announce, as legacy entries.
+- Both Elders, Node and Rust, now apply the same budget, and both budget the body against the
+  client's 2 MiB cap less a 1 KiB reserve for the status line and headers. Both clients count
+  the headers against the cap, so a directory whose body fit exactly was still refused. When the
+  entries alone pass that reserved body budget, the directory is served without copies and
+  logged, and clients may refuse it; `maxEntries`, sized from the bytes the entries take, bounds
+  that case (WIRE-SPEC 4.5).
+- The JS client checks each Elder's canopy once, at its arrival time, and uses that one result
+  for the deadline and for the union. It read the clock before the fetch, so an announce that
+  expired in transit could start the deadline and then leave the union empty.
+- The Rust client no longer writes a canopy to the last-known-good cache from inside the
+  verification task. A verification still running when the deadline fired could still write its
+  canopy and set the next refresh's rollback floor. Only answers the refresh keeps are written.
+- Overlapping Rust canopy refreshes publish in floor-check order: a refresh that a later one
+  overtook while it wrote the cache no longer installs its older canopy and health set over the
+  later ones.
+- The Rust last-known-good cache write (`dircache::commit_cache`, also used by
+  `shadenet fetch-directory --cache`) compares and replaces under an OS lock on a sibling
+  `<cache>.lock` file, so writers in separate processes cannot move the cache backward. It writes
+  a temporary file in the same directory and renames it into place, so a reader never sees a
+  partial file, and it reports a failed write instead of success.
+- Both Elders check the registry count cap again just before the insert. A burst of new onions
+  whose stake checks overlapped could each pass the early check and exceed `maxEntries`.
+- A Rust conformance test pins `FUTURE_SKEW` to the `selfVerifyingEntry` vector and checks both
+  sides of the boundary. The vector's `nowFuture` is 601 s out, so the suite passed at 120 s too.
+
 ### `shadenet init --dir <relative path>` writes a config that loads (#436)
 
 - `init` wrote the `--dir` value into `config.toml` as given, while the loader resolves relative
