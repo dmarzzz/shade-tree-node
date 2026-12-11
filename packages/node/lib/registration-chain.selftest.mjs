@@ -87,6 +87,24 @@ try {
   assert.throws(() => accept({ rpcUrl: REMOTE, actual: 31337n }), /chainId 31337 does not match chainId 11155111/);
   assert.equal(accept({ rpcUrl: REMOTE, actual: 1n, defaultNetwork: "mainnet", root }), 1n);
 
+  // ---- a selected network whose record names no chain is not replaced by the default network's:
+  // the RPC here reports the default network's own chain and is still refused
+  for (const name of ["broken", "absent", "../sepolia"]) {
+    for (const rpcUrl of [REMOTE, LOOPBACK]) {
+      assert.throws(
+        () => accept({ rpcUrl, actual: SEPOLIA, env: { SHADE_TREE_NETWORK: name }, root }),
+        /staking RPC reports chainId 11155111, and the selected network record \(SHADE_TREE_NETWORK\) names no chain; set SHADE_TREE_CHAIN_ID to the chain you mean; refusing to sign/,
+        `SHADE_TREE_NETWORK=${name} on ${rpcUrl}`,
+      );
+    }
+    // What does name a chain still decides: SHADE_TREE_CHAIN_ID, a local deploy file, a development chain.
+    assert.equal(accept({ rpcUrl: REMOTE, actual: SEPOLIA, env: { SHADE_TREE_NETWORK: name, SHADE_TREE_CHAIN_ID: "11155111" }, root }), SEPOLIA);
+    assert.equal(accept({ rpcUrl: LOOPBACK, actual: 31337n, env: { SHADE_TREE_NETWORK: name }, deployedChainId: 31337, root }), 31337n);
+    assert.equal(accept({ rpcUrl: LOOPBACK, actual: 31337n, env: { SHADE_TREE_NETWORK: name }, root }), 31337n);
+  }
+  // The unselected case above (step 5) is unchanged: an empty SHADE_TREE_NETWORK selects nothing.
+  assert.equal(accept({ rpcUrl: REMOTE, actual: SEPOLIA, env: { SHADE_TREE_NETWORK: "  " } }), SEPOLIA);
+
   // ---- nothing names a chain at all: refused, except the development chain
   assert.throws(
     () => accept({ rpcUrl: REMOTE, actual: 1n, root: empty }),

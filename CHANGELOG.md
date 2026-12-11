@@ -30,7 +30,8 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
   chosen or a funding wallet is created, unless the RPC reports the chain named by
   `SHADE_TREE_CHAIN_ID`, the `SHADE_TREE_NETWORK` record or a local deploy file. With none of
   those, a loopback RPC on chain id 31337 is accepted and any other RPC must report the bundled
-  network's chain (`packages/node/lib/registration-chain.mjs`).
+  network's chain (`packages/node/lib/registration-chain.mjs`). A `SHADE_TREE_NETWORK` whose
+  record names no chain is refused instead of being held to the bundled network's chain.
 - To update: a custom contract and RPC on a chain other than the bundled network's now needs
   `SHADENET_CHAIN_ID` / `SHADE_TREE_CHAIN_ID` set to that chain. A local fork that keeps a real
   chain id on `127.0.0.1` needs an explicit key, since it no longer gets the Anvil one.

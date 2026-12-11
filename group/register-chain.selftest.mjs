@@ -190,6 +190,9 @@ try {
   ];
   // The case this change closes: a contract and an RPC with no network named used to sign on any chain.
   if (!localDeploy) refusals.push(["0x1", {}, /staking RPC chainId 1 does not match chainId 11155111 from the sepolia network record, used because no chain was named/, "chain 1 with no chain named"]);
+  // A selected network whose record names no chain is not replaced by the bundled network's,
+  // even when the RPC reports the bundled network's own chain.
+  if (!localDeploy) refusals.push(["0xaa36a7", { SHADE_TREE_NETWORK: "no-such-network" }, /staking RPC reports chainId 11155111, and the selected network record \(SHADE_TREE_NETWORK\) names no chain/, "chain 11155111 under a network whose record names no chain"]);
   for (const [chain, env, reason, label] of refusals) {
     for (const withKey of [false, true]) {
       const r = await member(chain, withKey ? { ...env, SHADE_TREE_REGISTER_KEY: OPERATOR_KEY } : env);

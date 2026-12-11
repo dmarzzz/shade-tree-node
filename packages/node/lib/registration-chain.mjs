@@ -11,9 +11,13 @@
 //   3. The chainId a local deploy wrote to contracts/deployed.local.json.
 //   4. Nothing above names a chain: a local development chain (a loopback RPC that reports chain
 //      id 31337) is accepted as it is. No record describes it and it holds nothing of value.
-//   5. Otherwise the bundled default network's chain. This is the case of a contract and an RPC
-//      given with no network, which used to carry no expectation at all: the command signed for
-//      whatever chain the RPC reported.
+//   5. Otherwise, with no network selected, the bundled default network's chain. This is the
+//      case of a contract and an RPC given with no network, which used to carry no expectation
+//      at all: the command signed for whatever chain the RPC reported.
+//
+// A network that was selected but whose record names no chain (a typo, a retired record, one
+// that is not live yet) never falls back to the default network's chain: another network's
+// chain is not what was asked for, so the command refuses and asks for SHADE_TREE_CHAIN_ID.
 //
 // A chain that nothing names is refused. Nothing here signs or sends.
 
@@ -73,6 +77,9 @@ export function requireRegistrationChain({
   let named = namedRegistrationChain({ env, deployedChainId, root });
   if (!named) {
     if (isDevChain(rpcUrl, got)) return got;
+    if (isSet(env.SHADE_TREE_NETWORK)) {
+      throw new Error(`${label} reports chainId ${got}, and the selected network record (SHADE_TREE_NETWORK) names no chain; set SHADE_TREE_CHAIN_ID to the chain you mean; refusing to sign`);
+    }
     const chainId = recordChainId(defaultNetwork, { root });
     if (!chainId) {
       throw new Error(`${label} reports chainId ${got}, and neither SHADE_TREE_CHAIN_ID nor a network record names a chain; refusing to sign`);
