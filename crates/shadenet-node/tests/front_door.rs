@@ -377,6 +377,38 @@ fn the_front_door_commands_behave_like_the_javascript_ones() {
     let bad_knob: Value = serde_json::from_str(&bad_knob.out).unwrap();
     assert!(findings_text(&bad_knob).contains("fail config: weight"));
 
+    // bridge material never reaches check's stdout, stderr or JSON (#421): not through the
+    // client alias SHADE_TREE_BRIDGES in the derived env, not from a malformed line, and not
+    // from a delimiter-only override, which is refused rather than read as no bridges
+    let marker = "Zq9BridgeMarkerCert";
+    let fp = "0123456789ABCDEF0123456789ABCDEF01234567";
+    let line = format!("obfs4 198.51.100.77:9443 {fp} cert={marker} iat-mode=0");
+    let broken = format!("obfs4 198.51.100.77:0 {fp} cert={marker}");
+    for (json, extra) in [
+        (true, vec![("SHADE_TREE_BRIDGES", line.as_str())]),
+        (false, vec![("SHADE_TREE_BRIDGES", line.as_str())]),
+        (true, vec![("SHADENET_BRIDGES", broken.as_str())]),
+        (false, vec![("SHADENET_BRIDGES", broken.as_str())]),
+        (true, vec![("SHADENET_BRIDGES", ",")]),
+    ] {
+        let mut env = vec![("SHADENET_RECORD", record_arg.as_str())];
+        env.extend(extra.iter().copied());
+        let args: &[&str] = if json {
+            &["check", "--json"]
+        } else {
+            &["check"]
+        };
+        let run = cli(state, args, &env);
+        for stream in [&run.out, &run.err] {
+            assert!(!stream.contains(marker), "{extra:?}: {stream}");
+            assert!(!stream.contains("198.51.100.77"), "{extra:?}: {stream}");
+            assert!(!stream.contains(fp), "{extra:?}: {stream}");
+        }
+        if extra[0].0 == "SHADENET_BRIDGES" {
+            assert_eq!(run.code, 1, "a bad bridge value fails check: {}", run.out);
+        }
+    }
+
     // status with nothing running: not running, exit 1 under --quiet
     assert_eq!(cli(state, &["status", "--quiet"], &[]).code, 1);
     let status: Value = serde_json::from_str(&cli(state, &["status"], &[]).out).unwrap();

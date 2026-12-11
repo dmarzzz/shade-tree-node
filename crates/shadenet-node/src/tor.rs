@@ -60,35 +60,61 @@ pub(crate) struct TorrcSettings<'a> {
     pub(crate) bridges: &'a Settings,
 }
 
-/// `UseBridges 1`, one `ClientTransportPlugin` per helper program and one `Bridge` per line.
-/// Nothing when no bridge is configured, so the torrc stays what it always was.
-fn bridge_lines(bridges: &Settings) -> Vec<String> {
+/// `UseBridges 1`, one `ClientTransportPlugin` per distinct helper program and one `Bridge` per
+/// line. Nothing when no bridge is configured, so the torrc stays what it always was. A helper
+/// path that is not one lossless `torrc` token is an error, never written.
+fn bridge_lines(bridges: &Settings) -> Result<Vec<String>, String> {
     if bridges.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut lines = vec!["UseBridges 1".to_string()];
-    let mut programs: Vec<(&Path, Vec<&str>)> = Vec::new();
-    for (transport, path) in &bridges.helpers {
-        match programs.iter_mut().find(|(program, _)| program == path) {
-            Some((_, transports)) => transports.push(transport),
-            None => programs.push((path, vec![transport])),
-        }
-    }
-    for (path, transports) in programs {
+    for (path, transports) in bridges.programs() {
+        let program = shadenet::bridges::torrc_helper_path(path)?;
         lines.push(format!(
-            "ClientTransportPlugin {} exec {}",
-            transports.join(","),
-            path.display()
+            "ClientTransportPlugin {} exec {program}",
+            transports.join(",")
         ));
     }
     for line in &bridges.lines {
         lines.push(format!("Bridge {}", line.as_str()));
     }
-    lines
+    Ok(lines)
+}
+
+/// Write a generated `torrc` owner-only (0600), atomically and without following a symlink:
+/// a temporary sibling created exclusively with mode 0600, then renamed over `path`. The file
+/// may hold private bridge lines (#421), so a previous, wider-mode or symlinked file is
+/// replaced rather than reused.
+pub(crate) fn write_private_torrc(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&temp);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let result = options
+        .open(&temp)
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result.map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 /// The `torrc` text, byte for byte what the JavaScript supervisor wrote.
-pub(crate) fn render_torrc(settings: &TorrcSettings<'_>) -> String {
+pub(crate) fn render_torrc(settings: &TorrcSettings<'_>) -> Result<String, String> {
     let level = if settings.log_level == "info" {
         "info"
     } else {
@@ -118,12 +144,12 @@ pub(crate) fn render_torrc(settings: &TorrcSettings<'_>) -> String {
     ));
     lines.push(format!("HiddenServiceMaxStreams {MAX_STREAMS}"));
     lines.push("HiddenServiceMaxStreamsCloseCircuit 1".to_string());
-    lines.extend(bridge_lines(settings.bridges));
-    format!("{}\n", lines.join("\n"))
+    lines.extend(bridge_lines(settings.bridges)?);
+    Ok(format!("{}\n", lines.join("\n")))
 }
 
 /// `tor --verify-config -f <torrc>`: `Ok` when it verifies, else the `[warn]`/`[err]` lines.
-pub(crate) fn verify_config(torrc: &Path) -> Result<(), String> {
+pub(crate) fn verify_config(torrc: &Path, bridges: &Settings) -> Result<(), String> {
     let out = std::process::Command::new("tor")
         .args(["--verify-config", "-f"])
         .arg(torrc)
@@ -137,11 +163,14 @@ pub(crate) fn verify_config(torrc: &Path) -> Result<(), String> {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    Err(text
-        .lines()
-        .filter(|line| line.contains("[warn]") || line.contains("[err]"))
-        .collect::<Vec<_>>()
-        .join("; "))
+    // Tor quotes a refused Bridge line's endpoint; a bridge is a secret (#421)
+    Err(bridges.scrub(
+        &text
+            .lines()
+            .filter(|line| line.contains("[warn]") || line.contains("[err]"))
+            .collect::<Vec<_>>()
+            .join("; "),
+    ))
 }
 
 fn interesting(line: &str) -> bool {
@@ -166,8 +195,7 @@ pub(crate) async fn start(settings: &TorrcSettings<'_>, timeout: Duration) -> Re
     let torrc = settings.state_dir.join("torrc");
     onion::make_private_dir(&settings.state_dir.join("tor"))?;
     let _ = std::fs::remove_file(settings.state_dir.join("tor.log"));
-    std::fs::write(&torrc, render_torrc(settings))
-        .map_err(|e| format!("write {}: {e}", torrc.display()))?;
+    write_private_torrc(&torrc, &render_torrc(settings)?)?;
     let mut child = Command::new("tor")
         .arg("-f")
         .arg(&torrc)
@@ -180,6 +208,7 @@ pub(crate) async fn start(settings: &TorrcSettings<'_>, timeout: Duration) -> Re
     let (bootstrapped_tx, bootstrapped_rx) = oneshot::channel();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    let scrubber = settings.bridges.clone();
     tokio::spawn(async move {
         let mut bootstrapped = Some(bootstrapped_tx);
         let mut stdout = stdout.map(|s| BufReader::new(s).lines());
@@ -196,7 +225,7 @@ pub(crate) async fn start(settings: &TorrcSettings<'_>, timeout: Duration) -> Re
                 continue;
             }
             if interesting(&line) {
-                tracing::info!("[tor] {}", strip_timestamp(&line));
+                tracing::info!("[tor] {}", scrubber.scrub(strip_timestamp(&line)));
             }
             if line.contains("Bootstrapped 100%") {
                 if let Some(tx) = bootstrapped.take() {
@@ -265,7 +294,8 @@ mod tests {
             fleet_tally_port: None,
             log_level: "notice",
             bridges: &Settings::default(),
-        });
+        })
+        .unwrap();
         assert_eq!(
             text,
             "# shadenet-node: written at every start; edit node.toml or SHADENET_*, not this file.\n\
@@ -290,7 +320,8 @@ HiddenServiceMaxStreamsCloseCircuit 1\n"
             fleet_tally_port: Some(8444),
             log_level: "info",
             bridges: &Settings::default(),
-        });
+        })
+        .unwrap();
         assert!(with_tally.contains(
             "HiddenServicePort 8444 127.0.0.1:8444\nHiddenServicePoWDefensesEnabled 1\n"
         ));
@@ -310,6 +341,7 @@ HiddenServiceMaxStreamsCloseCircuit 1\n"
             log_level: "notice",
             bridges,
         })
+        .unwrap()
     }
 
     fn knobs_with(pairs: &[(&str, &str)]) -> crate::knobs::Resolved {
@@ -391,11 +423,11 @@ Bridge webtunnel [2001:db8::1]:443 {FP} url=https://example.com/p\n"
         for (value, needle) in [
             (
                 format!("192.0.2.7:443 {FP}\nSocksPort 0.0.0.0:9050"),
-                "bridges: bridge line 1 contains a control character",
+                "bridges: bridge list contains a control character",
             ),
             (
                 format!("192.0.2.7:443 {FP}\r\nHiddenServiceDir /tmp/x"),
-                "bridges: bridge line 1 contains a control character",
+                "bridges: bridge list contains a control character",
             ),
             (
                 format!("192.0.2.7:443 {FP},bridge.example.com:443 {FP}"),
@@ -420,10 +452,17 @@ Bridge webtunnel [2001:db8::1]:443 {FP} url=https://example.com/p\n"
             );
         }
         for (helper, needle) in [
-            ("obfs4proxy", "bridge_helper: bridge helper \"obfs4proxy\" must be an absolute path"),
+            (
+                "obfs4proxy",
+                "bridge_helper: bridge helper \"obfs4proxy\" must be an absolute path",
+            ),
             (
                 "/usr/bin/obfs4proxy\nSocksPort 0.0.0.0:9050",
-                "bridge_helper: bridge helper path must not contain whitespace or control characters",
+                "bridge_helper: bridge helper path must not contain control characters",
+            ),
+            (
+                "/opt/my pt/obfs4proxy",
+                "bridge_helper: bridge helper path contains whitespace",
             ),
         ] {
             let line = format!("obfs4 192.0.2.8:9001 {FP} cert=x");
@@ -446,6 +485,163 @@ Bridge webtunnel [2001:db8::1]:443 {FP} url=https://example.com/p\n"
         let rows = shown.knobs.display_rows();
         let row = rows.iter().find(|(key, _)| *key == "bridges").unwrap();
         assert_eq!(row.1, "1 line(s), not shown");
+    }
+
+    #[test]
+    fn a_delimiter_only_or_control_padded_override_never_erases_the_bridges() {
+        let line = format!("192.0.2.7:443 {FP}");
+        let toml = std::collections::BTreeMap::from([("bridges".to_string(), line.clone())]);
+        let with_toml = |value: &str| {
+            let all = [
+                ("SHADENET_RECORD", "/tmp/record.json"),
+                ("SHADENET_BRIDGES", value),
+            ];
+            crate::knobs::resolve(
+                &|name| {
+                    all.iter()
+                        .find(|(k, _)| *k == name)
+                        .map(|(_, v)| (*v).to_string())
+                },
+                &toml,
+            )
+        };
+        assert!(with_toml("").errors.is_empty(), "unset keeps node.toml");
+        assert_eq!(
+            with_toml("")
+                .knobs
+                .bridge_settings_with(&|_| None, &|_| true)
+                .unwrap()
+                .lines
+                .len(),
+            1
+        );
+        for value in [",", " , ", "   "] {
+            let resolved = with_toml(value);
+            let text = resolved.errors.join("\n");
+            assert!(text.contains("names no bridge line"), "{value:?}: {text}");
+            assert!(resolved
+                .knobs
+                .bridge_settings_with(&|_| None, &|_| true)
+                .is_err());
+        }
+        // leading or trailing control bytes are not trimmed away before validation
+        for value in [
+            format!("{line}\n"),
+            format!("\r{line}"),
+            format!("{line}\u{0b}"),
+        ] {
+            let resolved = with_toml(&value);
+            assert!(
+                resolved.errors.join("\n").contains("control character"),
+                "{value:?}: {:?}",
+                resolved.errors
+            );
+        }
+    }
+
+    #[test]
+    fn a_helper_found_on_path_that_tor_cannot_execute_as_one_token_is_refused() {
+        let line = format!("obfs4 192.0.2.8:9001 {FP} cert=x");
+        let resolved = knobs_with(&[("SHADENET_BRIDGES", &line)]);
+        assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
+        for found in [
+            "/opt/my pt/obfs4proxy",
+            "/opt/pt#1/obfs4proxy",
+            "/opt/pt/obfs4proxy\\",
+        ] {
+            let find = |name: &str| (name == "obfs4proxy").then(|| std::path::PathBuf::from(found));
+            let error = resolved
+                .knobs
+                .bridge_settings_with(&find, &|_| true)
+                .unwrap_err();
+            assert!(error.contains("cannot carry"), "{found:?}: {error}");
+        }
+        // the renderer refuses on its own too, even for settings built by hand
+        let settings = Settings {
+            lines: shadenet::bridges::parse_list(&line).unwrap(),
+            helpers: vec![("obfs4".into(), "/opt/my pt/obfs4proxy".into())],
+        };
+        assert!(render_torrc(&TorrcSettings {
+            state_dir: Path::new("/state"),
+            hs_dir: Path::new("/state/hs-gateway"),
+            gateway_port: 8443,
+            socks_port: 9050,
+            pow: false,
+            fleet_tally_port: None,
+            log_level: "notice",
+            bridges: &settings,
+        })
+        .is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let lossy = std::ffi::OsStr::from_bytes(b"/opt/p\xfft/obfs4proxy");
+            let find = |name: &str| (name == "obfs4proxy").then(|| std::path::PathBuf::from(lossy));
+            let error = resolved
+                .knobs
+                .bridge_settings_with(&find, &|_| true)
+                .unwrap_err();
+            assert!(error.contains("UTF-8"), "{error}");
+        }
+    }
+
+    #[test]
+    fn verify_config_diagnostics_are_scrubbed_of_bridge_words() {
+        let marker = "Zq9MarkerCertValue";
+        let settings = Settings {
+            lines: shadenet::bridges::parse_list(&format!(
+                "obfs4 198.51.100.77:9443 {FP} cert={marker} iat-mode=0"
+            ))
+            .unwrap(),
+            helpers: Vec::new(),
+        };
+        let tor =
+            format!("[warn] Bridge line 'obfs4 198.51.100.77:9443 {FP} cert={marker}' refused");
+        let shown = settings.scrub(&tor);
+        assert!(!shown.contains(marker) && !shown.contains(FP) && !shown.contains("198.51.100.77"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_torrc_is_written_owner_only_atomically_and_never_through_a_symlink() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("shadenet-torrc-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        // fresh, under a permissive umask
+        let old = unsafe { libc::umask(0o022) };
+        let fresh = dir.join("torrc");
+        write_private_torrc(&fresh, "Bridge secret\n").unwrap();
+        assert_eq!(mode(&fresh), 0o600);
+        // a previous world-readable file is replaced, not reused
+        let check = dir.join("torrc.check");
+        std::fs::write(&check, "old\n").unwrap();
+        std::fs::set_permissions(&check, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private_torrc(&check, "Bridge secret\n").unwrap();
+        assert_eq!(mode(&check), 0o600);
+        assert_eq!(std::fs::read_to_string(&check).unwrap(), "Bridge secret\n");
+        // a symlink at the destination is replaced; its target is never written
+        let target = dir.join("elsewhere");
+        std::fs::write(&target, "untouched\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = dir.join("torrc.link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_private_torrc(&link, "Bridge secret\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched\n");
+        assert!(!std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(mode(&link), 0o600);
+        // a symlink planted at the temporary name is not followed either
+        let planted = dir.join(format!(".torrc2.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&target, &planted).unwrap();
+        write_private_torrc(&dir.join("torrc2"), "Bridge secret\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched\n");
+        assert_eq!(mode(&dir.join("torrc2")), 0o600);
+        unsafe { libc::umask(old) };
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

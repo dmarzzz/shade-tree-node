@@ -267,14 +267,7 @@ fn apply_bridges(
         builder.bridges().bridges().push(bridge);
     }
     // one managed transport per helper program, speaking every protocol it was resolved for
-    let mut programs: Vec<(&std::path::Path, Vec<&str>)> = Vec::new();
-    for (transport, path) in &settings.helpers {
-        match programs.iter_mut().find(|(program, _)| program == path) {
-            Some((_, protocols)) => protocols.push(transport),
-            None => programs.push((path, vec![transport])),
-        }
-    }
-    for (path, protocols) in programs {
+    for (path, protocols) in settings.programs() {
         let protocols = protocols
             .into_iter()
             .map(|name| {

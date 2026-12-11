@@ -139,10 +139,18 @@ you:
 
 or `bridges = ["obfs4 ...", "obfs4 ..."]` in `node.toml`. Lines are separated by commas, with or
 without the leading `Bridge` word. Each one needs a numeric `address:port` and the bridge's
-40-character fingerprint; anything else is refused at start. The node writes `UseBridges 1`, one
-`Bridge` line each and the `ClientTransportPlugin` line for each transport into its Tor
-configuration, and Tor then reaches the network through the bridges only. `shadenet-node check`
-reports the line count and the helper program it found, never the lines themselves.
+40-character fingerprint; anything else (port 0, `#`, `\`, a control character, or a value
+such as `,` that names no line) is refused at start. The node writes `UseBridges 1`, one `Bridge`
+line each and one `ClientTransportPlugin` line per distinct helper program (a `lyrebird` that
+serves obfs4 and WebTunnel is one line) into its Tor configuration, `<state>/torrc`, which it
+writes owner-only (0600) and replaces atomically. `check --probe` starts its temporary Tor with
+the settings `check` already verified, never looked up a second time. `shadenet-node check`
+reports the line count and the helper program it found, not the lines; Tor diagnostics it
+relays have bridge addresses, fingerprints and arguments replaced by `<bridge>`.
+
+The helper program is run by Tor with your bridge lines. Its path, given or found on PATH, must
+be one plain token (no spaces, `#`, `\`, `"` or control characters), and it, its directory and
+PATH are trusted inputs: keep them root- or owner-owned.
 
 Which kind of bridge suits a node:
 

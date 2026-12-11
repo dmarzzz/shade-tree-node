@@ -83,15 +83,42 @@ fn expand(path: PathBuf, base: Option<&Path>) -> PathBuf {
     }
 }
 
+/// A TOML error without the source line or any quoted value. The parser's own rendering
+/// repeats the offending line, and serde's type errors quote the value: either can be a private
+/// bridge line (#421). Keys (named in backticks) stay, so a typo is still named.
+fn describe_toml_error(error: &toml::de::Error, raw: &str) -> String {
+    let mut message = String::new();
+    let mut quoted = false;
+    for c in error.message().trim().chars() {
+        if c == '"' {
+            if !quoted {
+                message.push_str("\"<value not shown>\"");
+            }
+            quoted = !quoted;
+        } else if !quoted {
+            message.push(c);
+        }
+    }
+    match error.span() {
+        Some(span) => {
+            let line = raw[..span.start.min(raw.len())].matches('\n').count() + 1;
+            format!("TOML error at line {line}: {message}")
+        }
+        None => format!("TOML error: {message}"),
+    }
+}
+
 /// Parse a config file's text. Relative paths resolve against `base`.
 pub fn parse(raw: &str, base: Option<&Path>) -> Result<ConfigFile, String> {
-    let mut file: ConfigFile = toml::from_str(raw).map_err(|e| e.to_string())?;
+    let mut file: ConfigFile = toml::from_str(raw).map_err(|e| describe_toml_error(&e, raw))?;
     let fix = |value: Option<PathBuf>| value.map(|path| expand(path, base));
     file.identity = fix(file.identity);
     file.proxy_token_file = fix(file.proxy_token_file);
     file.cache_dir = fix(file.cache_dir);
     file.members = fix(file.members);
-    file.bridge_helper = fix(file.bridge_helper);
+    // absolute only, like SHADENET_BRIDGE_HELPER: `~/` is expanded, a relative path is kept
+    // as given so the SDK refuses it instead of guessing which directory was meant
+    file.bridge_helper = file.bridge_helper.map(|path| expand(path, None));
     if let Some(network) = &file.network {
         // A network value that looks like a path is a deployment record.
         if network.contains('/') || network.ends_with(".json") {
@@ -267,6 +294,35 @@ mod tests {
         assert!(parse("listen = \"a\"\nlisten = \"b\"\n", None).is_err());
         assert!(parse("network = \"sepolia\n", None).is_err());
         assert!(parse("targets = [1, 2]\n", None).is_err());
+    }
+
+    #[test]
+    fn a_toml_error_never_repeats_a_bridge_line() {
+        let marker = "Zq9MarkerCert";
+        for raw in [
+            format!("bridges = \"obfs4 198.51.100.77:9443 cert={marker}\"\n"),
+            format!("bridges = [\"obfs4 198.51.100.77:9443 cert={marker}\", 7]\n"),
+            format!("bridges = [\"obfs4 198.51.100.77:9443 cert={marker}\"\n"),
+            format!("bridge = [\"obfs4 198.51.100.77:9443 cert={marker}\"]\n"),
+        ] {
+            let error = parse(&raw, None).unwrap_err();
+            assert!(!error.contains(marker), "{error}");
+            assert!(!error.contains("198.51.100.77"), "{error}");
+            assert!(error.contains("line 1"), "{error}");
+        }
+        // keys are still named, so a typo is still found
+        let typo = parse("bridge = []\n", None).unwrap_err();
+        assert!(typo.contains("bridge"), "{typo}");
+    }
+
+    #[test]
+    fn a_relative_bridge_helper_is_not_joined_to_the_config_directory() {
+        let file = parse(
+            "bridge_helper = \"bin/obfs4proxy\"\n",
+            Some(Path::new("/etc/shadenet")),
+        )
+        .unwrap();
+        assert_eq!(file.bridge_helper, Some(PathBuf::from("bin/obfs4proxy")));
     }
 
     #[test]

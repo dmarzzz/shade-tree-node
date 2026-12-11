@@ -94,7 +94,9 @@ pub fn is_protected(key: &str) -> bool {
 }
 
 /// Name fragments that mark a value as secret in logs and `doctor` output.
-const SECRET_MARKERS: [&str; 6] = [
+const SECRET_MARKERS: [&str; 7] = [
+    // a private bridge line is a secret between its user and the bridge (#421)
+    "BRIDGES",
     "SECRET",
     "TOKEN",
     "KEY",
@@ -141,6 +143,8 @@ mod tests {
             "SHADE_TREE_SECRET",
             "shadenet_proxy_token",
             "Shade_Tree_Register_Key",
+            "SHADENET_BRIDGES",
+            "SHADE_TREE_BRIDGES",
         ] {
             assert!(is_protected(key), "{key}");
             assert!(is_secret(key), "{key}");

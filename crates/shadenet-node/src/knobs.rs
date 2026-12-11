@@ -95,8 +95,28 @@ impl Knobs {
     /// The bridge lines with the helper program of each transport they name. Empty without
     /// `bridges`; an error names the malformed line or the helper that is not installed.
     pub(crate) fn bridge_settings(&self) -> Result<shadenet::bridges::Settings, String> {
+        self.bridge_settings_with(
+            &shadenet::bridges::find_on_path,
+            &shadenet::bridges::is_executable,
+        )
+    }
+
+    /// [`Knobs::bridge_settings`] with the PATH lookup and the file check injected. Every
+    /// resolved helper, explicit or found on PATH, must be one `torrc` token C Tor can execute.
+    pub(crate) fn bridge_settings_with(
+        &self,
+        find: &dyn Fn(&str) -> Option<PathBuf>,
+        executable: &dyn Fn(&Path) -> bool,
+    ) -> Result<shadenet::bridges::Settings, String> {
         let lines = shadenet::bridges::parse_list(&self.bridges)?;
-        shadenet::bridges::Settings::resolve(lines, self.bridge_helper.as_deref().map(Path::new))
+        let settings = shadenet::bridges::Settings::resolve_with(
+            lines,
+            self.bridge_helper.as_deref().map(Path::new),
+            find,
+            executable,
+        )?;
+        settings.check_torrc()?;
+        Ok(settings)
     }
 
     pub(crate) fn hs_dir(&self) -> PathBuf {
@@ -150,10 +170,13 @@ impl Knobs {
         );
         push("pow", Some(self.pow.to_string()));
         // a private bridge line is a secret between the operator and the bridge: count, never print
-        let bridge_count = shadenet::bridges::split_list(&self.bridges).len();
         push(
             "bridges",
-            (bridge_count > 0).then(|| format!("{bridge_count} line(s), not shown")),
+            match shadenet::bridges::split_list(&self.bridges) {
+                Ok(lines) if lines.is_empty() => None,
+                Ok(lines) => Some(format!("{} line(s), not shown", lines.len())),
+                Err(_) => Some("invalid, not shown".to_string()),
+            },
         );
         push("bridge_helper", self.bridge_helper.clone());
         rows
@@ -327,6 +350,15 @@ pub(crate) fn resolve(
     let mut values: BTreeMap<&'static str, String> = BTreeMap::new();
     let mut sources = BTreeMap::new();
     for knob in KNOBS {
+        if knob.key == "bridges" {
+            // checked raw: trimming would strip a control character before validation, and a
+            // set value that names no line must be refused, not read as "no bridges" (#421)
+            if let Some(value) = env(knob.env).filter(|v| !v.is_empty()) {
+                values.insert(knob.key, value);
+                sources.insert(knob.key, format!("env {}", knob.env));
+                continue;
+            }
+        }
         if let Some(value) = env(knob.env).filter(|v| !v.trim().is_empty()) {
             values.insert(knob.key, value.trim().to_string());
             sources.insert(knob.key, format!("env {}", knob.env));
@@ -509,7 +541,9 @@ pub(crate) fn resolve(
                     Some(Path::new(helper)),
                     &|_| None,
                     &|_| true,
-                ) {
+                )
+                .and_then(|_| shadenet::bridges::torrc_helper_path(Path::new(helper)).map(|_| ()))
+                {
                     errors.push(format!("bridge_helper: {problem}"));
                 }
             }

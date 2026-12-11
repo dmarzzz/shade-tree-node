@@ -422,6 +422,11 @@ impl Client {
     }
 
     /// Like [`Client::new`] with an injected transport (tests, alternative dialers).
+    ///
+    /// The transport is used as given: `config.bridges` is NOT applied to it. A caller that
+    /// needs bridges must build the transport with them, e.g.
+    /// `transport::Client::with_tor_settings(.., config.bridge_settings()?)`; the stock
+    /// `transport::Client::new` and `with_tor_directories` dial the Tor network directly.
     pub fn with_transport(config: Config, transport: transport::Client) -> Result<Self, Error> {
         let profile = if config.uses_public_profile() {
             Some(config.network.public_profile()?)

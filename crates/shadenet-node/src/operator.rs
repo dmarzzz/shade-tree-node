@@ -298,6 +298,8 @@ fn check(probe: bool, as_json: bool) -> Result<bool, Error> {
         env = record::derive_env(knobs, record, &explicit_vars(), &hs_dir);
     }
     let tor_info = tor::info();
+    // the bridge settings resolved once, here; `--probe` starts Tor with exactly these
+    let mut resolved_bridges: Option<shadenet::bridges::Settings> = None;
     match &tor_info {
         None => findings
             .fail("tor: not on PATH (the container image bundles it; on a host, apt install tor)"),
@@ -342,11 +344,14 @@ fn check(probe: bool, as_json: bool) -> Result<bool, Error> {
                     shadenet::bridges::Settings::default()
                 }
             };
+            if !findings.failed() {
+                resolved_bridges = Some(bridges.clone());
+            }
             let torrc = knobs.state.join("torrc.check");
             let written = onion::make_private_dir(&knobs.state.join("tor")).and_then(|()| {
-                std::fs::write(
+                tor::write_private_torrc(
                     &torrc,
-                    tor::render_torrc(&tor::TorrcSettings {
+                    &tor::render_torrc(&tor::TorrcSettings {
                         state_dir: &knobs.state,
                         hs_dir: &hs_dir,
                         gateway_port: GATEWAY_PORT,
@@ -355,11 +360,10 @@ fn check(probe: bool, as_json: bool) -> Result<bool, Error> {
                         fleet_tally_port: None,
                         log_level: "notice",
                         bridges: &bridges,
-                    }),
+                    })?,
                 )
-                .map_err(|e| format!("write {}: {e}", torrc.display()))
             });
-            match written.and_then(|()| tor::verify_config(&torrc)) {
+            match written.and_then(|()| tor::verify_config(&torrc, &bridges)) {
                 Ok(()) => findings.ok("torrc verifies"),
                 Err(e) => findings.fail(format!("torrc does not verify: {e}")),
             }
@@ -414,7 +418,10 @@ fn check(probe: bool, as_json: bool) -> Result<bool, Error> {
     if probe && !findings.failed() {
         if let (Some(record), Some(info)) = (&record, &tor_info) {
             log("probe: bootstrapping a temporary Tor to reach each Elder Tree (up to 3 minutes)…");
-            probe_elders(knobs, &hs_dir, info, record, &mut findings);
+            match &resolved_bridges {
+                Some(bridges) => probe_elders(knobs, &hs_dir, info, record, bridges, &mut findings),
+                None => findings.fail("probe: bridge settings were not resolved; not probing"),
+            }
         }
     }
     let failed = findings.failed();
@@ -478,6 +485,9 @@ fn explicit_vars() -> BTreeMap<String, String> {
     std::env::vars()
         .filter(|(key, value)| {
             !value.trim().is_empty()
+                // the client alias SHADE_TREE_BRIDGES carries bridge lines; the node never
+                // reads it, and it must not reach the printed env (#421)
+                && !key.to_ascii_uppercase().contains("BRIDGE")
                 && (key.starts_with("SHADE_TREE_")
                     || (key.starts_with("SHADENET_") && !knob_names.contains(&key.as_str())))
         })
@@ -490,6 +500,7 @@ fn probe_elders(
     hs_dir: &Path,
     info: &tor::Info,
     record: &Record,
+    bridges: &shadenet::bridges::Settings,
     findings: &mut Findings,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -502,8 +513,8 @@ fn probe_elders(
             return;
         }
     };
-    // `check` already failed on bridge settings that do not resolve, and a failed check never probes
-    let bridges = knobs.bridge_settings().unwrap_or_default();
+    // the settings `check` resolved and verified: never looked up again, so a helper that
+    // changes between the two can never turn the probe into an unbridged Tor start
     runtime.block_on(async {
         let settings = tor::TorrcSettings {
             state_dir: &knobs.state,
@@ -513,7 +524,7 @@ fn probe_elders(
             pow: knobs.pow && info.pow,
             fleet_tally_port: None,
             log_level: "notice",
-            bridges: &bridges,
+            bridges,
         };
         let mut tor = match tor::start(&settings, PROBE_TIMEOUT).await {
             Ok(tor) => tor,

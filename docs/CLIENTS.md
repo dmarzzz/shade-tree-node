@@ -219,10 +219,27 @@ runs a bridge for you. Give them with `SHADENET_BRIDGES` (comma-separated), a re
 `--bridge '<line>'`, or `bridges = ["...", "..."]` in `config.toml`. obfs4 and WebTunnel lines
 run through a helper program (`obfs4proxy`, `webtunnel-client` or `lyrebird`), found on PATH or
 named by `SHADENET_BRIDGE_HELPER` / `--bridge-helper` / `bridge_helper`; a plain line with no
-transport name needs none. With bridges set the client reaches Tor through them only and never
-falls back to a direct connection. A build without the feature refuses bridge lines with a
-`config` error that names `--features bridges`, rather than ignoring them. In code:
-`Config::builder().bridges(vec![...]).bridge_helper(Some(path))`.
+transport name needs none. A helper that serves several transports (`lyrebird`) runs once, as one
+managed transport per distinct program. A `SHADENET_BRIDGES` that is set but names no line (for
+example `,`) is an error, not "no bridges", so it never cancels the `config.toml` list.
+
+When bridges are configured, the client's own embedded Tor is built with them and with bridges
+explicitly enabled, so it does not bootstrap directly. One-shot commands (`fetch`, `status`,
+`plan`) then do not use an already-running `shadenet proxy`: the proxy cannot report which
+bridges its Tor started with, so the command starts its own bridged client instead. `init`'s
+network check keeps the bridge list of the config you selected and is skipped, not run
+unbridged, when it cannot. A build without the feature refuses bridge lines with a `config`
+error that names `--features bridges`, rather than ignoring them.
+
+Error messages, `doctor` and config-file parse errors do not repeat bridge lines. The helper
+program, its directory and PATH are trusted local inputs: whoever can write them decides what
+runs with your bridge lines, so keep them owner- or root-owned. `bridge_helper` must be an
+absolute path (`~/` is expanded); a relative one is refused.
+
+In code: `Config::builder().bridges(vec![...]).bridge_helper(Some(path))`, then `Client::new`.
+`Client::with_transport` uses the transport you pass as is and does not apply `config.bridges`
+to it; build that transport with `transport::Client::with_tor_settings(.., config.bridge_settings()?)`
+if it must use bridges (the plain `transport::Client::new` dials Tor directly).
 
 ## Option D: in-process Rust client (the `shadenet` SDK)
 

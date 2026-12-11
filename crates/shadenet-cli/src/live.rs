@@ -231,6 +231,25 @@ pub(crate) fn running_proxy(ctx: &Context) -> Option<RunningProxy> {
     (response.status().as_u16() == 204).then_some(RunningProxy { url, token })
 }
 
+/// The running proxy a one-shot command may use instead of its own client, after the bridge
+/// policy is resolved (#421). A running proxy cannot confirm which bridges it bootstrapped with
+/// (its health handshake and CONNECT carry no Tor policy), so when this command must use
+/// bridges it is never probed or used: the command builds its own client with them. An unusable
+/// bridge policy is an error before any proxy is contacted, never hidden behind the proxy.
+pub(crate) fn proxy_for(
+    direct: bool,
+    net: &crate::NetArgs,
+    ctx: &Context,
+) -> Result<Option<RunningProxy>, String> {
+    if net.requires_bridges(ctx)? {
+        tracing::info!(
+            "bridges are configured: not using a running proxy, whose Tor settings cannot be checked"
+        );
+        return Ok(None);
+    }
+    Ok(if direct { None } else { running_proxy(ctx) })
+}
+
 impl RunningProxy {
     fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, String> {
         let client = reqwest::blocking::Client::builder()
@@ -469,12 +488,16 @@ fn plan(args: crate::PlanArgs, ctx: &Context) -> ExitCode {
             rest.split('/').next().unwrap_or(rest).to_ascii_lowercase()
         })
         .collect();
-    let plan = match (args.direct, running_proxy(ctx)) {
-        (false, Some(proxy)) => match proxy.plan(requests) {
+    let proxy = match proxy_for(args.direct, &args.net, ctx) {
+        Ok(proxy) => proxy,
+        Err(message) => return usage("plan", message),
+    };
+    let plan = match proxy {
+        Some(proxy) => match proxy.plan(requests) {
             Ok(plan) => plan,
             Err(message) => return usage("plan", message),
         },
-        _ => match build_client(&args.net, ctx, false) {
+        None => match build_client(&args.net, ctx, false) {
             Ok(client) => client.plan(requests),
             Err(message) => return usage("plan", message),
         },
@@ -527,8 +550,12 @@ fn plan(args: crate::PlanArgs, ctx: &Context) -> ExitCode {
 }
 
 fn status(args: StatusArgs, ctx: &Context) -> ExitCode {
-    if !args.direct && !args.wait {
-        if let Some(proxy) = running_proxy(ctx) {
+    if !args.wait {
+        let proxy = match proxy_for(args.direct, &args.net, ctx) {
+            Ok(proxy) => proxy,
+            Err(message) => return usage("status", message),
+        };
+        if let Some(proxy) = proxy {
             return match proxy.status() {
                 Ok(status) => {
                     if args.json {
@@ -763,9 +790,13 @@ fn fetch(args: FetchArgs, ctx: &Context) -> ExitCode {
         max_bytes: args.max_bytes,
         timeout: Duration::from_secs(180),
     };
-    let outcome = match (args.direct, running_proxy(ctx)) {
-        (false, Some(proxy)) => proxy.fetch(&request).map_err(shadenet::Error::Transport),
-        _ => {
+    let proxy = match proxy_for(args.direct, &args.net, ctx) {
+        Ok(proxy) => proxy,
+        Err(message) => return usage("fetch", message),
+    };
+    let outcome = match proxy {
+        Some(proxy) => proxy.fetch(&request).map_err(shadenet::Error::Transport),
+        None => {
             let client = match build_client_queued(&args.net, &args.queue, ctx, true) {
                 Ok(client) => client,
                 Err(message) => return usage("fetch", message),
@@ -1245,6 +1276,32 @@ fn config_network_value(spec: &str) -> String {
     }
 }
 
+/// The SDK config for `init`'s network check: the config file `init` just wrote (or found),
+/// with the bridge policy of the selected config (`--config`, `SHADENET_CONFIG`) kept when the
+/// written one has none (#421). A config that cannot be read is an error, never a default.
+pub(crate) fn init_check_client(
+    ctx: &Context,
+    config_path: &Path,
+    identity_path: &Path,
+) -> Result<shadenet::Config, String> {
+    let mut file = config_file::load(Some(config_path))?;
+    if file.bridges.is_none() {
+        file.bridges = ctx.file.bridges.clone();
+        if file.bridge_helper.is_none() {
+            file.bridge_helper = ctx.file.bridge_helper.clone();
+        }
+    }
+    let config_ctx = Context {
+        network: ctx.network.clone(),
+        file,
+    };
+    let net = crate::NetArgs {
+        identity: Some(identity_path.to_path_buf()),
+        ..crate::NetArgs::default()
+    };
+    net.to_config(&config_ctx, true)
+}
+
 fn init(args: InitArgs, ctx: &Context) -> ExitCode {
     let Some(dir) = args.dir.clone().or_else(config_file::default_dir) else {
         return usage("init", "no config directory; pass --dir");
@@ -1389,15 +1446,18 @@ fn init(args: InitArgs, ctx: &Context) -> ExitCode {
     }
     let mut state = "unknown".to_string();
     if !args.offline {
-        let config_ctx = Context {
-            network: ctx.network.clone(),
-            file: config_file::load(Some(&config_path)).unwrap_or_default(),
+        let check = init_check_client(ctx, &config_path, &identity_path)
+            .and_then(|config| Client::new(config).map_err(|e| e.to_string()));
+        let client = match check {
+            Ok(client) => Some(client),
+            Err(message) => {
+                // never a silent fallback: a check that cannot honour the selected bridge
+                // policy (or read its config) is skipped, not run over direct Tor
+                eprintln!("init: network check skipped: {message}");
+                None
+            }
         };
-        let net = crate::NetArgs {
-            identity: Some(identity_path.clone()),
-            ..crate::NetArgs::default()
-        };
-        if let (Ok(client), Ok(rt)) = (build_client(&net, &config_ctx, true), runtime()) {
+        if let (Some(client), Ok(rt)) = (client, runtime()) {
             let deadline = std::time::Instant::now() + Duration::from_secs(args.wait_timeout);
             let status = rt.block_on(async {
                 loop {
@@ -2164,6 +2224,119 @@ fn chain_name(chain_id: u64, record_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BRIDGE: &str = "192.0.2.7:443 0123456789ABCDEF0123456789ABCDEF01234567";
+
+    /// A stub `shadenet proxy`: answers the authenticated health probe with 204 and counts every
+    /// connection it accepts, so a test can assert nothing was sent to it.
+    fn stub_proxy() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0_u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+            }
+        });
+        (addr, seen)
+    }
+
+    fn proxy_ctx(tag: &str, listen: &str) -> (Context, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("shadenet-cli-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let token = dir.join("proxy-token");
+        std::fs::write(&token, "stub-token\n").unwrap();
+        let ctx = Context {
+            network: None,
+            file: config_file::ConfigFile {
+                listen: Some(listen.into()),
+                proxy_token_file: Some(token),
+                ..Default::default()
+            },
+        };
+        (ctx, dir)
+    }
+
+    #[test]
+    fn a_running_proxy_is_never_used_or_contacted_when_bridges_are_required() {
+        let (listen, seen) = stub_proxy();
+        let (ctx, dir) = proxy_ctx("bridge-proxy", &listen);
+        // control: without bridges the running proxy is found
+        let plain = crate::NetArgs::default();
+        assert!(proxy_for(false, &plain, &ctx).unwrap().is_some());
+        let before = seen.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(before >= 1, "the control reached the stub");
+        // a bridge flag: an own client (with the bridges feature) or a feature error, never
+        // the proxy, whose Tor settings it cannot confirm
+        let bridged = crate::NetArgs {
+            bridge: vec![BRIDGE.into()],
+            ..crate::NetArgs::default()
+        };
+        let chosen = proxy_for(false, &bridged, &ctx);
+        if cfg!(feature = "bridges") {
+            assert!(chosen.unwrap().is_none());
+        } else {
+            assert!(chosen.err().unwrap().contains("--features bridges"));
+        }
+        // bridges from the config file count the same
+        let mut file_ctx = ctx.clone();
+        file_ctx.file.bridges = Some(vec![BRIDGE.into()]);
+        assert!(!matches!(proxy_for(false, &plain, &file_ctx), Ok(Some(_))));
+        // a malformed line is an error before any proxy is contacted, not hidden behind it
+        let broken = crate::NetArgs {
+            bridge: vec!["nonsense".into()],
+            ..crate::NetArgs::default()
+        };
+        assert!(proxy_for(false, &broken, &ctx).is_err());
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            seen.load(std::sync::atomic::Ordering::SeqCst),
+            before,
+            "the stub proxy received a request although bridges were required"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn init_keeps_the_selected_bridge_policy_and_refuses_an_unreadable_config() {
+        let dir = std::env::temp_dir().join(format!("shadenet-cli-init-br-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let identity = dir.join("identity.json");
+        crate::enroll::create_identity(&identity, 1).unwrap();
+        // the fresh destination's starter config has no bridges
+        let written = dir.join("config.toml");
+        std::fs::write(&written, "network = \"sepolia\"\n").unwrap();
+        let selected = Context {
+            network: None,
+            file: config_file::ConfigFile {
+                bridges: Some(vec![BRIDGE.into()]),
+                ..Default::default()
+            },
+        };
+        let config = init_check_client(&selected, &written, &identity);
+        if cfg!(feature = "bridges") {
+            let config = config.unwrap();
+            assert_eq!(config.bridges, vec![BRIDGE.to_string()]);
+            // the client it builds carries the bridges into its transport: the recorded
+            // settings are what the Arti dialer bootstraps with
+            assert_eq!(config.bridge_settings().unwrap().lines.len(), 1);
+        } else {
+            assert!(config.unwrap_err().contains("--features bridges"));
+        }
+        // a written config the check cannot read is an error, never the default (direct) config
+        std::fs::write(&written, "bridges = \"not an array\"\n").unwrap();
+        let error = init_check_client(&selected, &written, &identity).unwrap_err();
+        assert!(error.contains("config"), "{error}");
+        assert!(!error.contains("not an array"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn bonds_print_in_ether_not_wei() {

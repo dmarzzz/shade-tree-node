@@ -193,16 +193,9 @@ impl Config {
     /// on PATH unless `bridge_helper` names it). Empty when no bridge is configured; an error
     /// when a line is malformed, a helper is missing, or this build has no `bridges` feature.
     pub fn bridge_settings(&self) -> Result<crate::bridges::Settings, Error> {
-        let lines = crate::bridges::parse_lines(&self.bridges).map_err(Error::Config)?;
+        let lines = crate::bridges::check_lines(&self.bridges).map_err(Error::Config)?;
         if lines.is_empty() {
             return Ok(crate::bridges::Settings::default());
-        }
-        if !cfg!(feature = "bridges") {
-            return Err(Error::Config(format!(
-                "{} bridge line(s) are configured but {}",
-                lines.len(),
-                crate::bridges::FEATURE_HINT
-            )));
         }
         crate::bridges::Settings::resolve(lines, self.bridge_helper.as_deref())
             .map_err(Error::Config)
@@ -496,14 +489,7 @@ impl ConfigBuilder {
                 "avoid_nodes entry {bad:?} is not a v3 onion"
             )));
         }
-        crate::bridges::parse_lines(&config.bridges).map_err(Error::Config)?;
-        if !config.bridges.is_empty() && !cfg!(feature = "bridges") {
-            return Err(Error::Config(format!(
-                "{} bridge line(s) are configured but {}",
-                config.bridges.len(),
-                crate::bridges::FEATURE_HINT
-            )));
-        }
+        crate::bridges::check_lines(&config.bridges).map_err(Error::Config)?;
         if config.bridges.is_empty() && config.bridge_helper.is_some() {
             return Err(Error::Config(
                 "bridge helper is set but no bridge lines are; a helper only runs for a bridge"

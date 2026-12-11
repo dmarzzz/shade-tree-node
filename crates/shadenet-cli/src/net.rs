@@ -9,6 +9,7 @@ use clap::Args;
 use crate::config_file::ConfigFile;
 
 /// Global state every command can read.
+#[derive(Clone)]
 pub struct Context {
     pub network: Option<String>,
     pub file: ConfigFile,
@@ -200,6 +201,39 @@ impl Context {
 }
 
 impl NetArgs {
+    /// The bridge lines and helper this command uses (#421): `--bridge`, else
+    /// `SHADENET_BRIDGES`, else `bridges` in config.toml; `--bridge-helper`, else
+    /// `SHADENET_BRIDGE_HELPER`, else `bridge_helper`. A set `SHADENET_BRIDGES` that names no
+    /// line is an error rather than "no bridges", so it never erases the config file's policy.
+    pub fn bridge_policy(&self, ctx: &Context) -> Result<(Vec<String>, Option<PathBuf>), String> {
+        let bridges = if !self.bridge.is_empty() {
+            self.bridge.clone()
+        } else if let Some(list) = shadenet::env::var("BRIDGES")?.filter(|v| !v.is_empty()) {
+            shadenet::bridges::split_list(&list)?
+        } else {
+            ctx.file.bridges.clone().unwrap_or_default()
+        };
+        let bridge_helper = match &self.bridge_helper {
+            Some(path) => Some(path.clone()),
+            None => env("BRIDGE_HELPER")?
+                .map(PathBuf::from)
+                .or_else(|| ctx.file.bridge_helper.clone()),
+        };
+        Ok((bridges, bridge_helper))
+    }
+
+    /// True when this command must reach Tor through bridges. An unusable policy (malformed
+    /// line, missing helper, a build without the feature) is an error, never "no bridges".
+    pub fn requires_bridges(&self, ctx: &Context) -> Result<bool, String> {
+        let (lines, helper) = self.bridge_policy(ctx)?;
+        let lines = shadenet::bridges::check_lines(&lines)?;
+        if lines.is_empty() {
+            return Ok(false);
+        }
+        shadenet::bridges::Settings::resolve(lines, helper.as_deref())?;
+        Ok(true)
+    }
+
     /// Build the SDK configuration. `need_identity` makes a missing identity an error.
     pub fn to_config(
         &self,
@@ -427,19 +461,7 @@ impl NetArgs {
 
         // Tor bridges (#421): the flags, then SHADENET_BRIDGES / SHADENET_BRIDGE_HELPER, then
         // config.toml. The SDK refuses them on a build without the `bridges` feature.
-        let bridges = if !self.bridge.is_empty() {
-            self.bridge.clone()
-        } else if let Some(list) = env("BRIDGES")? {
-            shadenet::bridges::split_list(&list)
-        } else {
-            ctx.file.bridges.clone().unwrap_or_default()
-        };
-        let bridge_helper = match &self.bridge_helper {
-            Some(path) => Some(path.clone()),
-            None => env("BRIDGE_HELPER")?
-                .map(PathBuf::from)
-                .or_else(|| ctx.file.bridge_helper.clone()),
-        };
+        let (bridges, bridge_helper) = self.bridge_policy(ctx)?;
         builder = builder.bridges(bridges).bridge_helper(bridge_helper);
 
         // Timeouts and pool size.
