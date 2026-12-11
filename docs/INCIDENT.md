@@ -1,6 +1,6 @@
 # Incident response
 
-Operational playbook for the eight failure modes that matter. Each entry: symptoms, immediate
+Operational playbook for nine failure modes. Each entry: symptoms, immediate
 containment, root-cause investigation, recovery, prevention. Read `docs/AUDIT.md` first for the
 trust model these procedures rely on. Where a step is still manual it says so and points at the
 `docs/history/SHIP-PLAN.md` task (the "Honest gaps" list at the end is the current one).
@@ -32,7 +32,7 @@ narrow the risk but do not remove signer trust. Keep that boundary in mind befor
 |---|---|---|
 | page | Elder down or unreachable, fleet under 2 nodes, host down, no fresh staked root, suspected key compromise | Start the matching playbook below the same day |
 | warn | RPC endpoint failing over, verify latency high, pin drift, probe stale, disk or memory pressure | Fix within a week |
-| security | A key or signer compromise, a proof or contract soundness issue | Contain first (playbooks 2, 3, 4), then disclose through a GitHub security advisory |
+| security | A key or signer compromise, a proof or contract soundness issue | Contain first (playbooks 2, 3, 4 or [9](#9-immutable-staking-contract-incident)), then disclose through a GitHub security advisory |
 
 **Communicating an outage.** Open a GitHub issue titled `incident: <what>` with the start time, the
 affected surface and the current state, and close it with a short cause and fix. The canopy page
@@ -426,6 +426,48 @@ by the next fleet roll.
 **Prevention.** Keep `SHADE_TREE_EGRESS_ALLOW` at `*:443` (anything beyond `:443` lets the node read
 plaintext). Record the provider abuse contact and the per-node teardown method before launch
 (`docs/OPERATOR.md`). Stake-gated admission means an abusing member has a bond behind it.
+
+---
+
+## 9. Immutable staking contract incident
+
+Use this playbook when the staking set, its verifier or its hasher may put admission or member
+bonds at risk. `StakedReputationSet` has no pause, upgrade or administrator withdrawal. Operators
+can stop services they control. The contract continues to accept any transaction its code permits.
+
+1. **Identify the affected set.** Open a private report using [SECURITY.md](../SECURITY.md).
+   Record the chain ID, staking contract address, deployment-record revision, observation time
+   in UTC and relevant public transaction hashes or block numbers. Compare the deployed code
+   and chain data through an independent node before attributing a bad RPC response to the
+   contract. Keep identity files, signing keys and unpublished findings out of public reports.
+2. **Contain what operators control.** Stop inviting new stakes into that set. Remove its
+   registration link or replace it with an incident notice. Tell independent operators which
+   chain and contract to remove from admission. If an operator cannot isolate that root, stop
+   the affected node and its socket unit. If slashing is in doubt, suspend automated slash
+   submissions too. Record which operators confirmed containment. Existing clients can retain
+   cached records and anyone can still call the old contract directly.
+3. **Notify members.** Publish the affected chain and address, the first known affected block,
+   what is known about funds, the recommended action and the next update time. Put the same
+   notice in the signed Elder incident feed and the project's GitHub advisory or public incident
+   notice. Identify the last trusted release or record by commit. If a signer is implicated,
+   use the independent channel and the signer-compromise procedure in section 2.
+4. **Give exit guidance for the old set.** Verify the exit and withdrawal paths for that
+   deployment before recommending a transaction. If either path is uncertain, say which one
+   and publish the next update time. When verified, direct members to keep their original
+   identity and use the old chain, contract address and a checked RPC for the
+   [member lifecycle](PUBLIC-STAKING.md). An active member initiates exit. An exiting member
+   checks the old contract's `withdrawableAt` deadline, then withdraws to their chosen
+   recipient. The bond remains slashable until withdrawal. Support never needs the identity
+   secret or the payer's key.
+5. **Announce a replacement explicitly.** Obtain the production review and release decision
+   for the replacement. Publish a versioned deployment record, its chain ID, new contract
+   address and commit through the established release channel. Link the old and new records
+   in the incident notice and keep the old record available for exits. Operators verify the
+   replacement before admitting it. Membership and balances stay with the old contract.
+   Members who opt into the new set register separately with a fresh identity and stake.
+6. **Close with evidence.** Record the disposition of affected funds, any unresolved exits,
+   the operators that adopted the replacement and the public links to the final advisory and
+   records. Keep outstanding withdrawal guidance accessible after service resumes.
 
 ---
 
