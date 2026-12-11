@@ -2,8 +2,13 @@
 //! `makeFreshRootRing`, `withCache`, `replayVerified`): every contract's membership events are
 //! replayed into the tree, checked against the contract's own counters, and kept as a
 //! time-bounded set of recent roots so a proof against a just-superseded root still verifies.
+//!
+//! Which chain the events come from is settled before the first read: the client is bound to
+//! the chain the deployment record names (`shadenet_service::rpc` `bind_chain`), and an endpoint
+//! that reports another chain is refused. No block, log page or counter is taken from it.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -120,6 +125,8 @@ pub(crate) struct ChainSource {
     paid_floor: usize,
     sources: Mutex<Vec<Source>>,
     registry: Option<Arc<Registry>>,
+    /// Set once every endpoint has been asked for its chain id, before the first root read.
+    endpoints_checked: AtomicBool,
 }
 
 fn hex_block(value: u64) -> String {
@@ -153,6 +160,7 @@ impl ChainSource {
             provider,
             paid_floor,
             registry,
+            endpoints_checked: AtomicBool::new(false),
             sources: Mutex::new(
                 contracts
                     .into_iter()
@@ -258,8 +266,57 @@ impl ChainSource {
         }
     }
 
+    /// Once, before the first root read: ask every endpoint for its chain id, all at the same
+    /// time. The client would ask each endpoint anyway before using it, but only the one it is
+    /// about to use; asked up front, a backup endpoint on another chain is named in the startup
+    /// log and not during the outage that first needs it. An endpoint that does not answer
+    /// here is asked again when a read falls to it.
+    async fn check_endpoints(&self) {
+        let endpoints = self.rpc.endpoints();
+        let Some(chain) = self.rpc.bound_chain() else {
+            tracing::warn!(
+                endpoints,
+                "RPC endpoints are not bound to a chain: no deployment record names one, so the roots are read from whichever chain the endpoints serve"
+            );
+            return;
+        };
+        let mut checks = Vec::with_capacity(endpoints);
+        for index in 0..endpoints {
+            let rpc = Arc::clone(&self.rpc);
+            checks.push(tokio::spawn(async move { rpc.check_endpoint(index).await }));
+        }
+        let mut on_chain = 0_usize;
+        for (index, check) in checks.into_iter().enumerate() {
+            match check.await {
+                Ok(Ok(())) => on_chain += 1,
+                Ok(Err(e)) => tracing::debug!(endpoint = index, "RPC endpoint not usable yet: {e}"),
+                Err(e) => {
+                    tracing::debug!(endpoint = index, "RPC endpoint check did not finish: {e}")
+                }
+            }
+        }
+        if on_chain == endpoints {
+            tracing::info!(
+                chain,
+                endpoints,
+                "every RPC endpoint reports the record's chain"
+            );
+        } else {
+            tracing::warn!(
+                chain,
+                endpoints,
+                on_chain,
+                "{} of {endpoints} RPC endpoints did not show the record's chain {chain}; they serve nothing until they do",
+                endpoints - on_chain
+            );
+        }
+    }
+
     /// Refresh every source once. Returns how many answered.
     pub(crate) async fn refresh(&self) -> usize {
+        if !self.endpoints_checked.swap(true, Ordering::Relaxed) {
+            self.check_endpoints().await;
+        }
         let contracts = self.contracts();
         let mut healthy = 0;
         for (index, contract) in contracts.iter().enumerate() {
@@ -597,8 +654,180 @@ struct Read {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use shadenet_rln::replay::REGISTERED;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const SET: &str = "0x00000000000000000000000000000000000000aa";
+
+    /// A stub JSON-RPC endpoint on a loopback port. `answer` gives the `result` or `error`
+    /// member for a method and its params; the returned list is every method the endpoint was
+    /// asked, in order.
+    pub(crate) async fn stub_rpc(
+        answer: impl Fn(&str, &Value) -> Value + Send + Sync + 'static,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut raw = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                // the body is one JSON object, so it has all arrived once it parses
+                let request: Value = loop {
+                    let Ok(n) = socket.read(&mut chunk).await else {
+                        break Value::Null;
+                    };
+                    if n == 0 {
+                        break Value::Null;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        if let Ok(request) = serde_json::from_slice::<Value>(&raw[at + 4..]) {
+                            break request;
+                        }
+                    }
+                };
+                if request.is_null() {
+                    continue;
+                }
+                let method = request["method"].as_str().unwrap_or("").to_string();
+                let mut reply = answer(&method, &request["params"]);
+                reply["jsonrpc"] = json!("2.0");
+                reply["id"] = request["id"].clone();
+                log.lock().unwrap().push(method);
+                let body = reply.to_string();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(format!("{head}{body}").as_bytes()).await;
+            }
+        });
+        (url, asked)
+    }
+
+    pub(crate) fn asked(log: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
+        log.lock().unwrap().clone()
+    }
+
+    /// An endpoint on chain `chain_id` (the raw `eth_chainId` result) serving a staked set with
+    /// one live member at block 16.
+    fn one_member_set(
+        chain_id: &'static str,
+    ) -> impl Fn(&str, &Value) -> Value + Send + Sync + 'static {
+        move |method, _| match method {
+            "eth_chainId" => json!({ "result": chain_id }),
+            "eth_getBlockByNumber" => json!({ "result": { "number": "0x10" } }),
+            "eth_call" => json!({ "result": format!("0x{:064x}", 1) }),
+            "eth_getLogs" => json!({ "result": [{
+                "blockNumber": "0x1",
+                "logIndex": "0x0",
+                "topics": [REGISTERED[0], format!("0x{:064x}", 111)],
+            }] }),
+            _ => json!({ "error": { "code": -32601, "message": "method not found" } }),
+        }
+    }
+
+    fn reader(urls: Vec<String>, chain: Option<u64>) -> ChainSource {
+        let rpc = Rpc::new(urls, Duration::from_secs(5), 0, None)
+            .expect("urls")
+            .bind_chain(chain);
+        ChainSource::new(
+            Arc::new(rpc),
+            vec![Contract {
+                address: SET.into(),
+                kind: Kind::Staked,
+                from_block: 0,
+            }],
+            Duration::from_secs(60),
+            0,
+            1_000,
+            1,
+            Provider::Node,
+            8,
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn the_root_reader_takes_nothing_from_an_endpoint_on_another_chain() {
+        // the record names chain 1; the only endpoint serves the same set from Sepolia
+        let (sepolia, sepolia_log) = stub_rpc(one_member_set("0xaa36a7")).await;
+        let source = reader(vec![sepolia], Some(1));
+        assert_eq!(source.refresh().await, 0, "no source reads");
+        assert_eq!(source.refresh().await, 0);
+        assert!(source.roots().is_empty(), "no root from the other chain");
+        assert!(source.advert().block.is_none());
+        assert_eq!(
+            asked(&sepolia_log),
+            ["eth_chainId"],
+            "asked for its chain once, and never for a block, a counter or a log"
+        );
+
+        // the same endpoint with no chain named reads as it always did
+        let (unbound, unbound_log) = stub_rpc(one_member_set("0xaa36a7")).await;
+        let source = reader(vec![unbound], None);
+        assert_eq!(source.refresh().await, 1);
+        assert_eq!(source.roots().len(), 1);
+        assert!(!asked(&unbound_log).contains(&"eth_chainId".to_string()));
+    }
+
+    #[tokio::test]
+    async fn the_root_reader_checks_every_endpoint_before_its_first_read() {
+        let (sepolia, sepolia_log) = stub_rpc(one_member_set("0xaa36a7")).await;
+        let (mainnet, mainnet_log) = stub_rpc(one_member_set("0x1")).await;
+        // the endpoint in use is the last one: the two before it are refused or down
+        let down = "http://127.0.0.1:1".to_string();
+        let source = reader(vec![sepolia, down, mainnet], Some(1));
+        assert_eq!(source.refresh().await, 1);
+        assert_eq!(source.refresh().await, 1);
+        assert_eq!(source.roots().len(), 1);
+        assert_eq!(source.advert().block, Some(16));
+        assert_eq!(source.advert().leaves, Some(1));
+        assert_eq!(asked(&sepolia_log), ["eth_chainId"]);
+        let mainnet_asked = asked(&mainnet_log);
+        assert_eq!(mainnet_asked[0], "eth_chainId", "{mainnet_asked:?}");
+        assert_eq!(
+            mainnet_asked
+                .iter()
+                .filter(|method| method.as_str() == "eth_chainId")
+                .count(),
+            1,
+            "{mainnet_asked:?}"
+        );
+        assert!(
+            mainnet_asked.contains(&"eth_getLogs".to_string()),
+            "{mainnet_asked:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_backup_endpoint_is_asked_for_its_chain_before_any_read_falls_to_it() {
+        // the endpoint in use is on the record's chain and never fails, so no read falls over
+        // to the two behind it; they are asked for their chain all the same, at startup
+        let (mainnet, mainnet_log) = stub_rpc(one_member_set("0x1")).await;
+        let (sepolia, sepolia_log) = stub_rpc(one_member_set("0xaa36a7")).await;
+        let (spare, spare_log) = stub_rpc(one_member_set("0x1")).await;
+        let source = reader(vec![mainnet, sepolia, spare], Some(1));
+        assert_eq!(source.refresh().await, 1);
+        assert_eq!(asked(&sepolia_log), ["eth_chainId"]);
+        assert_eq!(asked(&spare_log), ["eth_chainId"]);
+        assert_eq!(source.refresh().await, 1);
+        assert_eq!(asked(&sepolia_log), ["eth_chainId"], "asked once");
+        assert_eq!(asked(&spare_log), ["eth_chainId"], "asked once");
+        let mainnet_asked = asked(&mainnet_log);
+        assert_eq!(mainnet_asked[0], "eth_chainId", "{mainnet_asked:?}");
+        assert!(
+            mainnet_asked.contains(&"eth_getLogs".to_string()),
+            "{mainnet_asked:?}"
+        );
+    }
 
     #[test]
     fn the_ring_keeps_superseded_roots_for_the_freshness_window() {
