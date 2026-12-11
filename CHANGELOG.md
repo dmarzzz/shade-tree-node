@@ -4,6 +4,37 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### Contract assurance prep for the mainnet review: Slither, behaviour pins, gas snapshot, audit scope (#478 MN3)
+
+No contract source and no deployed bytecode changes.
+
+- Slither now runs in CI in its own workflow (`contract assurance`, not a required check), pinned to
+  slither-analyzer 0.11.4 and crytic-compile 0.3.11. `slither.config.json` also filters the generated
+  `WithdrawGroth16Verifier.sol` and compiles the deploy scripts' imports (`foundry_compile_all`), without
+  which Slither stopped with "Contract Cheats not found". The first run reported 31 findings (2 High,
+  1 Medium, 12 Low, 15 Informational, 1 Optimization); every one is classified in
+  `docs/CONTRACTS-AUDIT.md` section 6, which used to say Slither had never been run. Two are true
+  issues, neither fixed here: `GatewayRegistry.transferOwnership` accepts `address(0)` (Low) and a
+  storage array length read in a loop in `PaidAccessSet.slash` (gas only).
+- `scripts/slither-gate.mjs` fails that workflow on a High or Medium finding that is not listed in
+  `docs/audit/slither-triage.json`, and on nothing else. Source comments (`slither-disable`) are not
+  used because a comment changes the metadata hash of the pinned bytecode.
+- `test/MainnetPins.t.sol` pins two behaviours that had only been read from the source. Registration
+  number 2^20 + 1 does not revert: it takes the bond and replaces the root with the root of a tree
+  holding only the new leaf (index 2^20 is reached with `vm.store` on `nextIndex`). And a slash is
+  authorized by the secret alone, so the calldata of a slash on one deployment slashes the same
+  identity on another deployment or chain. Both tests assert today's behaviour and name the roadmap
+  decision that would change them.
+- `scripts/gas-snapshot.mjs` measures every step with real transactions on anvil (chain id 1, hard fork
+  Osaka, real Groth16 proofs) and compares with `docs/audit/gas-snapshot.json`: libraries 2,323,240
+  and 3,612,854, the four contracts 3,733,485, first registration 1,317,674, exit 1,105,193, withdraw
+  305,147, slash 954,193. `docs/ECONOMICS.md` carries the table, dated 2026-12-11, in place of the
+  lines that said the withdraw had only run on a fork and that left the libraries out. Sepolia has run
+  newer gas rules since 2026-10-06, so these are mainnet's figures and no longer Sepolia's.
+- `docs/audit/SCOPE-mainnet.md` is the skeleton of the audit scope: files and line counts, generated
+  code and why it is left out, the two upstream circuit reviews and the 4-line delta to the ceremony
+  commit, known issues, and open questions including the BN254 warning of 2026-12-06.
+
 ### Mainnet range-cap texts and an RPC endpoint probe (#478, MN2)
 
 - The `eth_getLogs` range-error matchers recognise the cap texts measured on public mainnet
