@@ -59,6 +59,13 @@
 //   --from-broadcast                           -> the same record again from forge's chain-1 file
 //   a record endpoint on chain 1 that does not hold the deploy
 //                                              -> refused, the record is not rewritten
+//   --fork --fork-out <dir> -- <command>, with the chain behind a proxy that lists every call
+//                                              -> no approval needed; the deploy and the smoke run
+//                                                 on a fork this script started; the mainnet-fork
+//                                                 record is written into <dir> and names the fork;
+//                                                 the command runs while the fork is up; the
+//                                                 source got no transaction, and nothing changed
+//                                                 under the network directory or in the manifest
 // The build goes to the temp dir (FOUNDRY_OUT, FOUNDRY_CACHE_PATH, FOUNDRY_BROADCAST), so this
 // suite does not share out/ or broadcast/ with another forge run.
 //
@@ -179,6 +186,38 @@ const startDroppingProxy = (target) => new Promise((resolve) => {
   });
   server.listen(0, "127.0.0.1", () => resolve(Object.assign(proxy, { url: `http://127.0.0.1:${server.address().port}`, close: () => { server.closeAllConnections(); server.close(); } })));
 });
+
+// A proxy in front of a chain that lists the method of every call it passes on: what a fork
+// asked of its source.
+const startCountingProxy = (target) => new Promise((resolve) => {
+  const proxy = { methods: new Map() };
+  const server = createHttpServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", async () => {
+      const body = Buffer.concat(chunks).toString();
+      let calls = [];
+      try { calls = [JSON.parse(body)].flat(); } catch { /* counted below as unparsed */ }
+      for (const call of calls.length ? calls : [{ method: "(unparsed)" }]) proxy.methods.set(call.method, (proxy.methods.get(call.method) || 0) + 1);
+      const reply = await (await fetch(target, { method: "POST", headers: { "content-type": "application/json" }, body })).text();
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(reply);
+    });
+  });
+  server.listen(0, "127.0.0.1", () => resolve(Object.assign(proxy, { url: `http://127.0.0.1:${server.address().port}`, close: () => { server.closeAllConnections(); server.close(); } })));
+});
+// What the command of a --fork-out run sees: the fork's chain id and the set's code, asked while
+// the fork is up, written beside the record.
+const FORK_PROBE = `
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const { SHADENET_FORK_DIR: dir, SHADENET_FORK_RECORD: recordPath, SHADENET_FORK_RPC_URL: url, SHADENET_FORK_CHAIN_ID: chainId } = process.env;
+const ask = async (method, params = []) => (await (await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) })).json()).result;
+const record = JSON.parse(readFileSync(recordPath, "utf8"));
+const set = record.admission.roots.staked.contract;
+writeFileSync(join(dir, "probe.json"), JSON.stringify({ dir, recordPath, url, chainId, network: record.network, reported: await ask("eth_chainId"), setCode: (await ask("eth_getCode", [set, "latest"])).length, head: await ask("eth_blockNumber") }));
+process.exit(Number(process.argv[2] || 0));
+`;
 
 let failures = 0;
 const ok = (cond, msg) => { if (cond) console.log(`  ok   ${msg}`); else { console.log(`  FAIL ${msg}`); failures++; } };
@@ -608,6 +647,60 @@ async function main() {
     cpSync(runFile, join(work, "run-sepolia.json"));
     writeFileSync(join(work, "run-sepolia.json"), JSON.stringify({ ...JSON.parse(readFileSync(runFile, "utf8")), chain: 11155111 }));
     await refused("a broadcast file from another chain", /is a chain 11155111 run; this network is on chain 1/, [...mainnet, "--from-broadcast", join(work, "run-sepolia.json"), "--record-rpc-url", RECORD_RPC]);
+
+    console.log("a fork of chain id 1 kept up for a command (--fork-out):");
+    // No approval on file from here on: a fork needs none, and nothing below may send to `url`.
+    rmSync(approvalPath);
+    const tree = (dir) => readdirSync(dir, { recursive: true }).map(String).sort().filter((name) => statSync(join(dir, name)).isFile()).map((name) => `${name}:${readFileSync(join(dir, name), "utf8")}`).join("\n");
+    const networkTree = tree(networkRoot);
+    const manifestBytes = readFileSync(manifestPath, "utf8");
+    const sourceSet = staked.contract;
+    const sourceHead = await block();
+    const sourceNonces = [await nonceOf(deployerAddress), await nonceOf(REGISTRY_CREATOR)];
+    const probePath = join(work, "fork-probe.mjs");
+    writeFileSync(probePath, FORK_PROBE);
+    const forkOut = join(work, "fork-out");
+    const source = await startCountingProxy(url);
+    try {
+      const forkArgs = ["--network", "mainnet", "--rpc-url", source.url, "--fork"];
+      await refused("--fork-out inside the network directory", /is inside the network directory[\s\S]*a fork writes nothing there/, [...forkArgs, "--fork-out", join(networkRoot, "mainnet-fork"), "--", process.execPath, probePath]);
+      await refused("--fork-out as the directory that holds the bytecode manifest", /holds the (network directory|bytecode manifest)[\s\S]*a fork writes nothing there/, [...forkArgs, "--fork-out", work, "--", process.execPath, probePath]);
+      await refused("the fork-out flags with --broadcast", /--fork-out, --fork-block and a command after -- apply to --fork only/, [...mainnet, "--broadcast", "--record-rpc-url", RECORD_RPC, "--fork-out", forkOut, "--", process.execPath, probePath]);
+      ok(source.methods.size === 0 && !existsSync(forkOut), "each of those stopped before the source was asked anything and before anything was written");
+
+      const kept = await deployAsync([...forkArgs, "--fork-out", forkOut, "--", process.execPath, probePath]);
+      const forkUrl = (/the fork stays up at (http:\/\/127\.0\.0\.1:\d+) \(chain 1\)/.exec(kept.out) || [])[1];
+      ok(kept.status === 0 && Boolean(forkUrl) && forkUrl !== url && forkUrl !== source.url && /fork rehearsal passed; nothing written under network\//.test(kept.out) && /smoke: register -> exit -> withdraw -> slash all passed/.test(kept.out) && /wrote the mainnet-fork record, contracts-deploy\.json and libraries\.json into /.test(kept.out), `with no launch approval on file the fork run deploys, passes the smoke, writes its record and keeps the fork up at a loopback URL of its own${kept.status === 0 ? "" : `\n${kept.out}`}`);
+      const forkRecord = JSON.parse(readFileSync(join(forkOut, "deployment.json"), "utf8"));
+      const forkStaked = forkRecord.admission.roots.staked;
+      ok(forkRecord.network === "mainnet-fork" && forkStaked.chainId === 1 && forkStaked.rpcUrl === forkUrl && forkStaked.rpcUrls.join() === forkUrl && forkStaked.profile === "public-stake-v1", "the record in --fork-out is mainnet-fork: chain id 1, and its only endpoint is the fork");
+      ok(JSON.stringify(forkStaked.tiers) === JSON.stringify(staked.tiers) && forkStaked.unbondingSeconds === staked.unbondingSeconds && forkStaked.slashRewardDivisor === staked.slashRewardDivisor && forkRecord.elder.gatewayRegistry.toLowerCase() === REGISTRY.toLowerCase() && forkRecord.security.decisionRef === record.security.decisionRef, "its economics, registry and security block are the ones a deploy of this network writes");
+      ok(validateClientRecord(forkRecord).ok && !preflightRecord(forkRecord, { requireLive: false }).ok && preflightRecord(forkRecord, { requireLive: false }).errors.every((error) => /^admission\.roots\.staked\.rpcUrls?$/.test(error.field)), "the client validator accepts it; the fleet preflight refuses it, for its loopback endpoint and nothing else");
+      const forkAudit = JSON.parse(readFileSync(join(forkOut, "contracts-deploy.json"), "utf8"));
+      const forkLibraries = JSON.parse(readFileSync(join(forkOut, "libraries.json"), "utf8"));
+      ok(forkAudit.network === "mainnet-fork" && forkAudit.chainId === 1 && forkAudit.fork.rpcUrl === forkUrl && forkAudit.transactions.length === 4 && !("launchApprovalSha256" in forkAudit) && forkLibraries.chainId === 1 && forkLibraries.libraries.PoseidonT2 === pair.PoseidonT2 && forkLibraries.libraries.PoseidonT3 === pair.PoseidonT3, "the audit file and the fork's library addresses are beside it; no approval hash, because none was read");
+      const probe = JSON.parse(readFileSync(join(forkOut, "probe.json"), "utf8"));
+      ok(probe.dir === forkOut && probe.recordPath === join(forkOut, "deployment.json") && probe.url === forkUrl && probe.chainId === "1" && probe.network === "mainnet-fork", "the command was given the directory, the record, the fork's URL and its chain id");
+      ok(probe.reported === "0x1" && probe.setCode > 2 && Number(BigInt(probe.head)) > sourceHead, "while the command ran the fork answered with chain id 1 and held the record's set");
+      ok(forkStaked.contract.toLowerCase() !== sourceSet.toLowerCase() && (await rpc(url, "eth_getCode", [forkStaked.contract, "latest"])) === "0x", "that set exists on the fork only: the source chain has no code at its address");
+      const asked = [...source.methods.keys()].sort();
+      ok(asked.length > 0 && !asked.some((method) => /^eth_send|^eth_sign|^personal_|^anvil_|^evm_|^debug_|^miner_|unparsed/.test(method)), `the source was read and never written to: no transaction, signature, or node control call reached it (it was asked ${asked.join(", ")})`);
+      ok((await block()) === sourceHead && (await nonceOf(deployerAddress)) === sourceNonces[0] && (await nonceOf(REGISTRY_CREATOR)) === sourceNonces[1], "the source chain has the same head and the same account nonces as before");
+      ok(tree(networkRoot) === networkTree && readFileSync(manifestPath, "utf8") === manifestBytes && !existsSync(approvalPath), "nothing changed under the network directory, the manifest is byte for byte the same, and no approval file exists");
+      const stillUp = await rpc(forkUrl, "eth_chainId").then(() => true, () => false);
+      ok(!stillUp, "the fork was stopped when the command ended");
+
+      // The command's exit code is the run's. (--fork-block is not exercised here: Anvil reads
+      // a named block of a chain id 1 source as mainnet history, and this source's block numbers
+      // are a few dozen, which is before the opcodes the contracts use. The fork lifecycle run
+      // against a real mainnet endpoint pins a block every time.)
+      rmSync(forkOut, { recursive: true, force: true });
+      const failing = await deployAsync([...forkArgs, "--fork-out", forkOut, "--", process.execPath, probePath, "7"]);
+      ok(failing.status === 7 && /the command ended \(exit 7\); stopping the fork/.test(failing.out) && existsSync(join(forkOut, "probe.json")), `a command that exits 7 makes the run exit 7 (status ${failing.status})${failing.status === 7 ? "" : `\n${failing.out}`}`);
+      ok(![...source.methods.keys()].some((method) => /^eth_send/.test(method)) && (await block()) === sourceHead && tree(networkRoot) === networkTree, "again nothing was sent to the source and nothing was written under the network directory");
+    } finally {
+      source.close();
+    }
 
     ok(readFileSync(join(ROOT, "deploy/v4/public-stake-v1-bytecode.json"), "utf8") === committedManifest && spawnSync("git", ["status", "--porcelain", "network", "deploy"], { cwd: ROOT, encoding: "utf8" }).stdout === networkBefore, "nothing under network/ or deploy/ in the repository was written");
   } finally {
