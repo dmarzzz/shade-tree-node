@@ -21,10 +21,22 @@ export const STAKE_PROFILE_CHAINS = freeze({
   "public-stake-v1": [11155111, 1],
 });
 
-// Chains where a network may be marked as a rehearsal (economics.json "rehearsal": true), which
-// lets it broadcast from placeholder economics. Testnets only: on a chain where the bond has a
-// price, every broadcast passes the production gate whatever the file says about itself.
-export const REHEARSAL_CHAINS = Object.freeze([11155111]);
+// One row per chain a profile may live on: what the chain is, apart from being allowed.
+// `realValue` says whether ETH there has a price. It decides two things in the deploy script:
+//   - a rehearsal network (economics.json "rehearsal": true, which lets it broadcast from
+//     placeholder economics) may only sit on a chain where realValue is false;
+//   - on a chain where it is true, a broadcast also needs the network's recorded launch approval
+//     (network/<net>/launch-approval.json): final economics and ceremony keys say the numbers and
+//     the keys are decided, not that anyone decided to spend real ETH.
+// A chain with no row, or a row that does not say `realValue: false`, counts as real value.
+export const STAKE_CHAINS = freeze({
+  11155111: { name: "Sepolia", realValue: false },
+  1: { name: "Ethereum mainnet", realValue: true },
+});
+
+// Chains where a network may be marked as a rehearsal. Testnets only: on a chain where the bond
+// has a price, every broadcast passes the production gate whatever the file says about itself.
+export const REHEARSAL_CHAINS = Object.freeze(Object.keys(STAKE_CHAINS).map(Number).filter((chainId) => STAKE_CHAINS[chainId].realValue === false));
 
 const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -47,6 +59,13 @@ export function stakeProfileAllowsChain(profile, chainId) {
 
 export function isRehearsalChain(chainId) {
   return Number.isSafeInteger(chainId) && REHEARSAL_CHAINS.includes(chainId);
+}
+
+// Whether a broadcast on this chain spends something with a price. Closed by default: only a
+// chain whose row says `realValue: false` is not one, so a chain added to the allowlist without
+// a row, or a chain id of the wrong type, is treated as real value.
+export function isRealValueChain(chainId) {
+  return !(Number.isSafeInteger(chainId) && own(STAKE_CHAINS, String(chainId)) && STAKE_CHAINS[String(chainId)].realValue === false);
 }
 
 // A chain id typed by a person (--chain-id) or used as a JSON object key (the manifest's

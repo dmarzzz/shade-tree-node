@@ -14,8 +14,8 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  REHEARSAL_CHAINS, STAKE_PROFILE_CHAINS, defaultLibraryChain, forgeLibraryArgs, isRehearsalChain, libraryAddressProblems,
-  libraryAddressesFor, manifestText, parseChainId, stakeProfileAllowsChain, stakeProfileChains, withLibraryAddresses,
+  REHEARSAL_CHAINS, STAKE_CHAINS, STAKE_PROFILE_CHAINS, defaultLibraryChain, forgeLibraryArgs, isRealValueChain, isRehearsalChain,
+  libraryAddressProblems, libraryAddressesFor, manifestText, parseChainId, stakeProfileAllowsChain, stakeProfileChains, withLibraryAddresses,
 } from "./stake-profiles.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -44,6 +44,18 @@ ok(Object.isFrozen(STAKE_PROFILE_CHAINS) && Object.isFrozen(STAKE_PROFILE_CHAINS
 console.log("rehearsal chains:");
 ok(isRehearsalChain(11155111) && !isRehearsalChain(1) && !isRehearsalChain("11155111") && !isRehearsalChain(31337), "a rehearsal network may sit on Sepolia, never on mainnet");
 ok(REHEARSAL_CHAINS.every((chainId) => stakeProfileAllowsChain(P, chainId)) && Object.isFrozen(REHEARSAL_CHAINS), "every rehearsal chain is an allowed chain");
+
+// Real value is a property of the chain's row. The deploy script asks for a recorded launch
+// approval on such a chain, so a chain is real value unless its row says otherwise.
+console.log("real-value chains:");
+ok(Object.values(STAKE_PROFILE_CHAINS).flat().every((chainId) => Object.hasOwn(STAKE_CHAINS, String(chainId)) && typeof STAKE_CHAINS[chainId].realValue === "boolean" && typeof STAKE_CHAINS[chainId].name === "string"), "every allowed chain has a row that says what it is");
+ok(isRealValueChain(1) && STAKE_CHAINS[1].realValue === true, "Ethereum mainnet is a real-value chain");
+ok(!isRealValueChain(11155111) && STAKE_CHAINS[11155111].realValue === false, "Sepolia is not");
+for (const value of [0, 5, 17000, 31337, 8453, "11155111", "1", 11155111n, null, undefined, NaN, 1.5, [11155111], {}]) {
+  ok(isRealValueChain(value), `a chain with no row, or an id of the wrong type, counts as real value (${typeof value} ${String(value)})`);
+}
+ok(Object.values(STAKE_PROFILE_CHAINS).flat().every((chainId) => isRealValueChain(chainId) !== isRehearsalChain(chainId)) && REHEARSAL_CHAINS.join(",") === "11155111", "a rehearsal may sit exactly on the allowed chains that are not real value");
+ok(Object.isFrozen(STAKE_CHAINS) && Object.isFrozen(STAKE_CHAINS[1]) && throws(() => { "use strict"; STAKE_CHAINS[1].realValue = false; }), "a row cannot be changed at run time");
 // The production gate in scripts/deploy-contracts.mjs exempts a network by the "rehearsal" field
 // of its economics.json and by nothing else: the name "sepolia" no longer gates anything by
 // itself. So which committed networks carry the field is part of the gate. Marking another
