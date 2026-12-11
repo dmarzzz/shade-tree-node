@@ -34,6 +34,7 @@ import { readFileSync, existsSync, readdirSync } from "node:fs";
 import { dirname, join, resolve, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isOnion, isEd25519PubHex, isEthAddress, isUrl } from "./config.mjs";
+import { stakeProfileAllowsChain, stakeProfileChains } from "./stake-profiles.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const NETWORK_ROOT = join(HERE, "../../..", "network");
@@ -122,7 +123,8 @@ function validateStakedRoot(root, bad, rate) {
     // Economics (tier bonds, unbonding, slash split) come from network/<net>/economics.json and
     // are read back from the chain at deploy; the record pins their shape, not their values.
     const limits = Array.isArray(root.tiers) ? root.tiers.map((tier) => tier?.limit) : [];
-    if (root.chainId !== 11155111) bad("admission.roots.staked.chainId", "public-stake-v1 is Sepolia-only (11155111)");
+    // The chains a profile may live on are one shared table (stake-profiles.mjs), not a literal here.
+    if (!stakeProfileAllowsChain(root.profile, root.chainId)) bad("admission.roots.staked.chainId", `public-stake-v1 allows only chain ids ${stakeProfileChains(root.profile).join(", ")}`);
     if (!isTxHash(root.deployTx)) bad("admission.roots.staked.deployTx", "public-stake-v1 requires its deploy transaction");
     if (!isEthAddress(root.hasher)) bad("admission.roots.staked.hasher", "public-stake-v1 requires the deployed hasher");
     if (!isEthAddress(root.withdrawVerifier)) bad("admission.roots.staked.withdrawVerifier", "public-stake-v1 requires the real exit verifier");

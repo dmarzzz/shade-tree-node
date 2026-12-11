@@ -24,6 +24,14 @@ const preflightAt = TASKS.indexOf("Run the fail-closed v4 record preflight");
 const aptAt = TASKS.indexOf("Install controller prerequisites and host firewall");
 ok(preflightAt >= 0 && aptAt > preflightAt, "live record validation runs before the first remote package mutation");
 ok(/preflight\.mjs[\s\S]*--repo-root[\s\S]*--quiet/.test(TASKS), "controller verifies artifact bytes as part of deploy preflight");
+// The chain a public-stake-v1 record may name is decided in one place (packages/node/lib/stake-profiles.mjs,
+// read by preflight.mjs). The role runs that preflight against the runtime RPC before the first
+// mutation and asserts no chain id of its own, so the list cannot drift between the two.
+const chainTask = /- name: Verify public profile and the exact runtime RPC against the record's chain before mutation\n([\s\S]*?)\n\n/.exec(TASKS)?.[1] ?? "";
+ok(/preflight\.mjs/.test(chainTask) && /--require-stake-profile\n\s+- public-stake-v1/.test(chainTask) && /--rpc-url\n\s+- "\{\{ shade_tree_rpc_url \}\}"/.test(chainTask) && /when: shade_tree_public_stake_profile \| bool/.test(chainTask) && !/ignore_errors|failed_when/.test(chainTask),
+  "a public-stake-v1 rollout runs the preflight chain check through the exact runtime RPC, and its failure stops the play");
+ok(TASKS.indexOf("against the record's chain before mutation") < TASKS.indexOf("Require the exact public-stake-v1 policy and fleet tally") && !/chainId[^\n]*==\s*\d/.test(TASKS) && !/11155111/.test(TASKS),
+  "the role compares the record's chain id with no literal: the preflight owns the allowlist");
 ok(/services\.node/.test(TASKS) && /version: "\{\{ shade_tree_service_pin\.commit \}\}"/.test(TASKS), "checkout uses the record's full immutable service commit");
 ok(!/version:\s*(main|master|HEAD)\b/.test(TASKS + DEFAULTS), "role has no floating git ref fallback");
 

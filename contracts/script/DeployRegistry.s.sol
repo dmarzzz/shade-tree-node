@@ -57,12 +57,16 @@ import {WithdrawVerifier} from "../WithdrawVerifier.sol";
 ///                          The default tier 8 always costs SHADE_TREE_BOND_WEI.
 ///   SHADE_TREE_SLASH_REWARD_DIVISOR bounty = floor(bond / this), the rest burns (10 => 90/10);
 ///                          bounded on chain to [2, 1000]
-///   SHADE_TREE_PUBLIC_STAKE_PROFILE 1 = the public Sepolia profile: Sepolia only, the live
+///   SHADE_TREE_PUBLIC_STAKE_PROFILE 1 = the public-stake-v1 profile: only on a chain of its
+///                          allowlist (_publicStakeChainAllowed) that also equals
+///                          SHADE_TREE_EXPECTED_CHAIN_ID, the live
 ///                          GatewayRegistry reused, the in-repo hasher and REAL Groth16 exit
 ///                          verifier, the 3720-second F+E+C floor (60 s freshness + 60 s epoch +
 ///                          3600 s slash confirmation). Tier bonds, unbonding and the slash split
 ///                          are NOT pinned here: they come from network/<net>/economics.json via
 ///                          scripts/deploy-contracts.mjs, which also reads every value back.
+///   SHADE_TREE_EXPECTED_CHAIN_ID the chain this run is for (required with the public profile;
+///                          scripts/deploy-contracts.mjs sets it from the network's economics)
 ///   SHADE_TREE_DEPLOYER_KEY      broadcast key (hex), read from env so it never sits in argv;
 ///                          unset => forge's own --sender / keystore handling
 ///   SHADE_TREE_RPC_URL           endpoint, recorded into the JSON      ("http://127.0.0.1:8545")
@@ -86,7 +90,15 @@ contract DeployRegistry is Cheats {
         bool deployStaked = vm.envOr("SHADE_TREE_DEPLOY_STAKED", uint256(1)) != 0;
         bool deployRegistry = vm.envOr("SHADE_TREE_DEPLOY_REGISTRY", uint256(1)) != 0;
         if (publicStakeProfile) {
-            require(block.chainid == 11155111, "public stake profile is Sepolia-only");
+            // Two checks, both before startBroadcast(). The allowlist stops a deploy to a chain
+            // nobody reviewed. The expected id stops a deploy to the WRONG allowed chain: the
+            // wrapper passes the network's own chain id, so a mainnet RPC cannot take a Sepolia
+            // network's deploy (or the reverse) because the URL was mistyped.
+            require(_publicStakeChainAllowed(block.chainid), "public stake profile: chain id is not on the allowlist");
+            require(
+                vm.envOr("SHADE_TREE_EXPECTED_CHAIN_ID", uint256(0)) == block.chainid,
+                "public stake profile: SHADE_TREE_EXPECTED_CHAIN_ID must equal the RPC chain id"
+            );
             require(deployStaked, "public stake profile requires SHADE_TREE_DEPLOY_STAKED=1");
             require(!deployRegistry, "public stake profile reuses the live GatewayRegistry");
             require(minUnbonding == 3720, "public stake profile pins F+E+C minimum to 3720 seconds");
@@ -135,6 +147,13 @@ contract DeployRegistry is Cheats {
         }
 
         _writeDeployment(gatewayRegistry, stakedReputationSet, commitmentHasher, withdrawVerifier, publicStakeProfile);
+    }
+
+    /// The chains public-stake-v1 may be deployed on: Sepolia and Ethereum mainnet. This is the
+    /// Solidity copy of STAKE_PROFILE_CHAINS in packages/node/lib/stake-profiles.mjs (a script
+    /// cannot import it); packages/node/lib/stake-profiles.selftest.mjs fails if the two differ.
+    function _publicStakeChainAllowed(uint256 id) internal pure returns (bool) {
+        return id == 11155111 || id == 1;
     }
 
     /// Deploy the member admission set: hasher + exit-auth verifier (pre-deployed addresses

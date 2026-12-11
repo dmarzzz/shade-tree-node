@@ -51,7 +51,47 @@ next endpoint on a transport failure, and `deploy/v4/preflight.mjs` checks each 
 Put a full-history endpoint first: during the M7 rehearsal a pooled public RPC answered
 `eth_getLogs`, a deploy receipt and archive reads with nothing, and every client that trusted
 it built a wrong member tree. `scripts/deploy-contracts.mjs` writes the list from
-`SHADE_TREE_RPC_URL` / `--rpc-url` (comma-separated; default ethpandaops then publicnode).
+`--record-rpc-url` (comma-separated). On Sepolia it defaults to the deploy RPC
+(`SHADE_TREE_RPC_URL` / `--rpc-url`; default ethpandaops then tenderly); on any other chain a
+real deploy must name the record's endpoints, because the deploy RPC may be the operator's own
+node or a provider URL with a key in it. The script asks every endpoint on the list for its
+chain id before it sends anything, and reads the deployed set back through each one before it
+writes the record, so an endpoint on another chain, a dead one or one that does not show the
+deploy never reaches the record.
+
+### Which chain (`economics.json` `chainId`, `admission.roots.staked.chainId`)
+
+A network is on one chain. `network/<name>/economics.json` names it (`chainId`), the deploy
+script takes every chain-dependent step from that value, and the record it writes carries it in
+`admission.roots.staked.chainId`. A `public-stake-v1` record is valid only on a chain the profile
+allows: Sepolia (11155111) or Ethereum mainnet (1), one table in
+`packages/node/lib/stake-profiles.mjs`. The deploy preflight also requires the RPC to report
+exactly the record's chain.
+
+`network/mainnet/` holds only a placeholder `economics.json` (`status: "placeholder"`, the Sepolia
+numbers, no decision behind them). There is no mainnet record and nothing is deployed there; the
+deploy script refuses to broadcast from a placeholder.
+
+### Launch approval (`launch-approval.json`)
+
+On a chain where ETH has a price (Ethereum mainnet; the `realValue` field of the chain's row in
+`packages/node/lib/stake-profiles.mjs`) final economics and ceremony keys are not enough to
+broadcast. The deploy script also needs `network/<name>/launch-approval.json`, written by the
+owner: `schemaVersion` 1, `network`, `chainId` (the chain being deployed to), `status`
+`"approved"`, a non-empty `decisionRef` (who approved what, and where that is recorded) and
+`covers`, the stages it approves: `"libraries"`, `"contracts"` or both. A missing file, another
+network or chain, any other status, an empty `decisionRef` or a stage that is not covered stops
+the run before any RPC call, and the message says which. No such file is committed for
+`mainnet`. Sepolia networks need none, and neither does a `--fork` rehearsal. See
+[`docs/ONCHAIN-DEPLOY.md`](../docs/ONCHAIN-DEPLOY.md).
+
+`libraries-checkpoint.json` appears in a network directory only while a library deploy
+(`--deploy-libraries --broadcast`) is unfinished. It holds each creation as it was signed (hash
+and signed bytes, written before the transaction is submitted) and then as it was confirmed. The
+next run of the same command settles every entry against the chain, submits saved bytes again
+only when the chain never got them, and removes the file once the pair is pinned. It is written
+owner-only (mode 0600) and refused if group or others can read it, it is not edited by hand, and
+it is not a record and is not meant to be committed.
 
 Local anvil deploys write `contracts/deployed.local.json` (gitignored) instead — only
 real networks get a committed `network/<name>/` record.

@@ -10,23 +10,185 @@ contract/runtime record for other fleets rather than silently reviving the histo
 ## ShadeNet: deploy from `economics.json` (current)
 
 The ShadeNet staking contracts are deployed by one wrapper,
-[`scripts/deploy-contracts.mjs`](../scripts/deploy-contracts.mjs), from one input per network:
-`network/<network>/economics.json` (tiers and bonds, default tier, unbonding, slash split,
-session tickets). The wrapper validates that file, checks that the pinned
-Poseidon libraries exist on the chain, runs `DeployRegistry.s.sol` with the key in the
-environment (never argv), reads every constructor value, getter and runtime bytecode back
-through the preflight on-chain gate, and writes `network/<network>/deployment.json` plus an
-audit trail in `contracts-deploy.json` (commit, economics and artifact-lock hashes, every
-CREATE transaction).
+[`scripts/deploy-contracts.mjs`](../scripts/deploy-contracts.mjs), on any chain the
+`public-stake-v1` profile allows. The allowlist is one table,
+[`packages/node/lib/stake-profiles.mjs`](../packages/node/lib/stake-profiles.mjs): Sepolia
+(11155111) and Ethereum mainnet (1). The record validator, the controller preflight, the wrapper
+and the bytecode manifest check read it, and `DeployRegistry.s.sol` carries a Solidity copy that a
+selftest holds equal. Nothing in the wrapper is specific to one chain, and nothing is taken from
+another network's files. Each network supplies its own inputs:
 
-| Network | Economics | Proving keys | Broadcast allowed |
+| Input | Where | What it decides |
+|---|---|---|
+| Economics | `network/<network>/economics.json` | tiers and bonds, default tier, unbonding, slash split, session tickets, and `chainId`: the chain the network is on |
+| Rehearsal marker | `"rehearsal": true` in the same file | exempts the network from the production gate (below); honoured on testnets only |
+| Launch approval | `network/<network>/launch-approval.json` | on a chain where ETH has a price (Ethereum mainnet), which stages may broadcast (below). Not needed on Sepolia or for a `--fork` run |
+| Record template | `network/<network>/deployment.json` if it exists, else `--record-template <file>` | everything in the record that is not the staked root: protocol, rate policy, services, Elder, artifacts, and the network's own `security` block and `admission.operatorAuthorization` |
+| GatewayRegistry | the template's `elder.gatewayRegistry`, or `--gateway-registry` | the registry the record points Elders at; it is reused, never deployed here, must have code on the network's chain and, when the template's `elder.admission` is `stake`, must answer `isStaked(address)` with a bool |
+| Deploy RPC | `--rpc-url` or `SHADE_TREE_RPC_URL` | where transactions go, and the fork source. Only Sepolia has a public default |
+| Record RPC | `--record-rpc-url` | the public endpoints written into the record. On Sepolia it defaults to the deploy RPC; on any other chain a real deploy must name it. Every endpoint is asked for its chain id before anything is sent, and the deployed set is read back through each one before the record is written |
+
+The wrapper validates the economics, resolves the chain (`chainId` in the file, or `--chain-id`
+when the file names none; both must agree and be on the allowlist), and refuses an RPC whose
+`eth_chainId` is any other chain. It builds the record it would write with stand-in addresses and
+runs both record validators on it before a transaction is sent, so a record that cannot be
+committed (an `http://127.0.0.1` deploy RPC as the record's RPC, a URL with credentials) stops the
+run before the spend, not after it. It asks every endpoint the record will carry for
+`eth_chainId` and stops, still before the spend, when one reports another chain or does not
+answer; the refusal names the endpoint by its place in the list and its origin, never by a path
+or query. It checks that the registry has code. When the template's `elder.admission` is
+`stake` it also makes the Elder's own read, `eth_call isStaked(address)` about a fixed probe
+address through the deploy RPC, and requires one 32-byte word that is 0 or 1: a revert, no data
+or any other shape is a refusal that names the address and the call, because a record pointing
+at some other contract would leave the Elder unable to admit anyone. With `admission: "open"`
+the Elder never reads the registry and only the code check applies. This checks the interface,
+not the identity: no committed file pins a GatewayRegistry runtime (its bond and unbonding are
+immutables, so two registries differ in code). It checks that the pinned
+Poseidon libraries match the manifest's hashes on that chain, runs `DeployRegistry.s.sol` with
+the key in the environment (never argv) and the chain id it expects
+(`SHADE_TREE_EXPECTED_CHAIN_ID`), reads every constructor value, getter and runtime bytecode back
+through the preflight on-chain gate, and writes `network/<network>/deployment.json` plus an audit
+trail in `contracts-deploy.json` (chain id, commit, economics and artifact-lock hashes, every
+CREATE transaction). The read-back runs through the deploy RPC and then through each of the
+record's endpoints (the first with the deploy history, a fallback for current state, as
+`deploy/v4/preflight.mjs` reads a record). An endpoint that does not show the deploy is asked
+again for up to 15 seconds; if it still disagrees no record is written and the run says how to
+record the deploy with `--from-broadcast` once the endpoint list is right.
+
+**The production gate.** Every `--broadcast` and `--from-broadcast` needs final economics (H2)
+and ceremony keys (H3). The gate reads a field, never the network's name: the only exemption is
+a network whose `economics.json` says `"rehearsal": true` on a chain that allows rehearsals
+(Sepolia). A `--fork` run sends nothing real and is never gated.
+
+| Network | Chain | Marked rehearsal | Broadcast allowed |
 |---|---|---|---|
-| `sepolia-staging` | placeholder (small bonds) | dev setup | yes |
-| `sepolia` (production) | `status: "final"` only (H2) | ceremony keys only (H3) | yes, after both gates |
+| `sepolia-staging` | 11155111 | yes | yes, with placeholder economics and dev keys |
+| `sepolia` (production) | 11155111 | no | after `status: "final"` (H2) and ceremony keys (H3) |
+| `mainnet` | 1 | no (and the marker would not be honoured on chain 1) | no: `network/mainnet/economics.json` is a placeholder that copies the Sepolia numbers until the mainnet economics are decided (#478), and there is no launch approval |
+
+**The launch approval.** Final economics and ceremony keys say the numbers and the keys are
+decided. They do not say anyone decided to spend real ETH, and the committed artifact lock
+already records a complete ceremony, so on their own they would open both stages on mainnet the
+day its bond became final. On a chain where ETH has a price (a property of the chain's row in
+`packages/node/lib/stake-profiles.mjs`: `realValue`, true for Ethereum mainnet, false for
+Sepolia; a chain with no row counts as real value) every `--broadcast` and `--from-broadcast`
+also needs the owner's decision as a file in the network directory:
+
+```json
+{
+  "schemaVersion": 1,
+  "network": "mainnet",
+  "chainId": 1,
+  "status": "approved",
+  "decisionRef": "who approved what, and where that is recorded",
+  "covers": ["libraries"]
+}
+```
+
+`covers` lists the stages the file approves: `libraries` (`--deploy-libraries --broadcast`) and
+`contracts` (`--broadcast`, and `--from-broadcast`, which records one). The libraries can be
+approved on their own and the contracts added later. The run refuses, before it asks the RPC
+anything, and says which of these it found: no file, a file that is not JSON, another `network`,
+a `chainId` that is not the chain being deployed to, a `status` other than `approved`, an empty
+`decisionRef`, or a stage `covers` does not list. Where the gate passes, the run prints the
+`decisionRef`, records the file's SHA-256 in the audit file (`launchApprovalSha256`), and prints
+the status of the ceremony's independent verifier statement from
+`testdata/zk-artifacts.lock.json`, so the operator sees `pending` while it still is. That status
+is shown and not enforced: how much outside verification a launch waits for is the owner's
+decision (#478). No approval file is committed for `mainnet`. Sepolia networks need none and
+their flow is unchanged; a `--fork` rehearsal on any chain needs none.
+
+**The Poseidon libraries, once per chain.** The four contracts link `PoseidonT2` and
+`PoseidonT3`. `deploy/v4/public-stake-v1-bytecode.json` pins where they are on each chain
+(`libraryAddresses`, keyed by chain id; the contract and library hashes are the same on every
+chain because link references are zeroed before hashing). A chain with no pinned pair gets one
+first:
 
 ```sh
-# Rehearse on an anvil fork of Sepolia: deploy, read back, then register -> exit -> 24 h -> withdraw
-# -> slash with real Groth16 proofs. Writes nothing under network/.
+# Rehearse on a fork of the network's chain: creates both, checks their runtime against the
+# manifest, prints the gas. Writes nothing.
+node scripts/deploy-contracts.mjs --network <network> --deploy-libraries --fork --rpc-url <url>
+# For real: writes the pair into the manifest under the chain id and writes
+# network/<network>/libraries-deploy.json (deployer, transactions, gas). Commit both, then
+# deploy the contracts.
+node scripts/deploy-contracts.mjs --network <network> --deploy-libraries --broadcast --rpc-url <url>
+```
+
+The two creations are separate transactions, and the pair is pinned only when both are in. A
+node can also take a transaction while its answer is lost on the way back. So the script signs
+each creation itself, with the nonce, gas limit, fees and chain id fixed, and writes its hash
+and signed bytes to `network/<network>/libraries-checkpoint.json` before it submits anything
+(`eth_sendRawTransaction` of exactly those bytes). The entry is completed with the address and
+block when the receipt is in. There is no moment at which a creation may exist that the file
+does not name.
+
+If the run stops anywhere (a kill, a closed terminal, a dropped connection, an RPC error), run
+the same command again. Before it signs anything it settles every entry against the chain:
+
+| Entry | What the chain says | What the run does |
+|---|---|---|
+| confirmed | receipt, address, block and code hash match | adopts it |
+| confirmed | anything else | refuses; nothing is sent |
+| signed | mined and successful, code matches the manifest's hash | adopts it |
+| signed | mined and failed | refuses and names the hash |
+| signed | no receipt, the node knows the transaction | waits for it |
+| signed | no receipt, the nonce is unused, nothing else is pending on it | submits the same saved bytes again and waits; the hash is the same, so it cannot pay twice |
+| signed | no receipt, the nonce was used by another transaction | refuses: the saved transaction can never be mined |
+
+Before it submits saved bytes again, or waits for a pending transaction, the run saves the
+checkpoint again itself: the entry it read was written by another run, which may have stopped
+because the file could not be made durable. If that save fails nothing is submitted. No
+`eth_sendRawTransaction` leaves the process unless the same process has, in that run, written
+and synced the entry for exactly those bytes.
+
+It then signs only the libraries that have no entry. It never signs a second creation for a
+library that has an entry, and it never raises the fees of a saved transaction. If one is stuck
+on its fee, replacing it is the operator's decision: send your own transaction from the deployer
+with that nonce; the next run reports the nonce as used and says how to go on. A wait gives up
+after ten minutes and the next run goes on waiting.
+
+The checkpoint holds the signed transactions. Once broadcast they are public, but before
+submission a signed creation is a spend authorization that anyone holding the file could submit.
+So the file is written owner-only (mode 0600), and a checkpoint that group or others can read or
+write is refused until it is `chmod 600` again. Do not edit it by hand: every entry is held to
+its own signed bytes (hash, signer, nonce, chain id) and to the chain, and an edit is a refusal.
+The one exception is the one a refusal itself names, removing a signed entry whose nonce another
+transaction has used. Do not delete the file to get past a refusal either: without it the next
+run creates both libraries again.
+
+Every file this stage writes (checkpoint, audit file, manifest) goes to a temp file beside it,
+is fsynced and renamed into place, and the directory is fsynced; an error at any of those steps
+stops the run, and before a submission it means the submission is not made. The stage finishes
+in this order: `libraries-deploy.json`, then the pair in the manifest, then the checkpoint's
+removal. A run that stops after the audit file pins the manifest on the next run and keeps the
+audit file. A run that stops after the pin leaves a checkpoint beside a pinned pair; the next
+run checks that the checkpoint agrees with the pair on chain and removes it. With the pair
+pinned and no checkpoint there is nothing to deploy, and the command says so. A `--fork` run
+reads a checkpoint the same way and writes nothing.
+
+The four contracts do not have this protection. They are sent by `forge script --broadcast
+--slow`, which writes its broadcast file before the first submission with each transaction's
+nonce and predicted address but no hash: forge signs at submission and records the hash only
+when the node answers. If the node takes a creation and the answer is lost, forge stops, the
+file names no hash for it, `--from-broadcast` refuses that file ("has no successful receipt in
+the broadcast file"), and running `--broadcast` again starts a new forge run that creates all
+four again at the next nonces, so the creation whose answer was lost is paid for twice and left
+unused (seen with forge 1.3.2 on a local chain, with the answer to the first of the four
+dropped). Before running `--broadcast` again after a failed contract stage, compare the
+deployer's nonce with the nonces in `broadcast/DeployRegistry.s.sol/<chain id>/run-latest.json`
+to see which creations the chain already holds.
+
+The library broadcast starts only when the deployer can pay for all six creations (the two
+libraries, then the four contracts) at four times the current gas price. Measured on a chain id 1
+Anvil on 2026-12-11: PoseidonT2 2,323,240 gas, PoseidonT3 3,612,854, the four contracts
+3,733,497, all six 9,669,591. The budget is 8,000,000 for the libraries (their 1.3x gas limits,
+or the node's own estimate when that is higher) plus 5,000,000 for the contracts. A `--fork`
+rehearsal of the contracts on a chain with no pinned pair creates the libraries on the fork
+first, so it exercises all six creations.
+
+```sh
+# Rehearse on an anvil fork of the network's chain: deploy, read back, then register -> exit ->
+# 24 h -> withdraw -> slash with real Groth16 proofs. Writes nothing under network/.
 node scripts/deploy-contracts.mjs --network sepolia-staging --fork
 node scripts/deploy-contracts.mjs --network sepolia --fork
 
@@ -41,6 +203,29 @@ scripts/staging-up.sh
 # Smoke the real deploy. It stops after the exit; rerun with --resume after unbonding.
 SHADE_TREE_SMOKE_KEY=... node scripts/smoke-staking.mjs --rpc-url <url> --contract <set>
 ```
+
+A network on another chain runs the same commands with its own inputs. For a chain with no public
+default RPC and a network with no record yet, that is:
+
+```sh
+node scripts/deploy-contracts.mjs --network <network> --broadcast --verify \
+  --rpc-url <your node or provider> --record-rpc-url <public https endpoint>[,<fallback>] \
+  --record-template <pending record for this network>
+```
+
+A chain that has no GatewayRegistry yet cannot be rehearsed with some other contract in that
+field: the registry check refuses it. Start your own fork (`anvil --fork-url <url>`), create a
+GatewayRegistry on it (`forge create contracts/GatewayRegistry.sol:GatewayRegistry` with an Anvil
+key), and run the rehearsal against that: `--fork --rpc-url http://127.0.0.1:8545
+--gateway-registry <the address> --record-rpc-url <public https endpoint>`. Whether a mainnet
+network gets a registry of its own is not decided (#478).
+
+`scripts/deploy-contracts.anvil.selftest.mjs` runs this whole path, libraries included, on an
+Anvil started with `--chain-id 1` (no fork), with a network called `mainnet` in a temp directory:
+the launch approval for each stage, library runs stopped before a submission, after a lost
+answer, between the two creations and between the audit file and the pin, each finished from the
+checkpoint, and a real GatewayRegistry in the record. It needs `anvil` and `forge` and
+sends nothing to a live chain.
 
 The launch (M8) reruns exactly these commands against `sepolia` after H2 sets
 `network/sepolia/economics.json` to `final` and H3's adoption PR lands the ceremony keys; the
@@ -97,6 +282,8 @@ or any L2 by changing only `--rpc-url` and the env.
 | `SHADE_TREE_WITHDRAW_VERIFIER` | `0` (⇒ deploy) | pre-deployed `IWithdrawVerifier` address (must take `(commitment, limit, context, proof)`). |
 | `SHADE_TREE_DEPLOY_REAL_VERIFIER` | `0` | `1` = deploy the REAL Groth16 `WithdrawVerifier` when `SHADE_TREE_WITHDRAW_VERIFIER` is unset (else the Mock). |
 | `SHADE_TREE_COMMITMENT_HASHER` | `0` (⇒ deploy `RateCommitmentHasher`) | pre-deployed `ICommitmentHasher` address (must implement the TIERED `commitmentOf(secret, limit)`; the rln-v3 hasher `0x08F9a754…ae6D` pins K=8 and cannot be reused). |
+| `SHADE_TREE_PUBLIC_STAKE_PROFILE` | `0` | `1` = the `public-stake-v1` profile: only on a chain of its allowlist (Sepolia, Ethereum mainnet) that also equals `SHADE_TREE_EXPECTED_CHAIN_ID`, the live registry reused, the in-repo hasher and real Groth16 exit verifier, the 3720-second `F+E+C` floor. `scripts/deploy-contracts.mjs` sets it. |
+| `SHADE_TREE_EXPECTED_CHAIN_ID` | `0` (⇒ the public profile refuses) | the chain this run is for. Under the public profile the script reverts before `startBroadcast()` unless `block.chainid` equals it, so an RPC on the wrong allowed chain cannot take the deploy. `scripts/deploy-contracts.mjs` sets it from the network's economics. |
 | `SHADE_TREE_RPC_URL` | `http://127.0.0.1:8545` | endpoint; also recorded into the output JSON. |
 | `SHADE_TREE_DEPLOY_OUT` | `contracts/deployed.local.json` | JSON output path. Point at a scratch file for simulation; leave default for the real deploy so the gateway/lib pick the addresses up. |
 

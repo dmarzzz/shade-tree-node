@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "network": "mainnet",
+  "chainId": 1,
+  "status": "placeholder",
+  "decisionRef": "PLACEHOLDER, NOT A DECISION. Nobody has set the mainnet bond, tiers, unbonding period or slash split (issue #478, MN0, decision 1). Every number below is copied from network/sepolia/economics.json so the deploy tooling has a file to rehearse against on a fork. scripts/deploy-contracts.mjs refuses to broadcast from this file while status is placeholder. Replace this text with who decided what, and when, in the same change that sets status to final.",
+  "defaultLimit": 8,
+  "tiers": [
+    { "limit": 8, "bondWei": "10000000000000000" }
+  ],
+  "unbondingSeconds": 86400,
+  "slash": { "rewardDivisor": 10 },
+  "sessionTickets": true
+}

@@ -122,13 +122,16 @@ jobs:
           node test/paid-access.selftest.mjs
 
       - name: Build source-bound Sepolia runtime
-        run: >-
-          forge build --force
-          --libraries contracts/PoseidonT2.sol:PoseidonT2:0xB511DF6e75870247911cbd2EFC5830928AE49152
-          --libraries contracts/PoseidonT3.sol:PoseidonT3:0x16d11F36b218eb7CfC5f087d9910AC35C8089aff
+        # Linked with the library pair the manifest pins (no address is repeated here), then checked.
+        run: node deploy/v4/check-bytecode-manifest.mjs --build
 
-      - name: Verify public staking runtime manifest
-        run: node deploy/v4/check-bytecode-manifest.mjs
+      # scripts/deploy-contracts.mjs end to end on an Anvil started with --chain-id 1 (no fork,
+      # nothing leaves the runner): the two Poseidon libraries, the four contracts under the
+      # public-stake-v1 profile, the read-back and the record, for a network called mainnet.
+      - name: Deploy on a chain id 1 Anvil
+        env:
+          SHADENET_REQUIRE_FOUNDRY: "1"
+        run: node scripts/deploy-contracts.anvil.selftest.mjs
 
   lint:
     name: lint

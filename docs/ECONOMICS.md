@@ -277,7 +277,8 @@ balance 2.0041 ETH before the deploy, 1.9757 ETH after the deploy and the smoke]
 | Session tickets | `sessionTickets` | no new set: the record carries the switch; rebuild the record and roll the fleet |
 | Unbonding, slash split | `unbondingSeconds` (at least 3 720), `slash.rewardDivisor` (2 to 1000) | a new set (both are constructor arguments) |
 | The 40 MiB per slot | not in this file | a profile change, see "The lever" above |
-| Freeze or unfreeze the decision | `status`: `"final"` deploys, `"placeholder"` refuses | the production gate in `deploy-contracts.mjs` |
+| Freeze or unfreeze the decision | `status`: `"final"` deploys, `"placeholder"` refuses | the production gate in `deploy-contracts.mjs`; it applies to every network except one marked `"rehearsal": true` on a testnet |
+| Which chain the network is on | `chainId` in `network/<name>/economics.json` | every chain-dependent step of `deploy-contracts.mjs`; must be on the `public-stake-v1` allowlist |
 
 ## Scope
 
