@@ -48,7 +48,8 @@
 //   --record-template <file> the record to build on, for a network with no deployment.json yet
 //   --gateway-registry <0x>  GatewayRegistry to record (reused, never redeployed)
 //                            (default: the template's elder.gatewayRegistry). It must have code
-//                            on the network's chain.
+//                            on the network's chain and, when the template's Elder admission is
+//                            "stake", answer isStaked(address) the way the Elder reads it.
 //   --fork | --broadcast | --from-broadcast <file>
 //                            rehearse on a fork, send real transactions, or record transactions
 //                            already sent (exactly one)
@@ -84,7 +85,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { createServer } from "node:net";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { JsonRpcProvider, Wallet, getAddress } from "ethers";
+import { Interface, JsonRpcProvider, Wallet, getAddress } from "ethers";
 import { validateDeploymentRecord as validateClientRecord } from "../packages/node/lib/network-record.mjs";
 import { jsonRpcCall, rpcOrigin } from "../packages/node/lib/rpc-safety.mjs";
 import {
@@ -512,6 +513,35 @@ export async function recordEndpointReadBack(record, recordRpcUrls, {
   return problems;
 }
 
+// ---- the GatewayRegistry --------------------------------------------------------------------
+
+// The registry is reused, never deployed here, and "has code" is not "is a registry": any
+// contract passed that. When Elder admission is "stake" the Elder decides whether an operator
+// may announce with one read, eth_call isStaked(address) returning a bool
+// (crates/shadenet-elder/src/stake.rs), so a record pointing at some other contract would pass
+// every later check and leave the Elder unable to admit anyone. The same call is made here,
+// about an address nobody holds the key of, and the answer must be one ABI word that is 0 or 1.
+// This checks the interface, not the identity: no committed file pins a GatewayRegistry runtime
+// (its bond and unbonding are immutables, so two honest registries differ in code).
+const REGISTRY_ABI = new Interface(["function isStaked(address operator) view returns (bool)"]);
+export const REGISTRY_PROBE = "0x000000000000000000000000000000000000dEaD";
+export function registryAnswerProblem(answer) {
+  if (typeof answer !== "string" || !/^0x([0-9a-fA-F]{2})*$/.test(answer)) return "did not answer with hex data";
+  if (answer.length !== 66) return answer === "0x" ? "answered with no data" : `answered with ${(answer.length - 2) / 2} bytes, not one 32-byte word`;
+  if (BigInt(answer) > 1n) return "answered with a word that is not 0 or 1, so it is not a bool";
+  return null;
+}
+// `call(method, params)` is the deploy RPC. Null when the registry answers as a registry does.
+export async function gatewayRegistryProblem(address, { call }) {
+  const what = `GatewayRegistry ${address}: isStaked(address)`;
+  let answer;
+  try { answer = await call("eth_call", [{ to: address, data: REGISTRY_ABI.encodeFunctionData("isStaked", [REGISTRY_PROBE]) }, "latest"]); } catch (error) {
+    return `${what} reverted or could not be called (${String(error?.message || error).split("\n")[0].slice(0, 200)})`;
+  }
+  const problem = registryAnswerProblem(answer);
+  return problem ? `${what} ${problem}` : null;
+}
+
 // ---- chain helpers --------------------------------------------------------------------------
 
 async function rpc(url, method, params = []) {
@@ -740,6 +770,15 @@ async function main() {
     // an address with no code on this chain (another chain's registry, a typo) is refused now.
     const registryCode = await rpc(url, "eth_getCode", [gatewayRegistry, "latest"]);
     if (!registryCode || registryCode === "0x") fail(`GatewayRegistry ${gatewayRegistry} has no code on chain ${chainId}`);
+    // With stake admission the Elder's one read of the registry is made here first, before the
+    // staking deployment is sent. With open admission the Elder never reads it.
+    if (template.elder.admission === "stake") {
+      const notARegistry = await gatewayRegistryProblem(gatewayRegistry, { call: (method, params) => rpc(url, method, params) });
+      if (notARegistry) fail(`${notARegistry}. The template's Elder admission is "stake" and the Elder admits operators by this call, so this address cannot be the record's registry on chain ${chainId}. Nothing was sent.`);
+      console.log(`  registry ${gatewayRegistry} answers isStaked(address) as the Elder reads it`);
+    } else {
+      console.log(`  Elder admission is "${template.elder.admission}": registry ${gatewayRegistry} has code; its interface is not checked`);
+    }
     for (const [name, address] of Object.entries(pinnedLibraries ?? {})) await requireLibraryCode(url, name, address, manifest.libraries[name]);
     const key = opts.fromBroadcast ? null : deployerKey(opts);
     const deployer = key ? new Wallet(key).address : null;

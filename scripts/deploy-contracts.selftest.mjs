@@ -14,9 +14,9 @@ import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  DEPLOY_GAS, GAS_PRICE_HEADROOM, LAUNCH_STAGES, LIBRARY_GAS, RECORD_READ_BACK, buildRecord, deployEnv, deployRpcUrls,
-  deployedFromBroadcast, draftRecordErrors, expectedChainId, gasGate, launchApprovalProblem, launchGate,
-  libraryDeployGas, parseArgs, productionGate, recordEndpointName, recordEndpointProblems, recordEndpointReadBack, recordRpcUrlsFor,
+  DEPLOY_GAS, GAS_PRICE_HEADROOM, LAUNCH_STAGES, LIBRARY_GAS, RECORD_READ_BACK, REGISTRY_PROBE, buildRecord, deployEnv, deployRpcUrls,
+  deployedFromBroadcast, draftRecordErrors, expectedChainId, gasGate, gatewayRegistryProblem, launchApprovalProblem, launchGate,
+  libraryDeployGas, parseArgs, productionGate, recordEndpointName, recordEndpointProblems, recordEndpointReadBack, recordRpcUrlsFor, registryAnswerProblem,
   sourcifyVerifyUrl, stakedRoot, templateProblems, validateEconomics,
 } from "./deploy-contracts.mjs";
 
@@ -283,6 +283,27 @@ ok(draft(["https://rpc.example.test"], { ...copy(pending), security: { proofArti
 ok(recordRpcUrlsFor({ recordRpcUrls: null, broadcast: true }, SEPOLIA_ID, ["https://deploy.example"]).join() === "https://deploy.example", "on Sepolia the record keeps carrying the deploy RPC by default");
 ok(/--record-rpc-url is required/.test(message(() => recordRpcUrlsFor({ recordRpcUrls: null, broadcast: true }, MAINNET_ID, ["https://provider.example/v2/SECRETKEY"]))) && /--record-rpc-url is required/.test(message(() => recordRpcUrlsFor({ recordRpcUrls: null, fromBroadcast: "run.json" }, MAINNET_ID, ["http://127.0.0.1:8545"]))), "on any other chain a real deploy must name the record's endpoints: a keyed provider URL is never copied into the public record");
 ok(recordRpcUrlsFor({ recordRpcUrls: ["https://public.example"], broadcast: true }, MAINNET_ID, ["http://127.0.0.1:8545"]).join() === "https://public.example" && recordRpcUrlsFor({ recordRpcUrls: null, fork: true }, MAINNET_ID, ["https://fork-source.example"]).join() === "https://fork-source.example", "the named endpoints are used; a fork, which writes no record, drafts with its source");
+
+// ---- the registry answers as a registry ----
+// "Has code" used to be the whole check, so a rehearsal passed with a stand-in contract in this
+// field. The Elder reads isStaked(address) and takes a bool.
+console.log("the GatewayRegistry:");
+const WORD = (n) => "0x" + n.toString(16).padStart(64, "0");
+ok(registryAnswerProblem(WORD(0n)) === null && registryAnswerProblem(WORD(1n)) === null, "a 32-byte 0 or 1 is a bool");
+for (const [answer, pattern] of [["0x", /no data/], [WORD(2n), /not 0 or 1/], ["0x" + "ff".repeat(32), /not 0 or 1/], [WORD(1n) + "00".repeat(32), /64 bytes/], ["0x01", /1 bytes/], ["0x" + "00".repeat(31), /31 bytes/], [null, /hex data/], [undefined, /hex data/], [1, /hex data/], ["true", /hex data/], ["0x0", /hex data/], [{}, /hex data/]]) {
+  ok(pattern.test(registryAnswerProblem(answer) || ""), `an answer of ${typeof answer === "string" && answer.length > 20 ? `${(answer.length - 2) / 2} bytes (${answer.slice(0, 6)}..${answer.slice(-2)})` : JSON.stringify(answer) ?? "undefined"} is not one`);
+}
+const registryCalls = [];
+const registryRpc = (answer) => async (method, params) => { registryCalls.push([method, params]); if (answer instanceof Error) throw answer; return answer; };
+ok((await gatewayRegistryProblem(REGISTRY, { call: registryRpc(WORD(0n)) })) === null && registryCalls.length === 1 && registryCalls[0][0] === "eth_call" && registryCalls[0][1][0].to === REGISTRY && registryCalls[0][1][0].data === "0x6177fd18" + "00".repeat(12) + REGISTRY_PROBE.slice(2).toLowerCase() && registryCalls[0][1][1] === "latest", "the registry is asked isStaked(address) (selector 0x6177fd18) about a fixed probe address, at latest");
+ok(/^GatewayRegistry 0x94ECeD0C1c7a8793a5c901c8C1995C8E7039A868: isStaked\(address\) reverted or could not be called \(eth_call: execution reverted\)$/.test(await gatewayRegistryProblem(REGISTRY, { call: registryRpc(new Error("eth_call: execution reverted")) })), "a contract that reverts on the call is refused, by address and call");
+ok(/isStaked\(address\) answered with no data$/.test(await gatewayRegistryProblem(REGISTRY, { call: registryRpc("0x") })) && /not 0 or 1/.test(await gatewayRegistryProblem(REGISTRY, { call: registryRpc(WORD(7n)) })) && /64 bytes/.test(await gatewayRegistryProblem(REGISTRY, { call: registryRpc("0x" + "00".repeat(64)) })), "so is one that answers with nothing, with a word that is no bool, or with another shape");
+{
+  const mainText = SOURCE.slice(SOURCE.indexOf("async function main()"));
+  const at = (needle) => mainText.indexOf(needle);
+  ok(at("await gatewayRegistryProblem(gatewayRegistry") > 0 && at("if (notARegistry) fail(") > at("await gatewayRegistryProblem(gatewayRegistry") && at("if (notARegistry) fail(") < at('spawnSync("forge", ["script"') && /if \(template\.elder\.admission === "stake"\) \{\n\s+const notARegistry = await gatewayRegistryProblem/.test(mainText), "main makes that call for a stake-admission template and stops on a problem before the forge script runs");
+}
+ok(liveSepolia.elder.admission === "stake" && JSON.parse(readFileSync(join(ROOT, "network/sepolia-staging/deployment.json"), "utf8")).elder.admission === "stake" && pending.elder.admission === "stake", "the committed records, and this file's mainnet template, admit Elders by stake");
 
 // ---- the record's endpoints are asked, not only written ----
 // Before this check the chain id and the read-back went through the deploy RPC alone, so a typo
