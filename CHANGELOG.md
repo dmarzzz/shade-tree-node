@@ -4,6 +4,18 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### Dependencies: RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659, RUSTSEC-2026-0664
+
+- `serde_json` 1.0.154 -> 1.0.157, lock only. Clears RUSTSEC-2026-0649 (deserializing `RawValue`
+  from a map skipped JSON validation; `shadenet-elder` enables `raw_value`), RUSTSEC-2026-0650 (stack
+  overflow parsing a `Value` from untrusted input) and RUSTSEC-2026-0659 (non-UTF-8 error message for
+  a `bool` map key).
+- `ark-crypto-primitives` 0.5.0 -> 0.5.1, lock only (RUSTSEC-2026-0664, `MultiPath::verify`
+  accepted Merkle multi-proofs where only the first opening was valid). It arrives through
+  `ark-circom` and `ark-groth16` under `shadenet-rln`.
+- No new ignores. All four kept `cargo deny --locked check` and `cargo audit` red repo-wide (seen
+  2026-12-10); both pass again.
+
 ### Dependencies: RUSTSEC-2026-0620, GHSA-37g9-w4hg-h9qr
 
 - `curve25519-dalek` 5.0.0 -> 5.1.0 (RUSTSEC-2026-0620, wrong results from the AVX-512 backend on an
