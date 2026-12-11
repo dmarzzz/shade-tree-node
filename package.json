@@ -60,7 +60,7 @@
     "test:site:browser": "playwright test --config=playwright.config.mjs",
     "test:site:production": "node scripts/site-smoke.mjs",
     "test:contracts": "forge test && npm run test:bytecode-manifest",
-    "test:bytecode-manifest": "forge build --force --libraries contracts/PoseidonT2.sol:PoseidonT2:0xB511DF6e75870247911cbd2EFC5830928AE49152 --libraries contracts/PoseidonT3.sol:PoseidonT3:0x16d11F36b218eb7CfC5f087d9910AC35C8089aff && node deploy/v4/check-bytecode-manifest.mjs",
+    "test:bytecode-manifest": "node deploy/v4/check-bytecode-manifest.mjs --build",
     "site:serve": "node scripts/serve-site.mjs",
     "site:build:stake": "node scripts/build-stake-site.mjs",
     "site:lighthouse": "npx --yes @lhci/cli@0.15.1 autorun",
