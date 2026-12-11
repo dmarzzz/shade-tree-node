@@ -84,7 +84,7 @@ impl Vars {
         match self {
             Self::Process => {
                 let value = shadenet::env::var(name).map_err(Error::Environment)?;
-                if value.as_deref().is_some_and(|v| !v.is_empty()) {
+                if name == "RPC_URL" || value.as_deref().is_some_and(|v| !v.is_empty()) {
                     return Ok(value);
                 }
                 Ok(credential(name))
@@ -251,6 +251,8 @@ impl Config {
         let record_source = knobs.record.clone().unwrap_or_default();
         let record = record::fetch(&record_source, &knobs.state, true).map_err(Error::Record)?;
         let hs_dir = knobs.hs_dir();
+        // Check for a conflict between explicit aliases before merging record defaults.
+        shadenet::env::var("RPC_URL").map_err(Error::Environment)?;
         let mut derived = record::derive_env(&knobs, &record, &explicit_overrides(), &hs_dir);
         if let Some(file) = &knobs.operator_key_file {
             let key = knobs::read_operator_key_file(Path::new(file)).map_err(|message| {
@@ -471,17 +473,17 @@ impl Config {
                 .unwrap_or(DEFAULT_HEARTBEAT_TOR_PORT),
         };
         let freshness_raw = env_str("ROOT_FRESHNESS_SECONDS")?.filter(|s| !s.trim().is_empty());
+        let raw = env_str("RPC_URL")?.unwrap_or_else(|| DEFAULT_RPC_URL.into());
+        let rpc_urls =
+            rpc::parse_urls(std::iter::once(raw.as_str()), "RPC_URL").map_err(|message| {
+                Error::Setting {
+                    name: "SHADE_TREE_RPC_URL",
+                    message,
+                }
+            })?;
         let chain = if contracts.is_empty() {
             None
         } else {
-            let rpc_urls: Vec<String> = env_str("RPC_URL")?
-                .unwrap_or_else(|| DEFAULT_RPC_URL.into())
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .take(rpc::MAX_URLS)
-                .collect();
             let root_freshness = match env_int("ROOT_FRESHNESS_SECONDS", 0)? {
                 0 => epoch_seconds,
                 seconds => seconds,
@@ -489,11 +491,7 @@ impl Config {
             Some(ChainConfig {
                 provider,
                 contracts,
-                rpc_urls: if rpc_urls.is_empty() {
-                    vec![DEFAULT_RPC_URL.into()]
-                } else {
-                    rpc_urls
-                },
+                rpc_urls,
                 rpc_timeout: Duration::from_millis(
                     env_int("RPC_TIMEOUT_MS", rpc::DEFAULT_TIMEOUT_MS)?.max(1),
                 ),
@@ -939,7 +937,8 @@ fn explicit_overrides() -> BTreeMap<String, String> {
     let knob_names: Vec<&str> = KNOBS.iter().map(|k| k.env).collect();
     std::env::vars()
         .filter(|(key, value)| {
-            !value.trim().is_empty()
+            (!value.trim().is_empty()
+                || matches!(key.as_str(), "SHADENET_RPC_URL" | "SHADE_TREE_RPC_URL"))
                 && (key.starts_with("SHADE_TREE_")
                     || (key.starts_with("SHADENET_")
                         && !knob_names.contains(&key.as_str())

@@ -339,8 +339,8 @@ impl Registry {
         if let Some(operator) = &operator {
             match self.stake.is_staked(operator).await {
                 Ok(value) => staked = value,
-                Err(e) if self.require_stake => {
-                    return reject(format!("stake-check-failed:{e}"));
+                Err(_) if self.require_stake => {
+                    return reject("stake-check-failed:provider-unavailable".into());
                 }
                 Err(_) => {}
             }

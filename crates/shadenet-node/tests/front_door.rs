@@ -62,6 +62,10 @@ fn cli(state: &Path, args: &[&str], env: &[(&str, &str)]) -> Run {
 /// A stub JSON-RPC server: `answer` maps a method to the reply member (`"result":...` or
 /// `"error":...`), and every request is counted.
 fn stub(answer: fn(&str) -> String) -> (String, Arc<AtomicUsize>) {
+    rpc_stub(move |request| answer(request["method"].as_str().unwrap_or("")))
+}
+
+fn rpc_stub(answer: impl Fn(&Value) -> String + Send + 'static) -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -99,7 +103,7 @@ fn stub(answer: fn(&str) -> String) -> (String, Arc<AtomicUsize>) {
             let reply = format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{},{}}}",
                 request["id"],
-                answer(request["method"].as_str().unwrap_or(""))
+                answer(&request)
             );
             let _ = stream.write_all(
                 format!(
@@ -120,7 +124,7 @@ fn own_node(method: &str) -> String {
         "eth_chainId" => "\"result\":\"0xaa36a7\"".into(),
         "eth_blockNumber" => "\"result\":\"0xb44f00\"".into(),
         "eth_getBlockByNumber" => "\"result\":{\"number\":\"0xb44ec0\"}".into(),
-        "eth_getProof" => "\"result\":{\"accountProof\":[],\"storageProof\":[]}".into(),
+        "eth_getProof" => r#""result":{"storageProof":[{"key":"0x3","proof":["0xc0"]}]}"#.into(),
         _ => "\"result\":null".into(),
     }
 }
@@ -131,7 +135,8 @@ fn shallow_node(method: &str) -> String {
         "eth_chainId" => "\"result\":\"0xaa36a7\"".into(),
         "eth_blockNumber" => "\"result\":\"0xb44f00\"".into(),
         "eth_getBlockByNumber" => "\"result\":{\"number\":\"0xb44ec0\"}".into(),
-        _ => "\"error\":{\"code\":-32000,\"message\":\"distance to target block exceeds maximum proof window\"}".into(),
+        _ => "\"error\":{\"code\":-32000,\"message\":\"SENTINEL_PROVIDER: maximum proof window\"}"
+            .into(),
     }
 }
 
@@ -477,6 +482,26 @@ fn check_probes_the_rpc_in_use_not_the_records_list() {
         assert_eq!(report["env"][name], own_rpc);
     }
 
+    for url in [&own_rpc, &stub(shallow_node).0] {
+        let auth = format!(
+            "{}/SENTINEL_PATH?q=SENTINEL_QUERY",
+            url.replace("http://", "http://test:SENTINEL_PASS@")
+        );
+        for args in [vec!["check"], vec!["check", "--json"]] {
+            let run = cli(
+                &state,
+                &args,
+                &[
+                    ("SHADENET_RECORD", &record_arg),
+                    ("SHADENET_RPC_URL", &auth),
+                    ("SHADE_TREE_ROOT_PROVIDER", "light"),
+                ],
+            );
+            assert!(!format!("{}{}", run.out, run.err).contains("SENTINEL"));
+            assert!(run.out.contains(url));
+            assert_eq!(run.out.contains("serves eth_getProof"), url == &own_rpc);
+        }
+    }
     // no override: the record's list is what the node uses, so it is what check probes
     record_hits.store(0, Ordering::Relaxed);
     let (_, text) = check(&[]);
@@ -503,7 +528,10 @@ fn check_probes_the_rpc_in_use_not_the_records_list() {
         "{text}"
     );
     assert!(!text.contains("fail no usable RPC"), "{text}");
-    assert_eq!(report["env"]["SHADENET_RPC_URL"], list);
+    assert_eq!(
+        report["env"]["SHADENET_RPC_URL"],
+        format!("{down},{own_rpc}")
+    );
 
     // the operator's endpoint down is a FAIL even while the record's public list answers
     let (report, text) = check(&[("SHADENET_RPC_URL", &down)]);
@@ -514,6 +542,77 @@ fn check_probes_the_rpc_in_use_not_the_records_list() {
     assert_eq!(report["ok"], false);
     assert_eq!(record_hits.load(Ordering::Relaxed), 0, "{text}");
 
+    for raw in [
+        "",
+        ",",
+        "ftp://RPC_SENTINEL",
+        "http:///missing-host",
+        "http://localhost/#fragment",
+    ] {
+        let (report, _) = check(&[("SHADE_TREE_RPC_URL", raw)]);
+        assert_eq!(report["ok"], false);
+        assert_eq!(record_hits.load(Ordering::Relaxed), 0);
+    }
+    let malformed = stub(|method| {
+        if method == "eth_blockNumber" {
+            r#""result":"0x00""#.into()
+        } else {
+            own_node(method)
+        }
+    })
+    .0;
+    let empty = stub(|method| {
+        if method == "eth_getProof" {
+            r#""result":{"storageProof":[]}"#.into()
+        } else {
+            own_node(method)
+        }
+    })
+    .0;
+    let null = stub(|method| {
+        if method == "eth_getProof" {
+            r#""result":{"storageProof":null}"#.into()
+        } else {
+            own_node(method)
+        }
+    })
+    .0;
+    let (_, text) = check(&[
+        (
+            "SHADENET_RPC_URL",
+            &format!("{malformed},{empty},{null},{own_rpc}"),
+        ),
+        ("SHADE_TREE_ROOT_PROVIDER", "light"),
+    ]);
+    for bad in [malformed, empty, null] {
+        assert!(text.contains(&format!("warn rpc {bad}:")));
+    }
+    assert!(text.contains(&format!("ok rpc {own_rpc}: serves eth_getProof")));
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let (bound, _) = rpc_stub(move |request| {
+        let method = request["method"].as_str().unwrap();
+        if method == "eth_getProof" {
+            seen.lock().unwrap().push(request["params"].clone());
+        }
+        own_node(method)
+    });
+    let a = format!("0x{}", "ab".repeat(20));
+    let b = format!("0x{}", "cd".repeat(20));
+    check(&[
+        ("SHADENET_RPC_URL", &bound),
+        ("SHADE_TREE_ROOT_PROVIDER", "light"),
+        ("SHADENET_GROUP_CONTRACT", &format!("{a},{b}")),
+        ("SHADENET_CONFIRMATIONS", "6"),
+    ]);
+    let slot = format!("0x{:064x}", 3);
+    assert_eq!(
+        *requests.lock().unwrap(),
+        vec![
+            serde_json::json!([a, [slot], "0xb44efa"]),
+            serde_json::json!([b, [slot], "0xb44efa"])
+        ]
+    );
     // the light root provider needs eth_getProof at the finalized block
     let (_, text) = check(&[
         ("SHADENET_RPC_URL", &own_rpc),
@@ -533,7 +632,7 @@ fn check_probes_the_rpc_in_use_not_the_records_list() {
     assert!(
         text.contains(&format!(
             "warn rpc {shallow}: no eth_getProof at finalized block 11816640"
-        )) && text.contains("maximum proof window")
+        )) && text.contains("provider error")
             && text.contains("fail no usable RPC in SHADENET_RPC_URL"),
         "{text}"
     );

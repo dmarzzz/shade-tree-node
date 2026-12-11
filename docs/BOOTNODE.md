@@ -40,7 +40,7 @@ endpoint is down, so one dead RPC does not turn every staked announce into
 five), else `SHADENET_RPC_URL` / `SHADE_TREE_RPC_URL`, else the staked root's `rpcUrls` in the
 record `SHADENET_NETWORK` names (a bundled name or a `deployment.json` path), else
 `http://127.0.0.1:8545`. `shadenet-elder check` prints the origins in order and the source. The
-check needs current state only; see "Use your own Ethereum node" in `docs/OPERATOR.md`.
+stake read needs a recent numbered header and contract state on the expected chain. Set `SHADENET_CHAIN_ID` if no named record supplies it. For the freshness limit, cache and remaining trust assumptions, see "Use your own Ethereum node" in `docs/OPERATOR.md`.
 
 ## What it verifies and what clients trust
 

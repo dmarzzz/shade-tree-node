@@ -61,6 +61,7 @@ pub(crate) enum StakeSource {
         rpc_urls: Vec<String>,
         /// Where the list came from, for `check`: the flag, the environment, a record.
         rpc_source: String,
+        chain_id: u64,
         confirmations: u64,
         cache: Duration,
     },
@@ -183,48 +184,26 @@ fn timeout_ms(name: &str, default: u64) -> Result<Option<Duration>, String> {
 /// One RPC list: comma-separated entries, each an http(s) URL, at most `rpc::MAX_URLS`. An
 /// error names the entry by position only, since a URL can carry an API key.
 fn parse_rpc_list(raw: &[String], source: &str) -> Result<Vec<String>, String> {
-    let urls: Vec<String> = raw
-        .iter()
-        .flat_map(|item| item.split(','))
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .map(str::to_string)
-        .collect();
-    for (index, url) in urls.iter().enumerate() {
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return Err(format!(
-                "{source}: entry {} is not an http(s) URL",
-                index + 1
-            ));
-        }
-    }
-    if urls.len() > shadenet_service::rpc::MAX_URLS {
-        return Err(format!(
-            "{source}: {} endpoints listed; at most {} are tried",
-            urls.len(),
-            shadenet_service::rpc::MAX_URLS
-        ));
-    }
-    Ok(urls)
+    shadenet_service::rpc::parse_urls(raw.iter().map(String::as_str), source)
 }
 
 /// The RPC endpoints the stake check reads through, in failover order, and where they come
 /// from: `--rpc-url`, else `SHADENET_RPC_URL` / `SHADE_TREE_RPC_URL`, else the staked root's
 /// `rpcUrls` in the record `SHADENET_NETWORK` names, else the loopback default.
-fn stake_rpcs(flag: &[String]) -> Result<(Vec<String>, String), String> {
-    let listed = parse_rpc_list(flag, "--rpc-url")?;
-    if !listed.is_empty() {
-        return Ok((listed, "from --rpc-url".into()));
+fn stake_rpcs(
+    flag: &[String],
+    network: Option<&shadenet::profile::Network>,
+) -> Result<(Vec<String>, String), String> {
+    if !flag.is_empty() {
+        return Ok((parse_rpc_list(flag, "--rpc-url")?, "from --rpc-url".into()));
     }
-    if let Some(raw) = text("RPC_URL")? {
-        let listed = parse_rpc_list(&[raw], "SHADE_TREE_RPC_URL")?;
-        if !listed.is_empty() {
-            return Ok((listed, "from SHADE_TREE_RPC_URL".into()));
-        }
+    if let Some(raw) = var("RPC_URL")? {
+        return Ok((
+            parse_rpc_list(&[raw], "SHADE_TREE_RPC_URL")?,
+            "from SHADE_TREE_RPC_URL".into(),
+        ));
     }
-    if let Some(spec) = text("NETWORK")? {
-        let network = shadenet::profile::Network::resolve(&spec)
-            .map_err(|e| format!("SHADE_TREE_NETWORK: {e}"))?;
+    if let Some(network) = network {
         if let Some(staked) = &network.deployment.staked {
             let listed = parse_rpc_list(
                 &staked.rpc_urls,
@@ -429,18 +408,43 @@ impl Config {
                     .into(),
             );
         }
+        if resolved_mode == "mock" {
+            // An unused but explicitly invalid list is still a configuration error.
+            if let Err(error) = stake_rpcs(rpc_urls, None) {
+                errors.push(error);
+            }
+        }
         let stake = match resolved_mode.as_str() {
             "onchain" => match registry.filter(|r| is_eth_address(r)) {
                 Some(registry) => {
+                    let network = take(
+                        &mut errors,
+                        text("NETWORK").and_then(|spec| {
+                            spec.map(|s| {
+                                shadenet::profile::Network::resolve(&s)
+                                    .map_err(|_| "invalid stake network record".to_string())
+                            })
+                            .transpose()
+                        }),
+                        None,
+                    );
+                    let record_id = network
+                        .as_ref()
+                        .and_then(|n| n.deployment.staked.as_ref()?.chain_id);
+                    let chain_id = take(&mut errors, number("CHAIN_ID", record_id.unwrap_or(0)), 0);
+                    if chain_id == 0 || record_id.is_some_and(|id| id != chain_id) {
+                        errors.push("onchain stake requires a positive CHAIN_ID matching the network record".into());
+                    }
                     let (rpc_urls, rpc_source) = take(
                         &mut errors,
-                        stake_rpcs(rpc_urls),
+                        stake_rpcs(rpc_urls, network.as_ref()),
                         (vec![DEFAULT_RPC_URL.into()], "the default".into()),
                     );
                     StakeSource::Onchain {
                         registry: registry.to_ascii_lowercase(),
                         rpc_urls,
                         rpc_source,
+                        chain_id,
                         confirmations: take(&mut errors, number("CONFIRMATIONS", 0_u64), 0),
                         cache: Duration::from_millis(take(
                             &mut errors,
@@ -734,7 +738,7 @@ mod tests {
         };
         assert_eq!(
             list(&[
-                " http://127.0.0.1:8545 ,, https://b.example/v1/key",
+                " http://127.0.0.1:8545 , http://127.0.0.1:8545, https://b.example/v1/key",
                 "https://c.example"
             ]),
             Ok(vec![
@@ -743,7 +747,16 @@ mod tests {
                 "https://c.example".to_string(),
             ])
         );
-        assert_eq!(list(&[" , "]), Ok(Vec::new()));
+        for bad in [
+            "",
+            " , ",
+            "http:///x",
+            "https://x/#fragment",
+            "http://localhost,",
+        ] {
+            assert!(list(&[bad]).is_err());
+        }
+        assert!(list(&["http://[::1]:8545,http://localhost"]).is_ok());
         assert_eq!(
             list(&["https://a.example,ws://key.example"]),
             Err("--rpc-url: entry 2 is not an http(s) URL".to_string())

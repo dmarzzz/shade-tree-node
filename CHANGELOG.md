@@ -19,7 +19,8 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
   `deploy/v4/ansible` renders from the record) failed every stake check with
   `stake-check-failed`. The Elder now takes a list of at most five from `--rpc-url` (repeatable
   or comma-separated), else the environment, else the `rpcUrls` of the record `SHADENET_NETWORK`
-  names, and fails over across it. An entry that is not an http(s) URL is a startup error.
+  names, and fails over across it. Each uncached verdict checks chain ID, recent block and ABI boolean on one provider. Without a named record, onchain Elders must now set `SHADENET_CHAIN_ID`. See the clock, cache and provider trust assumptions in `docs/OPERATOR.md`.
+- Both plan formats of the native check and the text doctor show RPC origins, not userinfo, paths, queries or provider error text. Empty entries, non-HTTP(S) URLs and fragments are rejected before probing; duplicates are tried once.
 - `docs/OPERATOR.md` "Use your own Ethereum node" lists what the endpoint must serve: the
   `finalized` tag, log history from the set's deploy block, and `eth_getProof` at finalized for
   the light provider.

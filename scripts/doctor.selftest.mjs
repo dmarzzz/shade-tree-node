@@ -4,7 +4,9 @@
 
 import assert from "node:assert/strict";
 import http from "node:http";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkRpcs, rpcOrigin, rpcsInUse } from "./doctor-rpc.mjs";
@@ -36,7 +38,7 @@ const OWN_NODE = {
   eth_chainId: "0xaa36a7",
   eth_blockNumber: "0xb44f00",
   eth_getBlockByNumber: { number: "0xb44ec0" },
-  eth_getProof: { accountProof: [], storageProof: [] },
+  eth_getProof: { accountProof: [], storageProof: [{ key: "0x3", proof: ["0xc0"] }] },
 };
 
 function doctor(args, env) {
@@ -54,7 +56,7 @@ function doctor(args, env) {
 
 const record = await stub(OWN_NODE);
 const own = await stub(OWN_NODE);
-const shallow = await stub({ ...OWN_NODE, eth_getProof: { error: "distance to target block exceeds maximum proof window" } });
+const shallow = await stub({ ...OWN_NODE, eth_getProof: { error: "SENTINEL_PROVIDER (proof unavailable)" } });
 const noFinalized = await stub({ ...OWN_NODE, eth_getBlockByNumber: null });
 const recordDefaults = (name) => {
   assert.equal(name, "sepolia");
@@ -79,12 +81,8 @@ try {
   assert.deepEqual([flag.urls, flag.source], [[own.url], "--rpc-url"], "the flag wins over the environment");
   assert.equal(rpcsInUse({ env: {}, argv: [`--rpc-url=${own.url}`] }).urls[0], own.url);
   assert.match(rpcsInUse({ env: { SHADENET_RPC_URL: "https://a.example", SHADE_TREE_RPC_URL: "https://b.example" } }).error, /both set to different values/);
-  // the launcher's copy of the record's list is the record, and an own SHADENET_RPC_URL beats it
-  const copied = `${record.url},https://fallback.example`;
-  const launcher = rpcsInUse({ env: { SHADE_TREE_NETWORK: "sepolia", SHADE_TREE_RPC_URL: copied }, recordDefaults });
-  assert.equal(launcher.source, "record sepolia");
-  const launcherOwn = rpcsInUse({ env: { SHADE_TREE_NETWORK: "sepolia", SHADE_TREE_RPC_URL: copied, SHADENET_RPC_URL: own.url }, recordDefaults });
-  assert.deepEqual([launcherOwn.urls, launcherOwn.source, launcherOwn.error], [[own.url], "SHADENET_RPC_URL", null]);
+  for (const raw of ["", ",", "http:///bad", "https://x/#token", `${own.url},`]) assert.ok(rpcsInUse({ env: { SHADENET_RPC_URL: raw } }).error);
+  assert.deepEqual(rpcsInUse({env:{}, argv:["--rpc-url", own.url, `--rpc-url=${own.url},http://[::1]`]}).urls, [own.url, "http://[::1]"]);
   assert.equal(rpcOrigin("https://own.example/v2/secret-key"), "https://own.example", "an API key in the path is never printed");
 
   // --- the override is tested and the record's endpoint is not dialed -------------------------
@@ -106,7 +104,7 @@ try {
   const proofCall = own.calls.find((c) => c.method === "eth_getProof");
   assert.deepEqual(proofCall.params, [CONTRACT, ["0x" + "3".padStart(64, "0")], "0xb44ec0"], "the proof is asked for at the finalized block, for the root slot");
   const tooShallow = await checkRpcs(rpcsInUse({ env: { ...light, SHADENET_RPC_URL: shallow.url } }));
-  assert.ok(tooShallow.some((l) => l.level === "warn" && /no eth_getProof at finalized block 11816640: .*maximum proof window/.test(l.what)), JSON.stringify(tooShallow));
+  assert.ok(tooShallow.some((l) => l.level === "warn" && /no eth_getProof at finalized block 11816640: invalid or unavailable proof/.test(l.what)), JSON.stringify(tooShallow));
   assert.equal(tooShallow.at(-1).level, "fail");
   const untagged = await checkRpcs(rpcsInUse({ env: { SHADENET_RPC_URL: noFinalized.url } }));
   assert.ok(untagged.some((l) => l.level === "warn" && l.what.includes("no `finalized` block")) && untagged.at(-1).level === "fail", JSON.stringify(untagged));
@@ -134,13 +132,19 @@ try {
   assert.ok(legacy.out.includes(`  ok   rpc ${own.url}: chain 11155111`) && legacy.out.includes("from SHADE_TREE_RPC_URL"), legacy.out);
   const flagged = await doctor(["--rpc-url", own.url], { ...base, SHADENET_RPC_URL: "http://127.0.0.1:1" });
   assert.ok(flagged.out.includes(`  ok   rpc ${own.url}: chain 11155111`) && flagged.out.includes("from --rpc-url"), flagged.out);
+  for (const endpoint of [shallow.url, "http://user:SENTINEL_PASS@127.0.0.1:1"]) {
+    const failed = await doctor([], { ...base, ...light, SHADENET_RPC_URL:`${endpoint}/SENTINEL_PATH?key=SENTINEL_QUERY` });
+    assert.equal(failed.code, 1);
+    assert.ok(failed.out.includes("no usable endpoint") && !failed.out.includes("SENTINEL"));
+  }
   const down = await doctor([], { ...base, SHADENET_RPC_URL: "http://127.0.0.1:1" });
   assert.equal(down.code, 1, down.out);
   assert.ok(down.out.includes("  FAIL rpc: no usable endpoint in SHADENET_RPC_URL"), down.out);
   // through the launcher, which maps --rpc-url to the environment and fills the rest from the record
+  for (const argv of [["--rpc-url", own.url], ["--rpc-url", `${own.url}/SENTINEL_PATH?q=SENTINEL_QUERY`, `--rpc-url=${own.url.replace("http://", "http://user:SENTINEL_PASS@")} `]]) {
   const cli = await new Promise((resolve) => {
-    const child = spawn(process.execPath, [join(HERE, "..", "packages", "node", "bin", "shade-tree.mjs"), "doctor", "--network", "sepolia", "--rpc-url", own.url], {
-      env: { PATH: process.env.PATH, HOME: process.env.HOME, ...base }, stdio: ["ignore", "pipe", "pipe"],
+    const child = spawn(process.execPath, [join(HERE, "..", "packages", "node", "bin", "shade-tree.mjs"), "doctor", "--network", "sepolia", ...argv], {
+      env: { PATH: process.env.PATH, HOME: process.env.HOME, SHADENET_RPC_URL: "http://127.0.0.1:1", ...base }, stdio: ["ignore", "pipe", "pipe"],
     });
     let out = "";
     child.stdout.on("data", (chunk) => { out += chunk; });
@@ -149,6 +153,35 @@ try {
   });
   assert.ok(cli.out.includes(`  ok   rpc ${own.url}: chain 11155111, head 11816704, finalized 11816640`), cli.out);
   assert.ok(!/  (ok|warn|FAIL) +rpc https:/.test(cli.out), `the record's public RPCs are not dialed:\n${cli.out}`);
+  assert.ok(!cli.out.includes("SENTINEL"));
+  assert.ok(cli.out.includes(`testing ${argv.length === 2 ? 1 : 2} endpoint`));
+  }
+  for (const broken of [{eth_blockNumber:"0x00"}, {eth_getBlockByNumber:{number:"oops"}}, {eth_getProof:{storageProof:[]}}, {eth_getProof:{storageProof:null}}]) {
+    const bad = await stub({...OWN_NODE,...broken});
+    try {
+      const lines = await checkRpcs(rpcsInUse({env:{...light, SHADENET_RPC_URL:`${bad.url},${own.url}`}}));
+      assert.ok(lines.some(l => l.level === "warn" && l.what.includes(bad.url)) && lines.at(-1).level === "ok");
+    } finally { bad.close(); }
+  }
+  own.calls.length = 0;
+  await checkRpcs(rpcsInUse({env:{...light, SHADENET_CONFIRMATIONS:"6", SHADE_TREE_GROUP_CONTRACT:`${CONTRACT},${"0x"+"12".repeat(20)}`}}));
+  assert.deepEqual(own.calls.filter(c=>c.method === "eth_getProof").map(c=>[c.params[0], c.params[2]]), [[CONTRACT,"0xb44efa"],["0x"+"12".repeat(20),"0xb44efa"]]);
+  // Isolate binary discovery from any native build in the checkout. Stand in only for the child.
+  const fixture = mkdtempSync(join(tmpdir(), "elder-launch-"));
+  try {
+    const bin = join(fixture, "packages/node/bin");
+    mkdirSync(bin, { recursive: true });
+    const launcher = join(bin, "shade-tree.mjs");
+    copyFileSync(join(HERE, "../packages/node/bin/shade-tree.mjs"), launcher);
+    symlinkSync(join(HERE, "../packages/node/lib"), join(bin, "../lib"));
+    copyFileSync(join(HERE, "../package.json"), join(fixture, "package.json"));
+    writeFileSync(join(fixture, "shadenet-elder"), `#!${process.execPath}\nconsole.log(JSON.stringify(process.argv.slice(2)));`, { mode: 0o700 });
+    for (const values of [[own.url], [own.url, record.url]]) {
+      const child = spawnSync(process.execPath, [launcher, "elder", ...values.flatMap(u => ["--rpc-url", u])], { encoding:"utf8", env:{ PATH:fixture, SHADENET_RPC_URL:"inherited", SHADE_TREE_RPC_URL:"also-inherited" } });
+      assert.equal(child.status, 0, child.stderr);
+      assert.deepEqual(JSON.parse(child.stdout), ["run", ...values.map(u => `--rpc-url=${u}`)]);
+    }
+  } finally { rmSync(fixture, { recursive:true, force:true }); }
   const quiet = await doctor([], base);
   assert.ok(quiet.out.includes("  ok   rpc: none configured, nothing to test"), quiet.out);
   assert.equal(record.calls.length, 0, "the record stub was never dialed by doctor");

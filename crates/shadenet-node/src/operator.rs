@@ -135,26 +135,24 @@ fn rpc_call(url: &str, method: &str, params: Value) -> Result<Value, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(RPC_TIMEOUT)
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "RPC client unavailable")?;
     let mut last = String::new();
     for attempt in 0..3_u64 {
         let outcome = client
             .post(url)
             .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
             .send()
-            .map_err(|e| e.to_string())
+            .map_err(|_| "RPC request failed".to_string())
             .and_then(|response| {
                 if !response.status().is_success() {
                     return Err(format!("HTTP {}", response.status().as_u16()));
                 }
-                response.json::<Value>().map_err(|e| e.to_string())
+                response
+                    .json::<Value>()
+                    .map_err(|_| "invalid RPC response".into())
             })
             .and_then(|body| match body.get("error") {
-                Some(error) => Err(error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("rpc error")
-                    .to_string()),
+                Some(_) => Err("provider error".into()),
                 None => Ok(body.get("result").cloned().unwrap_or(Value::Null)),
             });
         match outcome {
@@ -169,7 +167,7 @@ fn rpc_call(url: &str, method: &str, params: Value) -> Result<Value, String> {
 }
 
 fn hex_to_u64(value: &Value) -> Option<u64> {
-    u64::from_str_radix(value.as_str()?.trim_start_matches("0x"), 16).ok()
+    rpc::quantity(value)
 }
 
 fn port_free(port: u16) -> bool {
@@ -216,16 +214,19 @@ fn setting<'a>(env: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str>
 fn rpcs_in_use(
     env: &BTreeMap<String, String>,
     explicit: &BTreeMap<String, String>,
-) -> (Vec<String>, &'static str) {
-    let urls = setting(env, "RPC_URL")
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .map(str::to_string)
-        .take(rpc::MAX_URLS)
-        .collect();
-    let set = |name: &str| explicit.get(name).is_some_and(|v| !v.trim().is_empty());
+) -> (Result<Vec<String>, String>, &'static str) {
+    if let (Some(a), Some(b)) = (
+        explicit.get("SHADENET_RPC_URL"),
+        explicit.get("SHADE_TREE_RPC_URL"),
+    ) {
+        if a != b {
+            return (
+                Err("conflicting RPC_URL settings; unset one alias".into()),
+                "the environment",
+            );
+        }
+    }
+    let set = |name: &str| explicit.contains_key(name);
     let source = if set("SHADENET_RPC_URL") {
         "SHADENET_RPC_URL"
     } else if set("SHADE_TREE_RPC_URL") {
@@ -233,7 +234,27 @@ fn rpcs_in_use(
     } else {
         "the record"
     };
-    (urls, source)
+    (
+        rpc::parse_urls(setting(env, "RPC_URL").into_iter(), source),
+        source,
+    )
+}
+
+fn usable_proof(proof: &Value) -> bool {
+    let Some(entry) = proof["storageProof"].get(0) else {
+        return false;
+    };
+    let valid_node = |n: &Value| {
+        n.as_str()
+            .and_then(|s| s.strip_prefix("0x"))
+            .is_some_and(|s| {
+                !s.is_empty() && s.len() % 2 == 0 && s.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+    };
+    (entry["key"] == "0x3" || entry["key"] == light::root_slot_hex())
+        && entry["proof"]
+            .as_array()
+            .is_some_and(|nodes| !nodes.is_empty() && nodes.iter().all(valid_node))
 }
 
 /// What the node asks of one endpoint, probed the way the node will use it: the chain, the
@@ -257,8 +278,10 @@ fn probe_rpc(
             return false;
         }
     };
-    let chain = hex_to_u64(&chain).unwrap_or(0);
-    let head = hex_to_u64(&head).unwrap_or(0);
+    let (Some(chain), Some(head)) = (hex_to_u64(&chain), hex_to_u64(&head)) else {
+        findings.warn(format!("rpc {shown}: invalid chain or head quantity"));
+        return false;
+    };
     if let Some(expected) = record.chain_id.filter(|expected| *expected != chain) {
         findings.fail(format!(
             "rpc {shown}: chain {chain}, record expects {expected}"
@@ -301,30 +324,46 @@ fn probe_rpc(
     let light = setting(env, "ROOT_PROVIDER") == Some("light")
         && setting(env, "LIGHT_MODE") != Some("storageat");
     if light {
-        let proof = rpc_call(
-            url,
-            "eth_getProof",
-            json!([
-                record.contract,
-                [light::root_slot_hex()],
-                format!("0x{block:x}")
-            ]),
-        );
-        match proof {
-            Ok(proof) if proof.get("storageProof").is_some() => {
-                findings.ok(format!("rpc {shown}: serves eth_getProof at {tag}"));
+        let admit = setting(env, "ADMIT").unwrap_or("staked");
+        let mut contracts = Vec::new();
+        for (kind, key) in [
+            ("staked", "GROUP_CONTRACT"),
+            ("paid", "PAID_ACCESS_CONTRACT"),
+        ] {
+            if admit.split(',').any(|k| k.trim() == kind) {
+                for address in setting(env, key).unwrap_or("").split(',').map(str::trim) {
+                    if !knobs::is_eth_address(address) {
+                        findings.fail(format!("invalid {key}"));
+                        return false;
+                    }
+                    if !contracts.contains(&address) {
+                        contracts.push(address);
+                    }
+                }
             }
-            Ok(_) => {
-                findings.warn(format!(
+        }
+        for contract in contracts {
+            let proof = rpc_call(
+                url,
+                "eth_getProof",
+                json!([contract, [light::root_slot_hex()], format!("0x{block:x}")]),
+            );
+            match proof {
+                Ok(proof) if usable_proof(&proof) => {
+                    findings.ok(format!("rpc {shown}: serves eth_getProof at {tag}"));
+                }
+                Ok(_) => {
+                    findings.warn(format!(
                     "rpc {shown}: no eth_getProof at {tag}: the reply carries no storage proof (the light root provider needs it)"
                 ));
-                return false;
-            }
-            Err(e) => {
-                findings.warn(format!(
+                    return false;
+                }
+                Err(e) => {
+                    findings.warn(format!(
                     "rpc {shown}: no eth_getProof at {tag}: {e} (the light root provider needs it; use your own node or an archive-capable endpoint)"
                 ));
-                return false;
+                    return false;
+                }
             }
         }
     }
@@ -387,6 +426,10 @@ fn check(probe: bool, as_json: bool) -> Result<bool, Error> {
         let explicit = explicit_vars();
         env = record::derive_env(knobs, record, &explicit, &hs_dir);
         let (urls, source) = rpcs_in_use(&env, &explicit);
+        let urls = urls.unwrap_or_else(|e| {
+            findings.fail(e);
+            Vec::new()
+        });
         let overridden = source != "the record";
         if overridden {
             findings.ok(format!(
@@ -398,11 +441,7 @@ fn check(probe: bool, as_json: bool) -> Result<bool, Error> {
         let mut good = 0;
         for url in &urls {
             // An operator's URL may carry an API key in its path: show the origin only.
-            let shown = if overridden {
-                rpc::origin(url)
-            } else {
-                url.clone()
-            };
+            let shown = rpc::origin(url);
             if probe_rpc(url, &shown, record, &env, &mut findings) {
                 good += 1;
             }
@@ -580,7 +619,8 @@ fn explicit_vars() -> BTreeMap<String, String> {
     let knob_names: Vec<&str> = knobs::KNOBS.iter().map(|k| k.env).collect();
     std::env::vars()
         .filter(|(key, value)| {
-            !value.trim().is_empty()
+            (!value.trim().is_empty()
+                || matches!(key.as_str(), "SHADENET_RPC_URL" | "SHADE_TREE_RPC_URL"))
                 && (key.starts_with("SHADE_TREE_")
                     || (key.starts_with("SHADENET_") && !knob_names.contains(&key.as_str())))
         })

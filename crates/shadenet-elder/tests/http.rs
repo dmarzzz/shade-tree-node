@@ -714,7 +714,7 @@ fn the_incident_feed_is_signed_and_the_webhook_needs_its_token() {
 }
 
 /// A stub JSON-RPC endpoint that answers every `eth_call` with `true` and counts the requests.
-fn staked_rpc() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+fn staked_rpc(mode: &'static str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let url = format!("http://{}", listener.local_addr().expect("addr"));
     let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -750,10 +750,40 @@ fn staked_rpc() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
             let request: Value =
                 serde_json::from_str(text.split("\r\n\r\n").nth(1).unwrap_or("{}"))
                     .unwrap_or(Value::Null);
-            let reply = format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":\"0x{:064x}\"}}",
-                request["id"], 1
-            );
+            let result = match request["method"].as_str() {
+                Some("eth_chainId") if mode == "down" => {
+                    continue;
+                }
+                Some("eth_chainId") => {
+                    serde_json::json!(if mode == "wrong" { "0x2" } else { "0x1" })
+                }
+                Some("eth_blockNumber") => serde_json::json!("0x42"),
+                Some("eth_getBlockByNumber")
+                    if request["params"] == serde_json::json!(["0x40", false]) =>
+                {
+                    serde_json::json!({"number":"0x40", "timestamp": format!("0x{:x}", if mode == "stale" {1} else {shadenet_service::clock::now_secs()})})
+                }
+                Some("eth_call")
+                    if request["params"][0]["to"] == REGISTRY
+                        && request["params"][1] == "0x40"
+                        && request["params"][0]["data"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .starts_with(&format!(
+                                "0x{}",
+                                hex::encode(shadenet::eth::selector("isStaked(address)"))
+                            )) =>
+                {
+                    serde_json::json!(if mode == "ok" {
+                        format!("0x{:064x}", 1)
+                    } else {
+                        mode.to_string()
+                    })
+                }
+                _ => Value::Null,
+            };
+            let reply =
+                serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result}).to_string();
             let _ = stream.write_all(
                 format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
@@ -791,12 +821,15 @@ fn the_stake_check_fails_over_from_a_dead_rpc_to_the_next_in_the_list() {
     let node = Node::new(0x22);
     assert_eq!(node.onion, vectors["onion"].as_str().expect("onion"));
 
-    let (healthy, hits) = staked_rpc();
-    let list = format!("{}, {healthy}", dead_rpc());
+    let (healthy, hits) = staked_rpc("ok");
+    let (down, attempts) = staked_rpc("down");
+    let list = format!("{down}, {healthy}");
     let elder = Elder::spawn(&[
         ("SHADE_TREE_BOOTNODE_ADMISSION", "stake"),
         ("SHADE_TREE_GATEWAY_REGISTRY", REGISTRY),
         ("SHADE_TREE_RPC_URL", &list),
+        ("SHADE_TREE_CHAIN_ID", "1"),
+        ("SHADE_TREE_CONFIRMATIONS", "2"),
     ]);
     let announce = node.announce(100, "s1");
     let staked = format!(
@@ -813,9 +846,42 @@ fn the_stake_check_fails_over_from_a_dead_rpc_to_the_next_in_the_list() {
     assert_eq!(accepted.json()["staked"], true);
     assert_eq!(
         hits.load(std::sync::atomic::Ordering::Relaxed),
-        1,
-        "the healthy endpoint answered the one stake read"
+        4,
+        "the healthy endpoint answered the full stake read"
     );
+    assert!(attempts.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    for mode in [
+        "wrong",
+        "stale",
+        "0x",
+        "invalid",
+        "0x0000000000000000000000000000000000000000000000000000000000000002",
+    ] {
+        let (backup, hits) = staked_rpc(mode);
+        let list = format!(
+            "{}, {}/SENTINEL_PATH?q=SENTINEL_QUERY",
+            dead_rpc(),
+            backup.replace("http://", "http://user:SENTINEL_PASS@")
+        );
+        let elder = Elder::spawn(&[
+            ("SHADE_TREE_BOOTNODE_ADMISSION", "stake"),
+            ("SHADE_TREE_GATEWAY_REGISTRY", REGISTRY),
+            ("SHADENET_CHAIN_ID", "1"),
+            ("SHADENET_CONFIRMATIONS", "2"),
+            ("SHADENET_RPC_URL", &list),
+        ]);
+        for _ in 0..2 {
+            let before = hits.load(std::sync::atomic::Ordering::Relaxed);
+            let rejected = elder.post("/announce", &staked);
+            assert!(!String::from_utf8_lossy(&rejected.body).contains("SENTINEL"));
+            assert!(String::from_utf8_lossy(&rejected.body)
+                .contains("stake-check-failed:provider-unavailable"));
+            assert!(
+                hits.load(std::sync::atomic::Ordering::Relaxed) > before,
+                "invalid verdict cached"
+            );
+        }
+    }
 }
 
 /// The list comes from `--rpc-url` (repeatable or comma-separated), else the environment under
@@ -831,6 +897,7 @@ fn the_rpc_list_comes_from_the_flag_the_environment_or_the_record() {
             .env("SHADENET_STATE", &dir)
             .env("SHADE_TREE_BOOTNODE_PORT", "0")
             .env("SHADE_TREE_GATEWAY_REGISTRY", REGISTRY)
+            .env("SHADE_TREE_CHAIN_ID", "11155111")
             .envs(env.iter().copied())
             .output()
             .expect("run");

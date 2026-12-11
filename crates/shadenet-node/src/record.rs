@@ -598,7 +598,9 @@ pub(crate) fn derive_env(
         );
     }
     for (key, value) in explicit {
-        if !value.trim().is_empty() {
+        if !value.trim().is_empty()
+            || matches!(key.as_str(), "SHADENET_RPC_URL" | "SHADE_TREE_RPC_URL")
+        {
             out.insert(key.clone(), value.clone());
         }
     }
@@ -612,7 +614,16 @@ pub(crate) fn redact(env: &BTreeMap<String, String>) -> BTreeMap<String, String>
             let secret = ["_KEY", "_SIG", "_TOKEN", "_SECRET"]
                 .iter()
                 .any(|suffix| k.ends_with(suffix));
-            let shown = if secret && !v.is_empty() {
+            let shown = if matches!(k.as_str(), "SHADENET_RPC_URL" | "SHADE_TREE_RPC_URL") {
+                shadenet_service::rpc::parse_urls(std::iter::once(v.as_str()), k)
+                    .map(|urls| {
+                        urls.iter()
+                            .map(|u| shadenet_service::rpc::origin(u))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_else(|_| "[invalid RPC list]".into())
+            } else if secret && !v.is_empty() {
                 format!("{}…", v.chars().take(6).collect::<String>())
             } else {
                 v.clone()
