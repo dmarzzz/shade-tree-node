@@ -405,6 +405,12 @@ No contract source and no deployed bytecode changes.
   node links.
 - Known JavaScript node behaviours the port will not copy are listed in the ADR.
 
+### Public Sepolia staking guide (#478 MN0)
+
+The guide and the client's identity diagnostic now point members to local identity setup and
+explain which public value to share with a sponsor. Registration, admission, exit and withdrawal
+examples use `shadenet`.
+
 ### Get access page: the terminal path is the keyless command
 
 - The Get access page and the agent brief on the landing page now show

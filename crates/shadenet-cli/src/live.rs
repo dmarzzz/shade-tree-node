@@ -1750,7 +1750,7 @@ fn doctor(args: DoctorArgs, ctx: &Context) -> ExitCode {
                                 "identity",
                                 format!("{} is missing identitySecret or leaf", path.display()),
                                 "the file is not an identity file (or is a public commitment only)",
-                                "use the identity.json that `shadenet init` or the Get access page wrote; a sponsor gets only the commitment, never this file",
+                                "use the identity.json written by `shadenet init` for this membership. Share only the public identity commitment with a sponsor",
                             ),
                         });
                         if let Some(mode) = mode_of(path) {
