@@ -10,23 +10,74 @@ contract/runtime record for other fleets rather than silently reviving the histo
 ## ShadeNet: deploy from `economics.json` (current)
 
 The ShadeNet staking contracts are deployed by one wrapper,
-[`scripts/deploy-contracts.mjs`](../scripts/deploy-contracts.mjs), from one input per network:
-`network/<network>/economics.json` (tiers and bonds, default tier, unbonding, slash split,
-session tickets). The wrapper validates that file, checks that the pinned
-Poseidon libraries exist on the chain, runs `DeployRegistry.s.sol` with the key in the
-environment (never argv), reads every constructor value, getter and runtime bytecode back
-through the preflight on-chain gate, and writes `network/<network>/deployment.json` plus an
-audit trail in `contracts-deploy.json` (commit, economics and artifact-lock hashes, every
+[`scripts/deploy-contracts.mjs`](../scripts/deploy-contracts.mjs), on any chain the
+`public-stake-v1` profile allows. The allowlist is one table,
+[`packages/node/lib/stake-profiles.mjs`](../packages/node/lib/stake-profiles.mjs): Sepolia
+(11155111) and Ethereum mainnet (1). The record validator, the controller preflight, the wrapper
+and the bytecode manifest check read it, and `DeployRegistry.s.sol` carries a Solidity copy that a
+selftest holds equal. Nothing in the wrapper is specific to one chain, and nothing is taken from
+another network's files. Each network supplies its own inputs:
+
+| Input | Where | What it decides |
+|---|---|---|
+| Economics | `network/<network>/economics.json` | tiers and bonds, default tier, unbonding, slash split, session tickets, and `chainId`: the chain the network is on |
+| Rehearsal marker | `"rehearsal": true` in the same file | exempts the network from the production gate (below); honoured on testnets only |
+| Record template | `network/<network>/deployment.json` if it exists, else `--record-template <file>` | everything in the record that is not the staked root: protocol, rate policy, services, Elder, artifacts, and the network's own `security` block and `admission.operatorAuthorization` |
+| GatewayRegistry | the template's `elder.gatewayRegistry`, or `--gateway-registry` | the registry the record points Elders at; it is reused, never deployed here, and must have code on the network's chain |
+| Deploy RPC | `--rpc-url` or `SHADE_TREE_RPC_URL` | where transactions go, and the fork source. Only Sepolia has a public default |
+| Record RPC | `--record-rpc-url` | the public endpoints written into the record. On Sepolia it defaults to the deploy RPC; on any other chain a real deploy must name it |
+
+The wrapper validates the economics, resolves the chain (`chainId` in the file, or `--chain-id`
+when the file names none; both must agree and be on the allowlist), and refuses an RPC whose
+`eth_chainId` is any other chain. It builds the record it would write with stand-in addresses and
+runs both record validators on it before a transaction is sent, so a record that cannot be
+committed (an `http://127.0.0.1` deploy RPC as the record's RPC, a URL with credentials) stops the
+run before the spend, not after it. It checks that the registry has code and that the pinned
+Poseidon libraries match the manifest's hashes on that chain, runs `DeployRegistry.s.sol` with
+the key in the environment (never argv) and the chain id it expects
+(`SHADE_TREE_EXPECTED_CHAIN_ID`), reads every constructor value, getter and runtime bytecode back
+through the preflight on-chain gate, and writes `network/<network>/deployment.json` plus an audit
+trail in `contracts-deploy.json` (chain id, commit, economics and artifact-lock hashes, every
 CREATE transaction).
 
-| Network | Economics | Proving keys | Broadcast allowed |
+**The production gate.** Every `--broadcast` and `--from-broadcast` needs final economics (H2)
+and ceremony keys (H3). The gate reads a field, never the network's name: the only exemption is
+a network whose `economics.json` says `"rehearsal": true` on a chain that allows rehearsals
+(Sepolia). A `--fork` run sends nothing real and is never gated.
+
+| Network | Chain | Marked rehearsal | Broadcast allowed |
 |---|---|---|---|
-| `sepolia-staging` | placeholder (small bonds) | dev setup | yes |
-| `sepolia` (production) | `status: "final"` only (H2) | ceremony keys only (H3) | yes, after both gates |
+| `sepolia-staging` | 11155111 | yes | yes, with placeholder economics and dev keys |
+| `sepolia` (production) | 11155111 | no | after `status: "final"` (H2) and ceremony keys (H3) |
+| `mainnet` | 1 | no (and the marker would not be honoured on chain 1) | no: `network/mainnet/economics.json` is a placeholder that copies the Sepolia numbers until the mainnet economics are decided (#478) |
+
+**The Poseidon libraries, once per chain.** The four contracts link `PoseidonT2` and
+`PoseidonT3`. `deploy/v4/public-stake-v1-bytecode.json` pins where they are on each chain
+(`libraryAddresses`, keyed by chain id; the contract and library hashes are the same on every
+chain because link references are zeroed before hashing). A chain with no pinned pair gets one
+first:
 
 ```sh
-# Rehearse on an anvil fork of Sepolia: deploy, read back, then register -> exit -> 24 h -> withdraw
-# -> slash with real Groth16 proofs. Writes nothing under network/.
+# Rehearse on a fork of the network's chain: creates both, checks their runtime against the
+# manifest, prints the gas. Writes nothing.
+node scripts/deploy-contracts.mjs --network <network> --deploy-libraries --fork --rpc-url <url>
+# For real: writes the pair into the manifest under the chain id and writes
+# network/<network>/libraries-deploy.json (deployer, transactions, gas). Commit both, then
+# deploy the contracts.
+node scripts/deploy-contracts.mjs --network <network> --deploy-libraries --broadcast --rpc-url <url>
+```
+
+The library broadcast starts only when the deployer can pay for all six creations (the two
+libraries, then the four contracts) at four times the current gas price. Measured on a chain id 1
+Anvil on 2026-12-11: PoseidonT2 2,323,240 gas, PoseidonT3 3,612,854, the four contracts
+3,733,497, all six 9,669,591. The budget is 8,000,000 for the libraries (their 1.3x gas limits,
+or the node's own estimate when that is higher) plus 5,000,000 for the contracts. A `--fork`
+rehearsal of the contracts on a chain with no pinned pair creates the libraries on the fork
+first, so it exercises all six creations.
+
+```sh
+# Rehearse on an anvil fork of the network's chain: deploy, read back, then register -> exit ->
+# 24 h -> withdraw -> slash with real Groth16 proofs. Writes nothing under network/.
 node scripts/deploy-contracts.mjs --network sepolia-staging --fork
 node scripts/deploy-contracts.mjs --network sepolia --fork
 
@@ -41,6 +92,19 @@ scripts/staging-up.sh
 # Smoke the real deploy. It stops after the exit; rerun with --resume after unbonding.
 SHADE_TREE_SMOKE_KEY=... node scripts/smoke-staking.mjs --rpc-url <url> --contract <set>
 ```
+
+A network on another chain runs the same commands with its own inputs. For a chain with no public
+default RPC and a network with no record yet, that is:
+
+```sh
+node scripts/deploy-contracts.mjs --network <network> --broadcast --verify \
+  --rpc-url <your node or provider> --record-rpc-url <public https endpoint>[,<fallback>] \
+  --record-template <pending record for this network>
+```
+
+`scripts/deploy-contracts.anvil.selftest.mjs` runs this whole path, libraries included, on an
+Anvil started with `--chain-id 1` (no fork), with a network called `mainnet` in a temp directory.
+It needs `anvil` and `forge` and sends nothing to a live chain.
 
 The launch (M8) reruns exactly these commands against `sepolia` after H2 sets
 `network/sepolia/economics.json` to `final` and H3's adoption PR lands the ceremony keys; the
@@ -97,6 +161,8 @@ or any L2 by changing only `--rpc-url` and the env.
 | `SHADE_TREE_WITHDRAW_VERIFIER` | `0` (⇒ deploy) | pre-deployed `IWithdrawVerifier` address (must take `(commitment, limit, context, proof)`). |
 | `SHADE_TREE_DEPLOY_REAL_VERIFIER` | `0` | `1` = deploy the REAL Groth16 `WithdrawVerifier` when `SHADE_TREE_WITHDRAW_VERIFIER` is unset (else the Mock). |
 | `SHADE_TREE_COMMITMENT_HASHER` | `0` (⇒ deploy `RateCommitmentHasher`) | pre-deployed `ICommitmentHasher` address (must implement the TIERED `commitmentOf(secret, limit)`; the rln-v3 hasher `0x08F9a754…ae6D` pins K=8 and cannot be reused). |
+| `SHADE_TREE_PUBLIC_STAKE_PROFILE` | `0` | `1` = the `public-stake-v1` profile: only on a chain of its allowlist (Sepolia, Ethereum mainnet) that also equals `SHADE_TREE_EXPECTED_CHAIN_ID`, the live registry reused, the in-repo hasher and real Groth16 exit verifier, the 3720-second `F+E+C` floor. `scripts/deploy-contracts.mjs` sets it. |
+| `SHADE_TREE_EXPECTED_CHAIN_ID` | `0` (⇒ the public profile refuses) | the chain this run is for. Under the public profile the script reverts before `startBroadcast()` unless `block.chainid` equals it, so an RPC on the wrong allowed chain cannot take the deploy. `scripts/deploy-contracts.mjs` sets it from the network's economics. |
 | `SHADE_TREE_RPC_URL` | `http://127.0.0.1:8545` | endpoint; also recorded into the output JSON. |
 | `SHADE_TREE_DEPLOY_OUT` | `contracts/deployed.local.json` | JSON output path. Point at a scratch file for simulation; leave default for the real deploy so the gateway/lib pick the addresses up. |
 

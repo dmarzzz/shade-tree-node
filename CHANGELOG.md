@@ -18,6 +18,74 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
   `npm audit --omit=dev --audit-level=high` was clean on 8.23.1 too. The bump lands before they are
   ingested, when the required supply-chain audit would otherwise turn red again.
 
+### Deploy tooling accepts any allowed chain (#478 MN1; mainnet placeholder economics, MN0)
+
+No contract changed and nothing was deployed. The public-stake-v1 deploy path no longer assumes
+Sepolia; it takes the chain from the network and holds it to one allowlist.
+
+- **One allowlist.** `packages/node/lib/stake-profiles.mjs` says which chains a staked-admission
+  profile may live on: `public-stake-v1` allows Sepolia (11155111) and Ethereum mainnet (1). The
+  record validator (`network-record.mjs`), the controller preflight (`deploy/v4/preflight.mjs`),
+  the deploy script and the bytecode manifest check read it. A chain id of the wrong type (`"1"`)
+  is refused. `packages/sdk` and the Rust crates still carry their own checks.
+- **Preflight.** The shape check uses the allowlist, and the on-chain gate compares the RPC's
+  `eth_chainId` with the record's `admission.roots.staked.chainId`, not with a constant: an RPC on
+  the other allowed chain is still refused.
+- **`scripts/deploy-contracts.mjs`.** The `SEPOLIA` constant is gone. A network names its chain in
+  `network/<net>/economics.json` (`chainId`), or `--chain-id` does when the file names none; the
+  two must agree. That id is what the RPC must report and what the forge run, the broadcast
+  folder, the record, `contracts-deploy.json`, `forge verify-contract --chain` and the Sourcify
+  URL use. Only Sepolia has default RPCs; any other chain needs `--rpc-url` (or
+  `SHADE_TREE_RPC_URL`). `network/sepolia/economics.json` and
+  `network/sepolia-staging/economics.json` gain `"chainId": 11155111`, so existing commands run
+  unchanged.
+- **Production gate by field, not by name.** The gate (final economics, ceremony keys) used to
+  apply only to a network called `sepolia`, so a network called `mainnet` would have broadcast from
+  placeholder numbers. It now applies to every `--broadcast` and `--from-broadcast`. The one
+  exemption is `"rehearsal": true` in the network's `economics.json`, honoured only on a chain that
+  allows rehearsals (Sepolia). `network/sepolia-staging/economics.json` carries the marker.
+- **The record is built from the network's own inputs.** A new record was seeded from
+  `network/sepolia/deployment.json`: its protocol, rate policy, artifacts and security block
+  (scope `disposable-research`), a fixed staging sentence, an operator authorization naming a
+  person, and Sepolia's GatewayRegistry as the default. Now the base is the network's own
+  `deployment.json` or `--record-template <file>`, which must carry its own `security` block and
+  `admission.operatorAuthorization`; with neither the script stops. The GatewayRegistry comes from
+  the template or `--gateway-registry`, and an address with no code on the network's chain is
+  refused.
+- **The record is checked before the spend.** The script builds the record with stand-in
+  addresses and runs both validators on it before anything is sent. Before, a deploy through an
+  own node (`http://127.0.0.1:8545`) mined four creations and then stopped on "record is invalid".
+  `--record-rpc-url` names the public endpoints the record carries; on Sepolia it defaults to the
+  deploy RPC, on any other chain a real deploy must pass it.
+- **`contracts/script/DeployRegistry.s.sol`.** The public profile's `require(block.chainid ==
+  11155111)` is now two checks before `startBroadcast()`: the chain is on the profile's allowlist
+  (a Solidity copy of the table; `stake-profiles.selftest.mjs` fails if it differs), and it equals
+  `SHADE_TREE_EXPECTED_CHAIN_ID`, which the wrapper sets from the network. The script is tooling,
+  not deployed bytecode: the bytecode manifest is unchanged apart from its address table.
+- **Ansible.** `deploy/v4/ansible` no longer asserts `chainId == 11155111`. The preflight task that
+  runs before the first mutation owns the chain check.
+- **Poseidon libraries per chain.** `deploy/v4/public-stake-v1-bytecode.json` keys
+  `libraryAddresses` by chain id and stays `schemaVersion` 1 (the preflight reads the manifest from
+  the commit a record pins, and never reads the addresses). The earlier flat pair still reads, as
+  Sepolia's. `check-bytecode-manifest.mjs --build` links with the pair the manifest pins, so
+  `package.json`, `scripts/test-all.mjs` and CI no longer repeat the two addresses.
+- **`--deploy-libraries`** (with `--fork` or `--broadcast`) creates PoseidonT2 and PoseidonT3 on a
+  chain that has none pinned, holds their runtime to the manifest's hashes, and on a broadcast
+  writes the pair into the manifest and the transactions and gas into
+  `network/<net>/libraries-deploy.json`. A contract deploy on a chain with no pinned pair is
+  refused; a `--fork` rehearsal there creates them on the fork first.
+- **Gas gate for all six creations.** `DEPLOY_GAS` (5,000,000) covers the four contracts only. The
+  library broadcast now requires 8,000,000 for the libraries (or 1.3x the node's own estimate when
+  higher) plus the 5,000,000, at four times the gas price. Measured on a chain id 1 Anvil
+  (2026-12-11): libraries 5,936,094 gas, the four contracts 3,733,497, all six 9,669,591.
+- **`network/mainnet/economics.json`** is a placeholder: `status: "placeholder"`, chain id 1, the
+  Sepolia numbers, and a `decisionRef` that says nobody has decided them. The gate refuses to
+  broadcast from it. There is no mainnet record.
+- Tests: `stake-profiles.selftest.mjs` (new), `deploy-contracts.anvil.selftest.mjs` (new: the
+  whole path on an Anvil with `--chain-id 1`, no fork; it runs in the Foundry CI job),
+  `test/DeployRegistry.profile.t.sol` (chain 1 deploys, every unlisted chain and the wrong allowed
+  chain revert), and new cases in the deploy, preflight, record and Ansible selftests.
+
 ### Node: canonical RLN signals and fail-closed spent snapshots (#444)
 
 - Both node runtimes (Rust `shadenet-node` and the JS gateway) now refuse to start when the

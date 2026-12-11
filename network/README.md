@@ -51,7 +51,23 @@ next endpoint on a transport failure, and `deploy/v4/preflight.mjs` checks each 
 Put a full-history endpoint first: during the M7 rehearsal a pooled public RPC answered
 `eth_getLogs`, a deploy receipt and archive reads with nothing, and every client that trusted
 it built a wrong member tree. `scripts/deploy-contracts.mjs` writes the list from
-`SHADE_TREE_RPC_URL` / `--rpc-url` (comma-separated; default ethpandaops then publicnode).
+`--record-rpc-url` (comma-separated). On Sepolia it defaults to the deploy RPC
+(`SHADE_TREE_RPC_URL` / `--rpc-url`; default ethpandaops then tenderly); on any other chain a
+real deploy must name the record's endpoints, because the deploy RPC may be the operator's own
+node or a provider URL with a key in it.
+
+### Which chain (`economics.json` `chainId`, `admission.roots.staked.chainId`)
+
+A network is on one chain. `network/<name>/economics.json` names it (`chainId`), the deploy
+script takes every chain-dependent step from that value, and the record it writes carries it in
+`admission.roots.staked.chainId`. A `public-stake-v1` record is valid only on a chain the profile
+allows: Sepolia (11155111) or Ethereum mainnet (1), one table in
+`packages/node/lib/stake-profiles.mjs`. The deploy preflight also requires the RPC to report
+exactly the record's chain.
+
+`network/mainnet/` holds only a placeholder `economics.json` (`status: "placeholder"`, the Sepolia
+numbers, no decision behind them). There is no mainnet record and nothing is deployed there; the
+deploy script refuses to broadcast from a placeholder.
 
 Local anvil deploys write `contracts/deployed.local.json` (gitignored) instead — only
 real networks get a committed `network/<name>/` record.
