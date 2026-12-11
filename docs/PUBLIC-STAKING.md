@@ -56,29 +56,37 @@ close with reason `payload-limit`.
 
 ## Member flow
 
-The privacy-first browser flow is available at
-[shadenet.xyz/stake](https://shadenet.xyz/stake/). It generates the
-identity entirely in the tab, requires a plaintext recovery download before staking, and calls the
-pinned contract through the user's injected wallet. The static page has no identity or commitment
-API and stores neither in browser storage. Loading any website can still expose an IP address to its
-host, and the injected wallet/RPC sees the public transaction.
-
-For agents and terminals, the released Rust client uses the bundled live Sepolia record by default:
+Start on the machine that will use the membership. The released Rust client uses the bundled
+Sepolia record by default.
 
 ```bash
-shade-tree enroll --out identity.json
-shade-tree register-member --identity identity.json
-# or, from a key you hold: chmod 600 funded-sepolia.key; add --key-file funded-sepolia.key
-shade-tree member-status --identity identity.json --json
-(umask 077; set -C; shade-tree proxy-token > proxy-token.txt)
-shade-tree proxy --identity identity.json --token-file proxy-token.txt
+shadenet init
 ```
 
-`register-member --identity` validates that the private secret, public leaf, and exact tier match
-before the first RPC call. The file stays local; the locally signed registration transaction contains
-only its identity commitment and tier; the contract derives the leaf. The payer can instead sponsor an
-agent by registering only the agent's public decimal identity commitment (never its leaf), but the sponsor bears the slashing risk and does
-not control the later refund.
+`init` writes the identity, proxy token and configuration locally. Back up the identity file
+before staking. The current client prints the **public identity commitment**. Choose one way
+to register it.
+
+- **Wallet in the browser.** Paste the public identity commitment into the Get access page,
+  or give it to a sponsor to paste. The payer confirms the Sepolia transaction in their wallet.
+  Keep the identity file on the member's machine. A member leaf is a different value and cannot
+  be used in the commitment field. If your client prints only a leaf, use the terminal command
+  below. [Get access](https://shadenet.xyz/stake/)
+- **Terminal.** Run `shadenet register-member --identity ~/.config/shadenet/identity.json`.
+  With the default funding wallet the client prints the address and amount of Sepolia ETH to
+  send. To pay from an existing key, add `--key-file funded-sepolia.key` and restrict its
+  permissions with `chmod 600 funded-sepolia.key` before running the command.
+
+The transaction publishes the commitment and tier. The contract derives the member leaf. A
+sponsor pays the bond and bears the slashing risk. The member controls the refund recipient.
+The staking site's host can see a visitor's IP address, and the wallet's RPC sees the transaction.
+
+After registration, wait for admission and start the proxy on the member's machine.
+
+```bash
+shadenet status --wait
+shadenet proxy
+```
 
 The JavaScript SDK and Rust client both read the Elder, signer, current staking contract, RPC,
 deployment block, tier, and rate policy from the bundled deployment record. Explicit flags and
@@ -104,12 +112,12 @@ recoverable storage.
 The live Rust binary implements the complete ZK-authorized lifecycle:
 
 ```bash
-# Any separately funded Sepolia wallet may pay gas; it need not be the staking wallet.
-shade-tree exit-member --identity identity.json --key-file gas.key
-shade-tree member-status --identity identity.json
+# Any separately funded Sepolia wallet may pay gas.
+shadenet exit-member --identity ~/.config/shadenet/identity.json --key-file gas.key
+shadenet member-status --identity ~/.config/shadenet/identity.json
 
-# After the reported 24-hour unbonding deadline:
-shade-tree withdraw-member --identity identity.json \
+# Once the reported unbonding deadline has passed, supply your Sepolia recipient address.
+shadenet withdraw-member --identity ~/.config/shadenet/identity.json \
   --recipient 0xFRESH_RECIPIENT --key-file gas.key
 ```
 
