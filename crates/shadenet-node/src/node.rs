@@ -318,11 +318,14 @@ impl ShadeNode {
             }
             _ => None,
         };
-        let spent = Arc::new(SpentSet::new(
-            config.epoch_seconds(),
-            config.replay_window(),
-            config.spent_state_file().cloned(),
-        ));
+        let spent = Arc::new(
+            SpentSet::new(
+                config.epoch_seconds(),
+                config.replay_window(),
+                config.spent_state_file().cloned(),
+            )
+            .map_err(Error::Operator)?,
+        );
         let budget = Arc::new(Budget::new(
             config.max_payload_bytes(),
             config.epoch_seconds(),
