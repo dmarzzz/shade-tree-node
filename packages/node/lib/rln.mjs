@@ -32,6 +32,8 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
 import { createRequire } from "node:module";
+import os from "node:os";
+import { makeCurveInit } from "./prover-workers.mjs";
 import { loadArtifactSet, loadProverSets, resolveArtifact, selectArtifact, artifactIdOf, builtinArtifactId } from "./zk-artifacts.mjs";
 
 import {
@@ -295,6 +297,24 @@ export function newGroup(rateCommitments = []) {
   return g;
 }
 
+// groupFromLeafArray(leaves) -> the same tree as newGroup(leaves), built bottom-up in one pass.
+// newGroup appends leaf by leaf, and every append rehashes that leaf's whole depth-20 path, so a
+// long replay hashes each upper node many times over. The Group constructor instead takes the
+// leaf array and hashes each node of the tree once, level by level. Same leaves in the same
+// order, same zero value, same depth: the same tree and root. `leaves` may hold the tree's zero
+// value at vacated slots (zero-in-place removal). The constructor copies the array (BigInt map),
+// so the caller keeps ownership of `leaves`.
+export function groupFromLeafArray(leaves) {
+  return new RLNGroup(RLN_IDENTIFIER, TREE_DEPTH, leaves);
+}
+
+// The tree's leaf zero value (what a vacated slot holds), from an empty group: 20 hashes, once.
+let treeZero = null;
+export function groupZeroValue() {
+  if (treeZero === null) treeZero = new RLNGroup(RLN_IDENTIFIER, TREE_DEPTH).zeroValue;
+  return treeZero;
+}
+
 // Build a group from a list of identities (test helper). Each entry is an Identity (default
 // tier) or `{ identity, limit }` for a tiered member — ONE tree holds every tier.
 export function groupFromIdentities(identities) {
@@ -359,8 +379,20 @@ function getVerifier(id, vkey) {
 // real tunnel) and any gateway serving concurrent tunnel proofs. Serialize ALL snarkjs work
 // behind one promise-chain mutex. Proving is ~0.4s; overlapping callers simply queue.
 let _snarkLock = Promise.resolve();
+// Size the snarkjs worker pool before the first prove or verify builds it (SHADE_TREE_PROVER_WORKERS,
+// default min(cpus, 4); packages/node/lib/prover-workers.mjs says why). Built through the snarkjs
+// that rlnjs itself requires, so the engine it caches is the one every later proof uses. Runs
+// inside the lock, so no other prove or verify made through this module can start (and build an
+// uncapped pool) during the build. The os.cpus() override is process-global while the build is
+// awaited; the lock does not cover snarkjs calls made outside this module or other os.cpus()
+// readers. A no-op once the engine exists.
+const ensureCurve = makeCurveInit({
+  buildCurve: () => requireFromRln("snarkjs").curves.getCurveFromName("bn128"),
+  osModule: os,
+});
 function withSnarkLock(fn) {
-  const run = _snarkLock.then(fn, fn);
+  const guarded = () => ensureCurve().then(fn);
+  const run = _snarkLock.then(guarded, guarded);
   _snarkLock = run.then(() => {}, () => {}); // keep the chain alive regardless of outcome
   return run;
 }

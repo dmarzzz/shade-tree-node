@@ -23,6 +23,7 @@
 // encoded as such and called out in the header of each role block below.
 
 import { onionToPubkey } from "./directory.mjs";
+import { parseProverWorkers, MAX_PROVER_WORKERS } from "./prover-workers.mjs";
 
 // BN254 (alt_bn128) scalar field prime — the field the RLN secret / Poseidon operate in.
 // Inlined (not imported from packages/node/lib/rln.mjs) so this validator stays dependency-light and pure:
@@ -206,8 +207,21 @@ function checkRequired(env, name, validator, problem, errors) {
   if (!validator(env[name])) errors.push({ var: name, problem });
 }
 
-function checkOptional(env, name, validator, problem, errors) {
+function checkOptional(env, name, validator, problem, errors, opts) {
+  // `raw`: the validator is TOTAL and owns the absent/default case, so it gets the raw value with
+  // no presence check (which would call String() on it). Used where the runtime parser decides.
+  if (opts && opts.raw) {
+    if (!validator(env[name])) errors.push({ var: name, problem });
+    return;
+  }
   if (present(env, name) && !validator(env[name])) errors.push({ var: name, problem });
+}
+
+// SHADE_TREE_PROVER_WORKERS: same verdict as the runtime parser (prover-workers.mjs), on the raw
+// value. Absent, null, empty and whitespace-only are the default; hostile types are rejected,
+// never coerced. The cpu count does not affect ok, only the default size.
+function isProverWorkersSetting(v) {
+  return parseProverWorkers(v, 1).ok === true;
 }
 
 function checkMetricsPortCollision(env, errors, serviceVar, serviceDefault, serviceLabel) {
@@ -222,8 +236,9 @@ function checkMetricsPortCollision(env, errors, serviceVar, serviceDefault, serv
 }
 
 // ---- role field specifications ----------------------------------------------
-// Field = [ VAR_NAME, validator, problem-message ]. `required` fails when absent OR malformed;
-// `optional` fails only when PRESENT and malformed. Cross-field conditionals (which cannot be a
+// Field = [ VAR_NAME, validator, problem-message, opts? ]. `required` fails when absent OR malformed;
+// `optional` fails only when PRESENT and malformed, except with `{ raw: true }`, where the total
+// validator sees the raw value (absent included) and alone decides. Cross-field conditionals (which cannot be a
 // flat list) are the per-role `conditional(env, errors)` callbacks below.
 
 const P_ONION = "must be a 56-char v3 .onion address (checksum-valid)";
@@ -242,6 +257,7 @@ const P_URL = "must be an http(s)/ws(s) URL";
 const P_FIELD = "must be a positive field-element secret (0x-hex or decimal, non-zero mod field)";
 const P_POSINT = "must be a positive integer";
 const P_NONNEG = "must be a non-negative integer";
+const P_WORKERS = `must be an integer 1..${MAX_PROVER_WORKERS} (unset or empty = min(cpus, 4))`;
 const P_ADMISSION = "must be one of: open, stake";
 const P_STAKEMODE = "must be one of: onchain, mock";
 const P_ROOTPROV = "must be one of: node, light";
@@ -325,6 +341,7 @@ export const ROLE_SPECS = {
       ["SHADE_TREE_EPOCH_SECONDS", isPosInt, P_POSINT],
       ["SHADE_TREE_SLOTS", isPosInt, P_POSINT],
       ["SHADE_TREE_RLN_IDENTIFIER", isPosInt, P_POSINT],
+      ["SHADE_TREE_PROVER_WORKERS", isProverWorkersSetting, P_WORKERS, { raw: true }], // snarkjs worker pool, 1..64 (default min(cpus, 4))
     ],
     conditional(env, errors) {
       checkMetricsPortCollision(env, errors, "SHADE_TREE_GATEWAY_PORT", 8443, "node backend");
@@ -366,6 +383,7 @@ export const ROLE_SPECS = {
       ["SHADE_TREE_EPOCH_SECONDS", isPosInt, P_POSINT],
       ["SHADE_TREE_SLOTS", isPosInt, P_POSINT],
       ["SHADE_TREE_RLN_IDENTIFIER", isPosInt, P_POSINT],
+      ["SHADE_TREE_PROVER_WORKERS", isProverWorkersSetting, P_WORKERS, { raw: true }], // snarkjs worker pool, 1..64 (default min(cpus, 4))
       // SHADE_TREE_DIRECTORY is a filesystem path (no shape to check); presence is handled in the
       // conditional. SHADE_TREE_DIRECTORY_CACHE likewise.
     ],
@@ -435,7 +453,7 @@ export function validateConfig(role, env = process.env) {
   }
   const errors = [];
   for (const [name, validator, problem] of spec.required) checkRequired(env, name, validator, problem, errors);
-  for (const [name, validator, problem] of spec.optional) checkOptional(env, name, validator, problem, errors);
+  for (const [name, validator, problem, opts] of spec.optional) checkOptional(env, name, validator, problem, errors, opts);
   spec.conditional(env, errors);
   return { ok: errors.length === 0, errors };
 }
