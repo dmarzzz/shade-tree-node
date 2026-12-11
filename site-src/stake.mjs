@@ -27,8 +27,13 @@ export const CONTRACT = getAddress(RECORD_CONTRACT);
 // Ethereum mainnet and Sepolia both target 12 s slots; finality is two epochs behind head in the
 // normal case.
 const SLOT_SECONDS = 12;
-// Gas a register call needs, with room; only used to tell the visitor whether the wallet can pay.
-const REGISTER_GAS = 200_000n;
+// Gas a register call is priced at when the page says whether the wallet can pay. It is the
+// ceiling the clients reserve for the same call (REGISTER_GAS_CEILING in
+// crates/shadenet/src/member.rs and packages/node/lib/funding-wallet.mjs; the selftest holds the
+// three equal). Measured registrations cost 0.95M to 1.77M gas (docs/ECONOMICS.md), and the
+// wallet signs with its own estimate, so a figure under the real cost would call a wallet
+// "enough" that the send path then refuses. Only the verdict uses it; nothing is sent with it.
+export const REGISTER_GAS = 1_800_000n;
 const STEPS = ["setup", "stake", "start"];
 const PANELS = ["choose", ...STEPS, "details"];
 // Step, public commitment and the stake transaction survive a reload. Nothing here is secret.

@@ -8,6 +8,7 @@ import {
   CHAIN_ID,
   CONTRACT,
   DEFAULT_LIMIT,
+  REGISTER_GAS,
   STORAGE_KEY,
   TIERS,
   approxEth,
@@ -25,6 +26,7 @@ import { explainError, formatExplanation } from "../site-src/stake-errors.mjs";
 import { describeSetSize } from "../site-src/stake-live.mjs";
 import { COMMITMENT_PRINTED_FROM, PREVIEW_STATEMENT, PRIVACY_NOTE_HTML, agentBriefHtml, describeSlot, releaseAtLeast, renderStakePage } from "../site-src/stake-page.mjs";
 import { deriveIdentity, identityCommitmentOf } from "../packages/node/lib/identity-core.mjs";
+import { REGISTER_GAS_CEILING } from "../packages/node/lib/funding-wallet.mjs";
 import { GET as stakeHead, readStakeHead, STAKE_HEAD_SCHEMA } from "../docs/post/api/stake-head.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -200,6 +202,20 @@ check("the balance sentence prints each chain's own currency label, and never a 
   && describeBalance({ balanceWei: 10n ** 18n, tier: TIERS[0], gasPriceWei: 10n ** 9n, nativeLabel: chainFor(11155111).nativeLabel }).message === "1 Sepolia ETH, enough for the bond and gas."
   && /^under 0\.000001 ETH\. The bond and gas come to about/.test(describeBalance({ balanceWei: 1n, tier: TIERS[0], gasPriceWei: 10n ** 9n, nativeLabel: chainFor(17000).nativeLabel }).message)
   && !/\$\{CHAIN_NAME\} ETH/.test(source + pageSource));
+// Registration is priced at the ceiling the clients reserve for it. Measured registrations cost
+// 0.95M to 1.77M gas, so the old 200,000 figure called a wallet "enough" that could not pay.
+const GWEI = 10n ** 9n;
+const bondWei = TIERS[0].bondWei;
+const rustCeiling = BigInt((readFileSync(join(ROOT, "crates/shadenet/src/member.rs"), "utf8").match(/pub const REGISTER_GAS_CEILING: u64 = ([0-9_]+);/)?.[1] ?? "0").replaceAll("_", ""));
+const bondOnly = describeBalance({ balanceWei: bondWei + 200_000n * GWEI, tier: TIERS[0], gasPriceWei: GWEI });
+check("registration gas is the clients' own 1,800,000 ceiling: a wallet that covers the bond but not the gas is told how much it is short", REGISTER_GAS === 1_800_000n
+  && REGISTER_GAS === REGISTER_GAS_CEILING && REGISTER_GAS === rustCeiling
+  && !bondOnly.enough && /The bond and gas come to about [\d.]+ ETH, so this wallet needs about 0\.0016 ETH more\.$/.test(bondOnly.message)
+  && !describeBalance({ balanceWei: bondWei, tier: TIERS[0], gasPriceWei: GWEI }).enough
+  && !describeBalance({ balanceWei: bondWei + REGISTER_GAS * GWEI - 1n, tier: TIERS[0], gasPriceWei: GWEI }).enough
+  && describeBalance({ balanceWei: bondWei + REGISTER_GAS * GWEI, tier: TIERS[0], gasPriceWei: GWEI }).enough
+  && describeBalance({ balanceWei: bondWei, tier: TIERS[0], gasPriceWei: undefined }).enough
+  && !/200_000|200000/.test(source));
 const explained = [
   [{ code: 4001, message: "User rejected the request." }, /cancelled in the wallet/],
   [{ code: -32002, message: "Request of type 'wallet_requestPermissions' already pending" }, /already has a request open/],
