@@ -191,6 +191,8 @@ check("a wallet that lacks the chain is told which RPC endpoint the record hands
   return told > 0 && asked > told && /rpcUrls: \[RPC_URL\]/.test(source) && /nativeCurrency: \{ name: CHAIN\.currencyName, symbol: "ETH", decimals: 18 \}/.test(source)
     && new URL(RPC_URL).host === new URL(staked.rpcUrl).host;
 })());
+check("the landing hero's link to this page names no chain", /<a href="\.\/stake\/">Get access <span aria-hidden="true">&#8599;<\/span><\/a>/.test(landing)
+  && !/Sepolia|mainnet|Ethereum/.test(landing.match(/<div class="hero-actions">[\s\S]*?<\/div>/)?.[0] ?? "Sepolia"));
 check("the page says once, plainly, that ShadeNet is not Shade Network or Shade Protocol", count(html, /ShadeNet is not affiliated with Shade Network, Shade Protocol/g) === 1 && !/Shade Net\b/.test(html));
 check("copy rules: no em dash, no arrow, no question, the protocol is ShadeNet and a node is a Shade Tree node", (() => {
   const text = html.replace(/<script[\s\S]*?<\/script>|<[^>]+>/g, " ").replace(agentBriefHtml().replace(/&lt;/g, "<").replace(/&gt;/g, ">"), " ");
