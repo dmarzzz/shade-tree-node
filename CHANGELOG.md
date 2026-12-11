@@ -39,13 +39,14 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
   settings `check` verified. The node image now installs `obfs4proxy`.
 - Both sides accept the same lines: a numeric `address:port` (not port 0) and the 40-hex
   fingerprint are required, and a line with a control character, `#` or `\` is refused, so a
-  value cannot add a directive to the Tor configuration or be cut short by it. A set
+  value cannot add a directive to the Tor configuration or be cut short by it. A nonempty
   `SHADENET_BRIDGES` that names no line is an error, not "no bridges". Errors, `check` (text and
   JSON, including the `SHADE_TREE_BRIDGES` alias), `doctor` and config-file parse errors do not
   repeat bridge lines: a parse error is the file, line, column and a fixed description. With
-  bridges, the node relays no Tor text, only bootstrap percentages with Tor's step name and fixed
+  bridges, the node relays no Tor text, only bootstrap percentages and fixed
   warning labels. The node's advanced layer (no record, an operator-run Tor) refuses bridge
-  settings instead of ignoring them.
+  settings even when explicitly empty. Either node mode rejects legacy bridge aliases and names
+  their canonical replacements. A dangling default config symlink fails closed in both binaries.
 - `docs/HOME-NODE.md` says which bridges suit a node (obfs4, WebTunnel, a private bridge) and why
   Snowflake does not.
 

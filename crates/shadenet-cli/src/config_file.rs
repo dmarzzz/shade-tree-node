@@ -150,13 +150,15 @@ pub fn load(explicit: Option<&Path>) -> Result<ConfigFile, String> {
             None => return Ok(ConfigFile::default()),
         },
     };
-    let raw = match std::fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(error) if !required && error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ConfigFile::default())
+    if !required {
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ConfigFile::default()),
+            Err(e) => return Err(format!("inspect config {}: {e}", path.display())),
+            Ok(_) => {}
         }
-        Err(error) => return Err(format!("read config {}: {error}", path.display())),
-    };
+    }
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("read config {}: {e}", path.display()))?;
     let mut file =
         parse(&raw, path.parent()).map_err(|e| format!("config {}: {e}", path.display()))?;
     file.path = Some(path);

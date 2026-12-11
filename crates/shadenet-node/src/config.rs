@@ -228,15 +228,12 @@ impl Config {
     /// `0` disables a limit. Port 0 asks the kernel for a free port.
     pub fn from_env() -> Result<Self, Error> {
         let process = knobs::process_env;
-        let resolved = knobs::load_process().map_err(|message| Error::Setting {
-            name: "SHADENET_STATE",
-            message,
-        })?;
+        let resolved = knobs::load_process().map_err(Error::Environment)?;
         if resolved.knobs.record.is_none() {
             // the advanced layer runs against a Tor this process does not start or configure,
             // so it cannot put bridges into it; a bridge setting here (even one that cannot be
             // read) is refused rather than ignored (#421)
-            if knobs::bridge_inputs(&resolved.knobs, &|name| std::env::var_os(name)) {
+            if knobs::bridge_inputs(&resolved, &|name| std::env::var_os(name)) {
                 return Err(advanced_bridges_refused());
             }
             // the advanced layer: every variable is checked first, so a conflict or a bad

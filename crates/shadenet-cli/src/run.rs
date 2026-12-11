@@ -258,16 +258,14 @@ fn read_token_file(path: &std::path::Path) -> Result<String, RunError> {
 }
 
 fn resolve_config(parsed: &ParsedRun, defaults: &RunDefaults) -> Result<RunConfig, RunError> {
+    let setting = |name| shadenet::env::var(name).map_err(RunError);
     let proxy_raw = match &parsed.proxy {
         Some(value) => value.clone(),
-        None => match env::var("SHADE_TREE_PROXY_URL") {
-            Ok(value) if !value.trim().is_empty() => value,
-            _ => match env::var("SHADE_TREE_SHIM_PORT") {
-                Ok(port) if !port.trim().is_empty() => format!("http://127.0.0.1:{port}"),
-                _ => match env::var("SHADE_TREE_LISTEN")
-                    .ok()
-                    .or_else(|| defaults.listen.clone())
-                {
+        None => match setting("PROXY_URL")? {
+            Some(value) if !value.trim().is_empty() => value,
+            _ => match setting("SHIM_PORT")? {
+                Some(port) if !port.trim().is_empty() => format!("http://127.0.0.1:{port}"),
+                _ => match setting("LISTEN")?.or_else(|| defaults.listen.clone()) {
                     Some(listen) if !listen.trim().is_empty() => {
                         format!("http://{}", listen.trim())
                     }
@@ -277,10 +275,9 @@ fn resolve_config(parsed: &ParsedRun, defaults: &RunDefaults) -> Result<RunConfi
         },
     };
     let proxy = parse_proxy_url(&proxy_raw)?;
-    // SHADENET_* names are copied onto SHADE_TREE_* at startup, so one read covers both.
-    let auth_token = match env::var("SHADE_TREE_PROXY_TOKEN") {
-        Ok(token) => token,
-        Err(_) => match env::var_os("SHADE_TREE_PROXY_TOKEN_FILE")
+    let auth_token = match setting("PROXY_TOKEN")? {
+        Some(token) => token,
+        None => match setting("PROXY_TOKEN_FILE")?
             .map(std::path::PathBuf::from)
             .or_else(|| defaults.proxy_token_file.clone())
         {

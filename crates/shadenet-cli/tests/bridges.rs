@@ -138,6 +138,17 @@ fn run_never_contacts_the_proxy_or_starts_the_child_when_bridges_are_configured(
             String::new(),
             vec![("SHADENET_BRIDGE_HELPER", helper.into())],
         ),
+        (
+            "empty env",
+            String::new(),
+            vec![("SHADE_TREE_BRIDGES", String::new())],
+        ),
+        ("empty list", "bridges = []\n".into(), vec![]),
+        (
+            "blank helper",
+            String::new(),
+            vec![("SHADENET_BRIDGE_HELPER", "  ".into())],
+        ),
         ("config lines", format!("bridges = [\"{line}\"]\n"), vec![]),
         (
             "config helper only",
@@ -176,6 +187,18 @@ fn run_never_contacts_the_proxy_or_starts_the_child_when_bridges_are_configured(
             assert_refused(&output, &sentinel, &seen, what);
         }
     }
+    #[cfg(unix)]
+    {
+        let path = config_dir.join("config.toml");
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("missing", &path).unwrap();
+        let (sentinel, child) = sentinel_child(&dir);
+        let mut args = vec!["run", "--proxy", proxy_url.as_str(), "--"];
+        args.extend(child.iter().map(String::as_str));
+        let out = shadenet(&dir, &args, &[]);
+        assert_refused(&out, &sentinel, &seen, "dangling default config");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("read config"));
+    }
     // control: with no bridge setting the same wrapper does check the proxy and start the child
     let _ = std::fs::remove_file(config_dir.join("config.toml"));
     let (sentinel, child) = sentinel_child(&dir);
@@ -202,11 +225,12 @@ fn run_never_contacts_the_proxy_or_starts_the_child_when_bridges_are_configured(
 
 #[cfg(unix)]
 #[test]
-fn a_bridge_variable_that_is_not_utf8_is_refused_without_its_bytes() {
+fn protected_proxy_token_and_bridge_variables_require_utf8_before_fallback() {
     use std::os::unix::ffi::OsStrExt as _;
     let dir = scratch("utf8");
     let (listen, seen) = recording_proxy();
-    let proxy_url = format!("http://{listen}");
+    let token = dir.join("token");
+    std::fs::write(&token, TOKEN).unwrap();
     let mut raw = format!("obfs4 {BRIDGE} cert={MARKER}").into_bytes();
     raw.push(0xff);
     let bad = std::ffi::OsStr::from_bytes(&raw);
@@ -215,20 +239,24 @@ fn a_bridge_variable_that_is_not_utf8_is_refused_without_its_bytes() {
         "SHADE_TREE_BRIDGES",
         "SHADENET_BRIDGE_HELPER",
         "SHADE_TREE_BRIDGE_HELPER",
+        "SHADENET_PROXY_URL",
+        "SHADE_TREE_PROXY_TOKEN",
     ] {
         let (sentinel, child) = sentinel_child(&dir);
-        let mut args = vec!["run", "--proxy", proxy_url.as_str(), "--"];
+        let mut args = vec!["run", "--"];
         args.extend(child.iter().map(String::as_str));
         let output = shadenet(
             &dir,
             &args,
             &[
-                ("SHADENET_PROXY_TOKEN", std::ffi::OsStr::new(TOKEN)),
+                ("SHADENET_LISTEN", std::ffi::OsStr::new(&listen)),
+                ("SHADENET_PROXY_TOKEN_FILE", token.as_os_str()),
                 (key, bad),
             ],
         );
         assert_refused(&output, &sentinel, &seen, key);
         let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(key), "{key}: {stderr}");
         assert!(stderr.contains("not valid UTF-8"), "{key}: {stderr}");
         assert!(!output.stderr.contains(&0xff), "{key}: raw bytes echoed");
     }

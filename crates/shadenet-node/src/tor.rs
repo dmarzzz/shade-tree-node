@@ -243,9 +243,9 @@ fn strip_timestamp(line: &str) -> &str {
     line.find('[').map_or(line, |i| &line[i..])
 }
 
-/// `(percent, tag)` from Tor's `Bootstrapped 50% (loading_descriptors): ...`, when both have
+/// The percentage from Tor's `Bootstrapped 50% (loading_descriptors): ...`, when both have
 /// the shape Tor gives them: a number up to 100 and a lower-case identifier.
-fn bootstrap_progress(line: &str) -> Option<(u8, &str)> {
+fn bootstrap_progress(line: &str) -> Option<u8> {
     let rest = &line[line.find("Bootstrapped ")? + "Bootstrapped ".len()..];
     let (percent, rest) = rest.split_once("% (")?;
     let percent: u8 = percent.parse().ok().filter(|p| *p <= 100)?;
@@ -253,12 +253,12 @@ fn bootstrap_progress(line: &str) -> Option<(u8, &str)> {
     let well_formed = !tag.is_empty()
         && tag.len() <= 40
         && tag.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
-    well_formed.then_some((percent, tag))
+    well_formed.then_some(percent)
 }
 
 /// The log line relayed for one line of Tor output, if any. Without bridges: Tor's warnings
 /// and bootstrap milestones as Tor wrote them. With bridges: only the parsed bootstrap
-/// percentage and tag, and for a warning a fixed severity and category; no Tor text.
+/// percentage, and for a warning a fixed severity and category; no Tor text.
 fn relayed(line: &str, bridged: bool) -> Option<String> {
     if !interesting(line) {
         return None;
@@ -278,8 +278,7 @@ fn relayed(line: &str, bridged: bool) -> Option<String> {
             "{severity} ({}); text not shown while bridges are configured, see <state>/tor.log",
             category(line)
         )),
-        None => bootstrap_progress(line)
-            .map(|(percent, tag)| format!("bootstrapped {percent}% ({tag})")),
+        None => bootstrap_progress(line).map(|percent| format!("bootstrapped {percent}%")),
     }
 }
 
@@ -719,11 +718,16 @@ Bridge webtunnel [2001:db8::1]:443 {FP} url=https://example.com/p\n"
         assert!(all.contains("warning (pluggable transport)"), "{all}");
         assert!(all.contains("error (bridge)"), "{all}");
         assert!(all.contains("warning (other)"), "{all}");
-        // a malformed tag is dropped; a well-formed one is kept with its percentage
+        // a malformed tag is dropped; a well-formed one releases only its percentage
         assert!(!all.contains("10%"), "{all}");
-        assert!(
-            all.contains("bootstrapped 50% (loading_descriptors)"),
-            "{all}"
+        assert!(shown.iter().any(|line| line == "bootstrapped 50%"), "{all}");
+        assert_eq!(
+            relayed(
+                "Bootstrapped 50% (custom_bridge_fingerprint_tag): private",
+                true
+            )
+            .as_deref(),
+            Some("bootstrapped 50%")
         );
         // without bridges, the lines are Tor's own, as before
         assert_eq!(
@@ -731,10 +735,7 @@ Bridge webtunnel [2001:db8::1]:443 {FP} url=https://example.com/p\n"
             "[notice] Bootstrapped 50% (loading_descriptors): via 198.51.100.77"
         );
         assert_eq!(bootstrap_progress("Bootstrapped 101% (done): x"), None);
-        assert_eq!(
-            bootstrap_progress("Bootstrapped 100% (done): x"),
-            Some((100, "done"))
-        );
+        assert_eq!(bootstrap_progress("Bootstrapped 100% (done): x"), Some(100));
 
         let verify = lines.join("\n");
         let bridged = verify_failure(&verify, true);

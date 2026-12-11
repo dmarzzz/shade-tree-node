@@ -151,7 +151,7 @@ helper program it found, not the lines.
 
 While bridges are configured, the node does not relay Tor's own log text, which can quote a
 bridge line in forms a filter cannot be sure to catch. Its log shows only Tor's bootstrap
-progress as a percentage and Tor's step name (`bootstrapped 50% (loading_descriptors)`), and for
+progress as a percentage (`bootstrapped 50%`), and for
 each Tor warning or error a fixed label (`warning (bridge)`, `warning (pluggable transport)`,
 `warning (network)`, `warning (other)`). A failed `check` reports the number of Tor warning
 lines and their labels. Tor's full text stays in `<state>/tor.log`, which does contain bridge
@@ -163,7 +163,10 @@ present (`SHADENET_BRIDGES`, `SHADENET_BRIDGE_HELPER`, their `SHADE_TREE_*` name
 `bridges`/`bridge_helper` in `node.toml`), because it cannot put them into your Tor or confirm
 that your Tor uses them; configure `UseBridges`, `Bridge` and `ClientTransportPlugin` in that
 Tor's own torrc instead. A bridge variable whose value is not valid UTF-8 is an error that names
-the variable, never read as unset.
+the variable, never read as unset. Empty declarations count, including an empty environment
+value or `bridges = []`. In both node modes the legacy bridge names are errors: use
+`SHADENET_BRIDGES` and `SHADENET_BRIDGE_HELPER` instead. On managed nodes an empty list in the
+environment inherits file lines; an empty or whitespace-only helper is invalid.
 
 The helper program is run by Tor with your bridge lines. Its path, given or found on PATH, must
 be one plain token (no spaces, `#`, `\`, `"` or control characters), and it, its directory and

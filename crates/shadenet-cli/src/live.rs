@@ -1289,16 +1289,12 @@ pub(crate) fn init_check_client(
     identity_path: &Path,
 ) -> Result<shadenet::Config, String> {
     let mut file = config_file::load(Some(config_path))?;
-    let selected = (
-        ctx.file.bridges.clone().filter(|lines| !lines.is_empty()),
-        ctx.file.bridge_helper.clone(),
-    );
-    if selected.0.is_some() || selected.1.is_some() {
-        let destination = (file.bridges.clone(), file.bridge_helper.clone());
-        if destination == (None, None) {
-            file.bridges = selected.0;
-            file.bridge_helper = selected.1;
-        } else if destination != selected {
+    let selected = crate::NetArgs::default().bridge_policy(ctx)?;
+    if selected.declared() {
+        if file.bridges.is_none() && file.bridge_helper.is_none() {
+            file.bridges = selected.lines;
+            file.bridge_helper = selected.helper;
+        } else if file.bridges != selected.lines || file.bridge_helper != selected.helper {
             return Err(format!(
                 "{} sets a different Tor bridge policy (bridges, bridge_helper) than the selected config; the network check is not run with either. Make them match, or check with `shadenet status --config {}`",
                 config_path.display(),
@@ -2400,6 +2396,16 @@ mod tests {
             format!("network = \"sepolia\"\nbridges = [\"{BRIDGE}\"]\n"),
         )
         .unwrap();
+        let empty = Context {
+            network: None,
+            file: config_file::ConfigFile {
+                bridges: Some(vec![]),
+                ..Default::default()
+            },
+        };
+        assert!(init_check_client(&empty, &written, &identity)
+            .unwrap_err()
+            .contains("different Tor bridge policy"));
         let same = init_check_client(&selected, &written, &identity);
         std::fs::write(&written, "network = \"sepolia\"\n").unwrap();
         let none = init_check_client(&selected, &written, &identity);

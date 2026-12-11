@@ -409,9 +409,15 @@ pub struct LeavesArgs {
 /// refuse to start when the two disagree. Runs before any thread exists.
 fn normalize_environment() -> Result<(), String> {
     use shadenet::env::{LEGACY_PREFIX, PREFIX};
-    // `vars_os`, not `vars`: `vars` panics on a value that is not valid UTF-8. Such a value is
-    // copied as is; whoever reads it gets a value-free error instead of "unset" (#421).
+    // Validate both prefixes before alias normalization or command dispatch.
     let vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
+    for (key, value) in &vars {
+        if let Some(key) = key.to_str().filter(|key| shadenet::env::is_protected(key)) {
+            if value.to_str().is_none() {
+                return Err(format!("{key}: set but not valid UTF-8 (value not shown)"));
+            }
+        }
+    }
     for (key, value) in &vars {
         let Some(name) = key.to_str().and_then(|key| key.strip_prefix(PREFIX)) else {
             continue;
@@ -501,7 +507,10 @@ pub fn main() -> ExitCode {
         // explicit path is not an error there, it is the destination.
         Err(_)
             if matches!(cli.command, Command::Init(_))
-                && cli.config.as_deref().is_some_and(|p| !p.exists()) =>
+                && cli.config.as_deref().is_some_and(|p| {
+                    std::fs::symlink_metadata(p)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                }) =>
         {
             config_file::ConfigFile {
                 path: cli.config.clone(),
@@ -529,7 +538,7 @@ fn run_bridge_refusal(ctx: &net::Context) -> Option<String> {
         Err(message) => Some(format!(
             "the Tor bridge settings cannot be read ({message}); command not started"
         )),
-        Ok((lines, helper)) if !lines.is_empty() || helper.is_some() => Some(
+        Ok(policy) if policy.declared() => Some(
             "Tor bridges are configured (SHADENET_BRIDGES, SHADENET_BRIDGE_HELPER or config.toml), and a running proxy cannot show which bridges its Tor uses, so the command is not started and the proxy is not contacted. Point the agent's HTTPS_PROXY at a `shadenet proxy` you started with these bridges yourself (docs/CLIENTS.md)".into(),
         ),
         Ok(_) => None,

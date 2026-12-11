@@ -200,29 +200,46 @@ impl Context {
     }
 }
 
+/// Keep an explicit empty list distinct from an absent list until the caller chooses a route.
+pub(crate) struct BridgePolicy {
+    pub lines: Option<Vec<String>>,
+    pub helper: Option<PathBuf>,
+}
+
+impl BridgePolicy {
+    pub fn declared(&self) -> bool {
+        self.lines.is_some() || self.helper.is_some()
+    }
+}
+
 impl NetArgs {
     /// The bridge lines and helper this command uses (#421): `--bridge`, else
     /// `SHADENET_BRIDGES`, else `bridges` in config.toml; `--bridge-helper`, else
-    /// `SHADENET_BRIDGE_HELPER`, else `bridge_helper`. A set `SHADENET_BRIDGES` that names no
+    /// `SHADENET_BRIDGE_HELPER`, else `bridge_helper`. A nonempty `SHADENET_BRIDGES` that names no
     /// line is an error rather than "no bridges", so it never erases the config file's policy.
     ///
     /// A bridge variable whose value is not valid UTF-8 is an error (it names the variable, not
     /// the bytes), never read as unset.
-    pub fn bridge_policy(&self, ctx: &Context) -> Result<(Vec<String>, Option<PathBuf>), String> {
+    pub(crate) fn bridge_policy(&self, ctx: &Context) -> Result<BridgePolicy, String> {
         let bridges = if !self.bridge.is_empty() {
-            self.bridge.clone()
-        } else if let Some(list) = shadenet::env::var("BRIDGES")?.filter(|v| !v.is_empty()) {
-            shadenet::bridges::split_list(&list)?
+            Some(self.bridge.clone())
         } else {
-            ctx.file.bridges.clone().unwrap_or_default()
+            match shadenet::env::var("BRIDGES")? {
+                Some(list) if !list.is_empty() => Some(shadenet::bridges::split_list(&list)?),
+                Some(_) => Some(ctx.file.bridges.clone().unwrap_or_default()),
+                None => ctx.file.bridges.clone(),
+            }
         };
         let bridge_helper = match &self.bridge_helper {
             Some(path) => Some(path.clone()),
-            None => env("BRIDGE_HELPER")?
+            None => shadenet::env::var("BRIDGE_HELPER")?
                 .map(PathBuf::from)
                 .or_else(|| ctx.file.bridge_helper.clone()),
         };
-        Ok((bridges, bridge_helper))
+        Ok(BridgePolicy {
+            lines: bridges,
+            helper: bridge_helper,
+        })
     }
 
     /// True when this command must reach Tor through bridges. An unusable policy (malformed
@@ -230,8 +247,12 @@ impl NetArgs {
     /// variable that is not valid UTF-8) is an error, never "no bridges". The policy check is
     /// the one the SDK config builder applies ([`shadenet::bridges::check_policy`]).
     pub fn requires_bridges(&self, ctx: &Context) -> Result<bool, String> {
-        let (lines, helper) = self.bridge_policy(ctx)?;
-        let lines = shadenet::bridges::check_policy(&lines, helper.as_deref())?;
+        let policy = self.bridge_policy(ctx)?;
+        let helper = policy.helper;
+        let lines = shadenet::bridges::check_policy(
+            policy.lines.as_deref().unwrap_or_default(),
+            helper.as_deref(),
+        )?;
         if lines.is_empty() {
             return Ok(false);
         }
@@ -466,8 +487,10 @@ impl NetArgs {
 
         // Tor bridges (#421): the flags, then SHADENET_BRIDGES / SHADENET_BRIDGE_HELPER, then
         // config.toml. The SDK refuses them on a build without the `bridges` feature.
-        let (bridges, bridge_helper) = self.bridge_policy(ctx)?;
-        builder = builder.bridges(bridges).bridge_helper(bridge_helper);
+        let policy = self.bridge_policy(ctx)?;
+        builder = builder
+            .bridges(policy.lines.unwrap_or_default())
+            .bridge_helper(policy.helper);
 
         // Timeouts and pool size.
         if let Some(secs) = shadenet::env::parse::<u64>("TOR_TIMEOUT_SECS").filter(|s| *s > 0) {

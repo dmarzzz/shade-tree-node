@@ -350,17 +350,15 @@ pub(crate) fn resolve(
     let mut values: BTreeMap<&'static str, String> = BTreeMap::new();
     let mut sources = BTreeMap::new();
     for knob in KNOBS {
-        if knob.key == "bridges" {
-            // checked raw: trimming would strip a control character before validation, and a
-            // set value that names no line must be refused, not read as "no bridges" (#421)
-            if let Some(value) = env(knob.env).filter(|v| !v.is_empty()) {
-                values.insert(knob.key, value);
-                sources.insert(knob.key, format!("env {}", knob.env));
-                continue;
-            }
-        }
-        if let Some(value) = env(knob.env).filter(|v| !v.trim().is_empty()) {
-            values.insert(knob.key, value.trim().to_string());
+        // Never trim a bridge line or helper before validation. Only an empty list inherits
+        // the file's lines; an explicitly empty helper is an invalid path, not discovery.
+        let value = env(knob.env).and_then(|value| match knob.key {
+            "bridge_helper" => Some(value),
+            "bridges" => (!value.is_empty()).then_some(value),
+            _ => (!value.trim().is_empty()).then(|| value.trim().to_owned()),
+        });
+        if let Some(value) = value {
+            values.insert(knob.key, value);
             sources.insert(knob.key, format!("env {}", knob.env));
         } else if let Some(value) = toml.get(knob.key) {
             values.insert(knob.key, value.clone());
@@ -526,7 +524,7 @@ pub(crate) fn resolve(
         "1" | "true" | "yes" | "on"
     );
     let bridges = get("bridges");
-    let bridge_helper = optional("bridge_helper");
+    let bridge_helper = values.get("bridge_helper").cloned();
     match shadenet::bridges::parse_list(&bridges) {
         Err(problem) => errors.push(format!("bridges: {problem}")),
         Ok(lines) if lines.is_empty() && bridge_helper.is_some() => errors.push(
@@ -607,8 +605,7 @@ pub(crate) const BRIDGE_VARS: [&str; 4] = [
     "SHADE_TREE_BRIDGE_HELPER",
 ];
 
-/// One process variable as text. A value that is not valid UTF-8 reads as `None` here and is
-/// reported by [`unreadable_vars`], which [`load_process`] turns into an error.
+/// One process variable as text. Call after validating the required variables with [`unreadable_vars`].
 pub(crate) fn process_env(name: &str) -> Option<String> {
     std::env::var_os(name).and_then(|value| value.into_string().ok())
 }
@@ -640,26 +637,52 @@ pub(crate) fn protected_vars() -> BTreeMap<String, String> {
 /// True when any bridge variable is set (to anything, readable or not) or `node.toml` names a
 /// bridge or a helper.
 pub(crate) fn bridge_inputs(
-    knobs: &Knobs,
+    resolved: &Resolved,
     present: &dyn Fn(&str) -> Option<std::ffi::OsString>,
 ) -> bool {
-    !knobs.bridges.is_empty()
-        || knobs.bridge_helper.is_some()
-        || BRIDGE_VARS
-            .iter()
-            .any(|name| present(name).is_some_and(|value| !value.is_empty()))
+    ["bridges", "bridge_helper"].iter().any(|key| {
+        resolved
+            .sources
+            .get(key)
+            .is_some_and(|source| source != "default")
+    }) || BRIDGE_VARS.iter().any(|name| present(name).is_some())
 }
 
 /// [`load`] from the process environment, with every variable that is set but not valid
 /// UTF-8 an error (named, value not shown) rather than unset.
 pub(crate) fn load_process() -> Result<Resolved, String> {
-    let mut resolved = load(&process_env)?;
+    load_process_for(false)
+}
+
+/// Offline commands still require trustworthy path, mode and bridge selectors. They need not
+/// resolve unrelated runtime knobs (for example, a bad weight cannot change an identity path).
+pub(crate) fn load_offline() -> Result<Resolved, String> {
+    load_process_for(true)
+}
+
+fn load_process_for(offline: bool) -> Result<Resolved, String> {
     for name in unreadable_vars(std::env::vars_os()) {
-        resolved.errors.push(format!(
-            "{name}: set but not valid UTF-8 (the value is not shown); fix or unset it"
-        ));
+        if !offline
+            || matches!(
+                name.as_str(),
+                "SHADENET_STATE" | "SHADENET_RECORD" | "SHADE_TREE_STATE" | "SHADE_TREE_RECORD"
+            )
+            || BRIDGE_VARS.contains(&name.as_str())
+        {
+            return Err(format!("{name}: set but not valid UTF-8 (value not shown)"));
+        }
     }
-    Ok(resolved)
+    for (legacy, canonical) in [
+        ("SHADE_TREE_BRIDGES", "SHADENET_BRIDGES"),
+        ("SHADE_TREE_BRIDGE_HELPER", "SHADENET_BRIDGE_HELPER"),
+    ] {
+        if std::env::var_os(legacy).is_some() {
+            return Err(format!(
+                "{legacy}: unsupported node setting; use {canonical}"
+            ));
+        }
+    }
+    load(&process_env)
 }
 
 /// Read `node.toml` from the state directory (when present) and resolve. Fails only on an
@@ -670,7 +693,12 @@ pub(crate) fn load(env: &dyn Fn(&str) -> Option<String>) -> Result<Resolved, Str
         .filter(|s| !s.is_empty())
         .map_or_else(default_state_dir, PathBuf::from);
     let toml_path = state.join("node.toml");
-    let toml = if toml_path.exists() {
+    let present = match std::fs::symlink_metadata(&toml_path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("{}: {e}", toml_path.display())),
+    };
+    let toml = if present {
         let text = std::fs::read_to_string(&toml_path)
             .map_err(|e| format!("{}: {e}", toml_path.display()))?;
         parse_node_toml(&text)?
@@ -679,7 +707,7 @@ pub(crate) fn load(env: &dyn Fn(&str) -> Option<String>) -> Result<Resolved, Str
     };
     let mut resolved = resolve(env, &toml);
     resolved.knobs.state = absolute(&resolved.knobs.state);
-    resolved.toml_path = toml_path.exists().then_some(toml_path);
+    resolved.toml_path = present.then_some(toml_path);
     Ok(resolved)
 }
 
