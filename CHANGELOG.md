@@ -16,6 +16,34 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 - No new ignores. All four kept `cargo deny --locked check` and `cargo audit` red repo-wide (seen
   2026-12-10); both pass again.
 
+### The Rust node binds to the chain its record names (#478 MN1)
+
+- The node parsed `admission.roots.staked.chainId` from its record and never used it at run time:
+  the root reader, the light provider and the slasher took whatever chain the RPC endpoints
+  served. The node's RPC client is now bound to the record's chain. Each endpoint is asked for
+  `eth_chainId` once before it serves anything, and the root reader asks all of them at startup
+  before its first read. An endpoint that reports another chain is refused until restart: no
+  block, log, proof or transaction passes through it, the call fails over to the next endpoint,
+  and the log names the endpoint once. An endpoint that gives no chain id (an outage, a JSON-RPC
+  error, a value that is not a hex quantity) serves nothing and is asked again when next tried.
+- New metric `shade_tree_rpc_wrong_chain_endpoints_total{endpoint}`: endpoints refused for
+  reporting another chain, by list index. A refusal also counts in
+  `shade_tree_rpc_failovers_total`.
+- Light provider with a Helios anchor: Helios must report the record's chain. Before, with
+  `SHADE_TREE_HELIOS_CHAIN_ID` unset, the expected chain was the upstream RPC's own answer, so an
+  RPC and a Helios that agreed on the wrong chain passed. `SHADE_TREE_HELIOS_CHAIN_ID` is still
+  checked when set and does not replace the record's chain. The upstream answer is used only by
+  a node with no record.
+- Slasher: the key signs for the record's chain, and the node does not start with a slash key
+  when the RPC reports another one. Before each submission the slasher asks for the chain id
+  again and for the code at the target contract, and does not submit if the chain differs or the
+  address has no code. Before, `eth_estimateGas` was the only guard, and it passes against an
+  address with no code, so a wrong RPC or address would have published the member's secret in
+  calldata and slashed nobody.
+- A node run without a record (the advanced layer alone) names no chain and is not bound; it
+  logs one warning at startup. Fee caps, budgets and retries for the slasher are not part of
+  this change.
+
 ### Dependencies: RUSTSEC-2026-0620, GHSA-37g9-w4hg-h9qr
 
 - `curve25519-dalek` 5.0.0 -> 5.1.0 (RUSTSEC-2026-0620, wrong results from the AVX-512 backend on an

@@ -4,6 +4,9 @@
 > `SHADE_TREE_LIGHT_MODE=proof|storageat`, `SHADE_TREE_HELIOS_RPC_URL`, `SHADE_TREE_HELIOS_CHAIN_ID`, with the
 > EIP-1186 verifier in `src/mpt.rs` and the provider in `src/light.rs`, pinned to a real Sepolia proof in
 > `testdata/light-root-proof.json`. The file-level references below describe the JavaScript original.
+> One difference: run from a deployment record, the Rust node holds Helios to the chain the record
+> names (and to `SHADE_TREE_HELIOS_CHAIN_ID` when that is set too). It compares Helios with the
+> upstream RPC's own `eth_chainId` only when no record names a chain.
 
 **Status: built (option A, sidecar), opt-in.** `LightClientRootProvider`
 (`packages/node/lib/root-provider.mjs`, `SHADE_TREE_ROOT_PROVIDER=light`) verifies the contract's `currentRoot`

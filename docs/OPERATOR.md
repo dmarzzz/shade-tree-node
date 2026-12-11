@@ -588,6 +588,15 @@ member secret) and a slash contract (`SHADE_TREE_SLASH_CONTRACT`, or `contracts/
 `ethers` must be installed. Optional `SHADE_TREE_SLASH_RECEIVER` sets who receives the bond
 (defaults to the slasher wallet).
 
+The Rust node's slash key signs for the chain the deployment record names, and the node does not
+start with a slash key if the RPC reports another chain. Before each submission it asks the RPC
+for its chain id and for the code at the slash contract, and stops if the chain differs or the
+address has no code. The slash transaction carries the member's secret in its calldata, and a
+call to an address with no code succeeds, so without that check a wrong RPC or a wrong address
+would publish the secret and slash nobody. The log line is `slash failed: not submitted: ...`
+with `reason=slash-submit-failed`; the over-spender stays refused at this node either way, and
+the slash is not retried.
+
 Verify:
 
 ```bash
@@ -778,7 +787,7 @@ Full surface: [CONFIG.md](CONFIG.md). The knobs an operator actually changes:
 | `SHADE_TREE_RPC_URL` | `--rpc-url` | JSON-RPC endpoint for all on-chain reads/writes. For `SHADE_TREE_ROOT_PROVIDER=light` it must serve `eth_getProof` at the finalized block (own node / archive-capable provider; public RPCs' proof windows are ~32 blocks, shorter than finality). |
 | `SHADE_TREE_ROOT_PROVIDER` | `--root-provider` | `node` (trusted node, event reconstruction; default) or `light` (EIP-1186 storage proof of the on-chain `currentRoot`). |
 | `SHADE_TREE_HELIOS_RPC_URL` | (none) | `light` only: local Helios verifying RPC (`http://127.0.0.1:8546` from `bootstrap.sh SHADE_TREE_HELIOS=1`). Set ⇒ the proof's block `stateRoot` is sync-committee verified and the RPC cannot lie about the root (only withhold); startup logs `stateRootSource: helios (sync-committee verified)`. Unset ⇒ `stateRootSource: rpc header (TRUSTED, …)`. See "Anchor the admission root to the sync committee" below and `docs/LIGHT-CLIENT.md`. |
-| `SHADE_TREE_HELIOS_CHAIN_ID` | (none) | Decimal chain id Helios must report; unset = must equal the RPC's `eth_chainId`. Mismatch ⇒ refuses to start reading roots. |
+| `SHADE_TREE_HELIOS_CHAIN_ID` | (none) | Decimal chain id Helios must report; unset = must equal the RPC's `eth_chainId`. Mismatch ⇒ refuses to start reading roots. The Rust node run from a record holds Helios to the record's chain as well. |
 | `SHADE_TREE_FROM_BLOCK` / `SHADE_TREE_FROM_BLOCKS` / `SHADE_TREE_LOGS_CHUNK` | (none) | `node` root provider + client leaf discovery: where the `eth_getLogs` event scan starts (one block for all sets / `<0xaddr>=<block>,…` per set; default = each set's deploy block from the network record) and how many blocks per call (default 10000, halved automatically when the RPC refuses a window). See "Public RPC log-range caps" below. |
 | `SHADE_TREE_TOR_HOST` / `SHADE_TREE_TOR_PORT` | `--tor-host` / `--tor-port` | Local Tor SOCKS (droplet 9050, local dev 9250). |
 | `SHADE_TREE_LOG_LEVEL` / `SHADE_TREE_LOG_FORMAT` | `--log-level` / `--log-format` | Operator output level and format. Defaults to `info` / `auto`; bootstrap uses `info` / `json`. |
