@@ -122,6 +122,20 @@ Sepolia; it takes the chain from the network and holds it to one allowlist.
   placeholder numbers. It now applies to every `--broadcast` and `--from-broadcast`. The one
   exemption is `"rehearsal": true` in the network's `economics.json`, honoured only on a chain that
   allows rehearsals (Sepolia). `network/sepolia-staging/economics.json` carries the marker.
+- **Launch approval on a real-value chain.** Final economics and ceremony keys are not a decision
+  to spend real ETH, and `testdata/zk-artifacts.lock.json` already records a complete ceremony, so
+  the gate above alone would have let `--deploy-libraries --broadcast` send two mainnet creations
+  the day the bond became final, before a record template or operator authorization is read.
+  Each chain's row in `stake-profiles.mjs` now says whether ETH there has a price (`realValue`:
+  true for Ethereum mainnet, false for Sepolia; no row counts as true). On such a chain every
+  `--broadcast` and `--from-broadcast` also needs `network/<net>/launch-approval.json`:
+  `schemaVersion` 1, `network`, `chainId` equal to the chain being deployed to, `status`
+  `"approved"`, a non-empty `decisionRef`, and `covers`, the stages it approves (`"libraries"`,
+  `"contracts"`), so the libraries can be approved on their own. A missing file, another network
+  or chain, another status, an empty `decisionRef` or an uncovered stage is a refusal that says
+  which, before any RPC call. Where the gate passes the run prints the status of the ceremony's
+  independent verifier statement from the lock (`pending` today) and does not refuse on it. No
+  approval is committed for `mainnet`. Sepolia networks and `--fork` runs are unchanged.
 - **The record is built from the network's own inputs.** A new record was seeded from
   `network/sepolia/deployment.json`: its protocol, rate policy, artifacts and security block
   (scope `disposable-research`), a fixed staging sentence, an operator authorization naming a
@@ -130,6 +144,12 @@ Sepolia; it takes the chain from the network and holds it to one allowlist.
   `admission.operatorAuthorization`; with neither the script stops. The GatewayRegistry comes from
   the template or `--gateway-registry`, and an address with no code on the network's chain is
   refused.
+- **The registry is asked the Elder's question.** Any address with code used to pass as the
+  GatewayRegistry. When the template's `elder.admission` is `stake` the script now makes the
+  Elder's own read before the staking deployment is sent: `eth_call isStaked(address)` about a
+  fixed probe address through the deploy RPC, which must answer one 32-byte word that is 0 or 1.
+  A revert, no data or any other shape is a refusal naming the address and the call. This checks
+  the interface only: no committed file pins a GatewayRegistry runtime to compare against.
 - **The record is checked before the spend.** The script builds the record with stand-in
   addresses and runs both validators on it before anything is sent. Before, a deploy through an
   own node (`http://127.0.0.1:8545`) mined four creations and then stopped on "record is invalid".
@@ -155,6 +175,14 @@ Sepolia; it takes the chain from the network and holds it to one allowlist.
   writes the pair into the manifest and the transactions and gas into
   `network/<net>/libraries-deploy.json`. A contract deploy on a chain with no pinned pair is
   refused; a `--fork` rehearsal there creates them on the fork first.
+- **A checkpoint between the two library creations.** The pair was written to the manifest only
+  after both creations, so a run that stopped after the first left a paid creation that no file
+  recorded, and the next run created it again. Each creation is now written to
+  `network/<net>/libraries-checkpoint.json` when it is sent and when it is confirmed (name, chain
+  id, transaction hash, address, block). The next run verifies the chain id, each receipt and the
+  code at each address against the manifest's hash, adopts what verifies, creates only what is
+  missing, and removes the checkpoint once the pair is pinned. A checkpoint that does not verify
+  is a refusal with nothing sent.
 - **Gas gate for all six creations.** `DEPLOY_GAS` (5,000,000) covers the four contracts only. The
   library broadcast now requires 8,000,000 for the libraries (or 1.3x the node's own estimate when
   higher) plus the 5,000,000, at four times the gas price. Measured on a chain id 1 Anvil
@@ -163,7 +191,10 @@ Sepolia; it takes the chain from the network and holds it to one allowlist.
   Sepolia numbers, and a `decisionRef` that says nobody has decided them. The gate refuses to
   broadcast from it. There is no mainnet record.
 - Tests: `stake-profiles.selftest.mjs` (new), `deploy-contracts.anvil.selftest.mjs` (new: the
-  whole path on an Anvil with `--chain-id 1`, no fork; it runs in the Foundry CI job),
+  whole path on an Anvil with `--chain-id 1`, no fork, including the launch approval per stage, a
+  library run killed after its first creation and finished from the checkpoint, tampered
+  checkpoints, and a real GatewayRegistry beside contracts that are not one; it runs in the
+  Foundry CI job),
   `test/DeployRegistry.profile.t.sol` (chain 1 deploys, every unlisted chain and the wrong allowed
   chain revert), and new cases in the deploy, preflight, record and Ansible selftests.
 

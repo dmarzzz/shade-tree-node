@@ -72,6 +72,24 @@ exactly the record's chain.
 numbers, no decision behind them). There is no mainnet record and nothing is deployed there; the
 deploy script refuses to broadcast from a placeholder.
 
+### Launch approval (`launch-approval.json`)
+
+On a chain where ETH has a price (Ethereum mainnet; the `realValue` field of the chain's row in
+`packages/node/lib/stake-profiles.mjs`) final economics and ceremony keys are not enough to
+broadcast. The deploy script also needs `network/<name>/launch-approval.json`, written by the
+owner: `schemaVersion` 1, `network`, `chainId` (the chain being deployed to), `status`
+`"approved"`, a non-empty `decisionRef` (who approved what, and where that is recorded) and
+`covers`, the stages it approves: `"libraries"`, `"contracts"` or both. A missing file, another
+network or chain, any other status, an empty `decisionRef` or a stage that is not covered stops
+the run before any RPC call, and the message says which. No such file is committed for
+`mainnet`. Sepolia networks need none, and neither does a `--fork` rehearsal. See
+[`docs/ONCHAIN-DEPLOY.md`](../docs/ONCHAIN-DEPLOY.md).
+
+`libraries-checkpoint.json` appears in a network directory only while a library deploy
+(`--deploy-libraries --broadcast`) is unfinished: it records each creation as it is sent and
+confirmed, the next run of the same command verifies and adopts it, and it is removed when the
+pair is pinned. It is not a record and is not meant to be committed.
+
 Local anvil deploys write `contracts/deployed.local.json` (gitignored) instead — only
 real networks get a committed `network/<name>/` record.
 
