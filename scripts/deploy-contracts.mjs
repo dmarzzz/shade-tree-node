@@ -9,6 +9,12 @@
 //       rehearse on an anvil fork of the network's chain: deploy, read back, then run the staking
 //       smoke (register -> exit -> 24 h -> withdraw -> slash) with time warped; writes nothing
 //       under network/
+//   node scripts/deploy-contracts.mjs --network mainnet --fork --fork-out <dir> -- <command> [args]
+//       the same rehearsal, kept up for a command: after the smoke the record a deploy would have
+//       written is written into <dir>, pointed at the fork (network "<net>-fork", the fork's
+//       loopback URL as its only endpoint), then <command> runs with the fork still up, and the
+//       fork is stopped when it ends. The exit code is the command's. Nothing is written under
+//       network/ or into the bytecode manifest. scripts/fork-lifecycle.mjs is the caller.
 //   node scripts/deploy-contracts.mjs --network sepolia-staging --broadcast [--verify]
 //       deploy for real; writes network/<net>/deployment.json and network/<net>/contracts-deploy.json
 //   node scripts/deploy-contracts.mjs --network sepolia-staging --from-broadcast <run-latest.json> [--verify]
@@ -58,6 +64,13 @@
 //   --fork | --broadcast | --from-broadcast <file>
 //                            rehearse on a fork, send real transactions, or record transactions
 //                            already sent (exactly one)
+//   --fork-out <dir>         with --fork and a command after "--": where the fork's record
+//                            (deployment.json), its audit file (contracts-deploy.json) and the
+//                            fork's library addresses (libraries.json) are written. It must lie
+//                            outside the network directory and the manifest's directory. The
+//                            command gets SHADENET_FORK_DIR, SHADENET_FORK_RECORD,
+//                            SHADENET_FORK_RPC_URL and SHADENET_FORK_CHAIN_ID.
+//   --fork-block <number>    with --fork: fork at this block of the source, not at its head
 //   --deploy-libraries       deploy the two Poseidon libraries (with --fork or --broadcast)
 //   --verify                 after --broadcast or --from-broadcast: source-verify on Sourcify, and
 //                            on Etherscan when ETHERSCAN_API_KEY is set
@@ -88,7 +101,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { createServer } from "node:net";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Interface, JsonRpcProvider, Transaction, Wallet, getAddress } from "ethers";
 import { validateDeploymentRecord as validateClientRecord } from "../packages/node/lib/network-record.mjs";
@@ -131,7 +144,11 @@ export function parseArgs(argv, env = process.env) {
     network: null, chainId: null, rpcUrls: env.SHADE_TREE_RPC_URL ? rpcList(env.SHADE_TREE_RPC_URL) : null, recordRpcUrls: null,
     recordTemplate: null, gatewayRegistry: null, deployLibraries: false, fork: false, broadcast: false, fromBroadcast: null,
     verify: false, keyFromSops: null, networkRoot: join(ROOT, "network"), manifestPath: join(ROOT, "deploy/v4/public-stake-v1-bytecode.json"),
+    forkOut: null, forkBlock: null, forkCommand: null,
   };
+  // Everything after a bare "--" is the command a --fork-out run keeps the fork up for.
+  const split = argv.indexOf("--");
+  if (split !== -1) { opts.forkCommand = argv.slice(split + 1); argv = argv.slice(0, split); }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const value = () => { const v = argv[++i]; if (v == null || v.startsWith("--")) throw new Error(`${arg} needs a value`); return v; };
@@ -146,6 +163,8 @@ export function parseArgs(argv, env = process.env) {
     else if (arg === "--bytecode-manifest") opts.manifestPath = resolve(value());
     else if (arg === "--deploy-libraries") opts.deployLibraries = true;
     else if (arg === "--fork") opts.fork = true;
+    else if (arg === "--fork-out") opts.forkOut = resolve(value());
+    else if (arg === "--fork-block") { const block = value(); if (!/^[1-9][0-9]*$/.test(block)) throw new Error("--fork-block needs a decimal block number"); opts.forkBlock = Number(block); }
     else if (arg === "--broadcast") opts.broadcast = true;
     else if (arg === "--from-broadcast") opts.fromBroadcast = value();
     else if (arg === "--verify") opts.verify = true;
@@ -155,6 +174,13 @@ export function parseArgs(argv, env = process.env) {
   if ([opts.fork, opts.broadcast, opts.fromBroadcast !== null].filter(Boolean).length !== 1) throw new Error("pass exactly one of --fork, --broadcast or --from-broadcast <file>");
   if (opts.verify && opts.fork) throw new Error("--verify only applies to --broadcast and --from-broadcast");
   if (opts.deployLibraries && opts.fromBroadcast !== null) throw new Error("--deploy-libraries runs with --fork or --broadcast");
+  // The fork-out mode exists on a fork only. With --broadcast or --from-broadcast these flags are
+  // a usage error, so nothing here is a second way to send to a chain.
+  if (!opts.fork && (opts.forkOut !== null || opts.forkBlock !== null || opts.forkCommand !== null)) throw new Error("--fork-out, --fork-block and a command after -- apply to --fork only");
+  if (opts.forkOut !== null && opts.deployLibraries) throw new Error("--fork-out writes the record of a contract deploy; it does not go with --deploy-libraries");
+  if (opts.forkOut !== null && !opts.forkCommand?.length) throw new Error("--fork-out needs the command to run while the fork is up: --fork-out <dir> -- <command> [args]");
+  if (opts.forkCommand !== null && opts.forkOut === null) throw new Error("a command after -- needs --fork-out <dir>: the command reads the fork's record from there");
+  if (opts.forkOut !== null && opts.recordRpcUrls) throw new Error("--record-rpc-url does not go with --fork-out: the record written there names the fork itself");
   for (const [flag, list] of [["--rpc-url", opts.rpcUrls], ["--record-rpc-url", opts.recordRpcUrls]]) {
     if (list && list.length === 0) throw new Error(`${flag} needs at least one endpoint`);
   }
@@ -451,6 +477,45 @@ export function draftRecordErrors(template, econ, { chainId, recordRpcUrls, gate
   const staked = stakedRoot(econ, { chainId, recordRpcUrls, contract: standIn, deployTx: "0x" + "11".repeat(32), deployBlock: 1, hasher: standIn, withdrawVerifier: standIn });
   return recordShapeErrors(withEconomicsFlags(buildRecord(template, { staked, gatewayRegistry, commit: "1".repeat(40), version: "0.0.0" }), econ));
 }
+
+// ---- a fork kept up for a command (--fork-out) ------------------------------------------------
+
+const within = (dir, path) => { const rel = relative(dir, path); return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel)); };
+
+// Where a fork may write. Never in or around the network directory (the committed one or the
+// one this run reads), never in the repository's deploy directory and never the directory that
+// holds the bytecode manifest: a fork's record and addresses describe a chain that stops
+// existing when the run ends.
+export function forkOutProblem(dir, { networkRoot, manifestPath }) {
+  const own = "Name a directory of its own, for example one from mktemp -d";
+  for (const [kept, what] of [[networkRoot, "the network directory"], [join(ROOT, "network"), "the repository's network directory"], [join(ROOT, "deploy"), "the repository's deploy directory"]]) {
+    if (within(kept, dir)) return `--fork-out ${dir} is inside ${what} (${kept}); a fork writes nothing there. ${own}`;
+    if (within(dir, kept)) return `--fork-out ${dir} holds ${what} (${kept}); a fork writes nothing there. ${own}`;
+  }
+  if (within(dir, manifestPath)) return `--fork-out ${dir} holds the bytecode manifest (${manifestPath}); a fork writes nothing there. ${own}`;
+  return null;
+}
+
+// The record of a fork: the record this deploy built, under the name "<network>-fork" and with
+// the fork's own URL as its only endpoint. That URL is a loopback http port, which the fleet
+// preflight refuses in a record (rpcUrl must be credential-free https), so this record can be
+// read by a client or a node on this machine and can never pass as a network's record.
+export const FORK_SUFFIX = "-fork";
+export function forkRecordOf(record, { forkUrl, forkedFrom }) {
+  const staked = record.admission.roots.staked;
+  return {
+    ...record,
+    network: `${record.network}${FORK_SUFFIX}`,
+    admission: { ...record.admission, roots: { ...record.admission.roots, staked: { ...staked, rpcUrl: forkUrl, rpcUrls: [forkUrl] } } },
+    note: `${record.network}${FORK_SUFFIX}: an Anvil fork of chain ${staked.chainId}${forkedFrom ? ` at block ${forkedFrom}` : ""}, deployed by scripts/deploy-contracts.mjs --fork --fork-out from network/${record.network}/economics.json. It exists on one machine for one run and is not a network.`,
+  };
+}
+const FORK_ENDPOINT_FIELD = /^admission\.roots\.staked\.rpcUrls?$/;
+// A fork's record is held to both validators except in the one place it must differ.
+export function forkRecordShapeErrors(record) {
+  return [...validateClientRecord(record).errors, ...preflightRecord(record, { requireLive: false }).errors.filter((error) => !FORK_ENDPOINT_FIELD.test(error.field))];
+}
+export const isLoopbackUrl = (url) => { try { const { protocol, hostname } = new URL(url); return protocol === "http:" && hostname === "127.0.0.1"; } catch { return false; } };
 
 // ---- the record's endpoints -----------------------------------------------------------------
 
@@ -750,10 +815,10 @@ async function freePort() {
   return new Promise((resolve) => { const s = createServer(); s.listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => resolve(port)); }); });
 }
 
-async function startFork(forkUrl) {
+async function startFork(forkUrl, { block = null } = {}) {
   const port = await freePort();
   const url = `http://127.0.0.1:${port}`;
-  const anvil = spawn("anvil", ["--fork-url", forkUrl, "--port", String(port), "--silent"], { stdio: "ignore" });
+  const anvil = spawn("anvil", ["--fork-url", forkUrl, ...(block === null ? [] : ["--fork-block-number", String(block)]), "--host", "127.0.0.1", "--port", String(port), "--silent"], { stdio: "ignore" });
   const fork = { url, stop: () => { anvil.kill(); if (activeFork === fork) activeFork = null; } };
   activeFork = fork;
   for (let i = 0; i < 300; i++) {
@@ -921,7 +986,7 @@ async function deployLibraries({ opts, econ, lock, chainId, manifest, rpcUrls, n
     // The manifest pins the pair and a checkpoint is still on disk: a run pinned the pair and
     // stopped before removing it. Nothing is deployed. The checkpoint is held to the chain and
     // to the pinned pair; if it agrees it is removed and the stage is done, if not it stays.
-    const fork = opts.fork ? await startFork(rpcUrls[0]) : null;
+    const fork = opts.fork ? await startFork(rpcUrls[0], { block: opts.forkBlock }) : null;
     const url = fork ? fork.url : rpcUrls[0];
     try {
       await requireChain(url, chainId);
@@ -946,7 +1011,7 @@ async function deployLibraries({ opts, econ, lock, chainId, manifest, rpcUrls, n
     }
   }
   const artifacts = libraryArtifacts(manifest);
-  const fork = opts.fork ? await startFork(rpcUrls[0]) : null;
+  const fork = opts.fork ? await startFork(rpcUrls[0], { block: opts.forkBlock }) : null;
   const url = fork ? fork.url : rpcUrls[0];
   try {
     await requireChain(url, chainId);
@@ -1068,6 +1133,10 @@ async function main() {
   const lock = JSON.parse(readFileSync(join(ROOT, "testdata/zk-artifacts.lock.json"), "utf8"));
   const gate = productionGate(opts, econ, lock, chainId);
   if (gate) fail(gate);
+  if (opts.forkOut) {
+    const misplaced = forkOutProblem(opts.forkOut, opts);
+    if (misplaced) fail(misplaced);
+  }
   // The launch approval, read only where it is needed: a real-value chain, a real broadcast. It
   // sits before the library branch and before the first RPC call of either stage.
   let launchApproval = null;
@@ -1094,24 +1163,33 @@ async function main() {
   const gatewayRegistry = opts.gatewayRegistry || template.elder.gatewayRegistry;
   if (!/^0x[0-9a-fA-F]{40}$/.test(gatewayRegistry || "")) fail("no GatewayRegistry to record: pass --gateway-registry, or name it in the template's elder.gatewayRegistry");
   let recordRpcUrls;
-  try { recordRpcUrls = recordRpcUrlsFor(opts, chainId, rpcUrls); } catch (error) { fail(error.message); }
-  const draftErrors = draftRecordErrors(template, econ, { chainId, recordRpcUrls, gatewayRegistry });
+  // With --fork-out the record names the fork itself. Its URL is known once the fork is up; until
+  // then a loopback stand-in holds the place, and the one rule a loopback endpoint cannot meet
+  // is left out of the shape check (forkRecordShapeErrors).
+  try { recordRpcUrls = opts.forkOut ? ["http://127.0.0.1:1"] : recordRpcUrlsFor(opts, chainId, rpcUrls); } catch (error) { fail(error.message); }
+  const draftErrors = draftRecordErrors(template, econ, { chainId, recordRpcUrls, gatewayRegistry }).filter((error) => !(opts.forkOut && FORK_ENDPOINT_FIELD.test(error.field)));
   if (draftErrors.length) fail(`the record this deploy would write is invalid, so nothing was sent: ${JSON.stringify(draftErrors)}${opts.recordRpcUrls ? "" : "\n  The record carries the deploy RPC unless --record-rpc-url names the public endpoints."}`);
   let pinnedLibraries = libraryAddressesFor(manifest, chainId);
   if (!pinnedLibraries && !opts.fork) fail(`${shown(opts.manifestPath)} pins no Poseidon libraries for chain ${chainId}. Deploy them first: --network ${opts.network} --deploy-libraries --broadcast`);
   // A fork of a chain without the libraries rehearses all six creations, so build them now.
   const libraryBuild = pinnedLibraries ? null : libraryArtifacts(manifest);
 
-  const fork = opts.fork ? await startFork(rpcUrls[0]) : null;
+  const fork = opts.fork ? await startFork(rpcUrls[0], { block: opts.forkBlock }) : null;
   const url = fork ? fork.url : rpcUrls[0];
   try {
     await requireChain(url, chainId);
+    if (opts.forkOut) {
+      // Every transaction of this run goes to `url`. Here that is the Anvil this process just
+      // started on loopback, and the record written for the command names nothing else.
+      if (!isLoopbackUrl(url)) fail(`the fork is at ${url}, which is not a loopback http URL; nothing was sent`);
+      recordRpcUrls = [url];
+    }
     // The endpoints the record will carry, asked now: nothing has been sent yet. On a fork they
     // are asked as well (by default they are the fork's source), so a rehearsal refuses what
-    // the real run would refuse.
-    const endpointProblems = await recordEndpointProblems(recordRpcUrls, chainId);
+    // the real run would refuse. A --fork-out record's one endpoint is the fork just checked.
+    const endpointProblems = opts.forkOut ? [] : await recordEndpointProblems(recordRpcUrls, chainId);
     if (endpointProblems.length) fail(`the record this deploy would write names an RPC endpoint that cannot serve it, so nothing was sent:\n  ${endpointProblems.join("\n  ")}\n  ${opts.recordRpcUrls ? "--record-rpc-url names the endpoints the record carries: every one must answer on this network's chain." : "The record carries the deploy RPC unless --record-rpc-url names the public endpoints."}`);
-    console.log(`  the record's ${recordRpcUrls.length === 1 ? "endpoint answers" : `${recordRpcUrls.length} endpoints answer`} with chain id ${chainId}`);
+    console.log(opts.forkOut ? `  the record will name the fork itself, ${url} (chain id ${chainId})` : `  the record's ${recordRpcUrls.length === 1 ? "endpoint answers" : `${recordRpcUrls.length} endpoints answer`} with chain id ${chainId}`);
     // The registry is reused, never deployed here, and the record will point every Elder at it:
     // an address with no code on this chain (another chain's registry, a typo) is refused now.
     const registryCode = await rpc(url, "eth_getCode", [gatewayRegistry, "latest"]);
@@ -1178,7 +1256,7 @@ async function main() {
     const version = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version;
     const record = withEconomicsFlags(buildRecord(template, { staked, gatewayRegistry, commit, version }), econ);
 
-    const shape = recordShapeErrors(record);
+    const shape = opts.forkOut ? forkRecordShapeErrors(record) : recordShapeErrors(record);
     if (shape.length) fail(`record is invalid: ${JSON.stringify(shape)}`);
     // A pooled public RPC can serve state from before the creations for a few seconds (the
     // 2026-10-05 production deploy read "no deployed bytecode" one block after the set was mined).
@@ -1224,6 +1302,24 @@ async function main() {
       const smoke = spawnSync(process.execPath, [join(ROOT, "scripts/smoke-staking.mjs"), "--rpc-url", url, "--contract", staked.contract, "--warp", "--key", ANVIL_KEY_0], { cwd: ROOT, encoding: "utf8", stdio: "inherit", timeout: 900_000 });
       if (smoke.status !== 0) fail("staking smoke failed on the fork");
       console.log("deploy-contracts: fork rehearsal passed; nothing written under network/");
+      if (!opts.forkOut) return;
+      // Keep the fork up for the caller's command. What a real deploy would have written under
+      // network/ goes to the caller's directory instead, pointed at the fork.
+      const forkRecord = forkRecordOf(record, { forkUrl: url, forkedFrom: opts.forkBlock });
+      const recordPath = join(opts.forkOut, "deployment.json");
+      mkdirSync(opts.forkOut, { recursive: true });
+      writeFileSync(recordPath, JSON.stringify(forkRecord, null, 2) + "\n");
+      writeFileSync(join(opts.forkOut, "contracts-deploy.json"), JSON.stringify({ ...audit, network: forkRecord.network, fork: { rpcUrl: url, block: opts.forkBlock } }, null, 2) + "\n");
+      writeFileSync(join(opts.forkOut, "libraries.json"), JSON.stringify({ chainId, libraries: pinnedLibraries, note: "the Poseidon libraries the fork's contracts are linked against; the bytecode manifest was not changed" }, null, 2) + "\n");
+      console.log(`  wrote the ${forkRecord.network} record, contracts-deploy.json and libraries.json into ${opts.forkOut}`);
+      console.log(`deploy-contracts: the fork stays up at ${url} (chain ${chainId}) for: ${opts.forkCommand.join(" ")}`);
+      const command = spawnSync(opts.forkCommand[0], opts.forkCommand.slice(1), {
+        stdio: "inherit",
+        env: { ...process.env, SHADENET_FORK_DIR: opts.forkOut, SHADENET_FORK_RECORD: recordPath, SHADENET_FORK_RPC_URL: url, SHADENET_FORK_CHAIN_ID: String(chainId) },
+      });
+      if (command.error) fail(`could not run ${opts.forkCommand[0]}: ${command.error.message}`);
+      console.log(`deploy-contracts: the command ended (${command.signal ? `signal ${command.signal}` : `exit ${command.status}`}); stopping the fork`);
+      process.exitCode = command.status ?? 1;
       return;
     }
 
