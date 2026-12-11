@@ -186,7 +186,36 @@ const runtimeRpc = async (url, method, params) => { actualRuntimeRpc = url; retu
 ok((await validatePublicStakeOnchain(publicStake, { rpcCall: runtimeRpc, rpcUrl: "https://runtime-rpc.example.test", bytecodeManifest: publicBytecodeManifest })).ok && actualRuntimeRpc === "https://runtime-rpc.example.test",
   "rollout can preflight the exact operator runtime RPC instead of only the public record RPC");
 const wrongChainRpc = async (url, method, params) => method === "eth_chainId" ? "0x1" : publicRpc(url, method, params);
-ok((await validatePublicStakeOnchain(publicStake, { rpcCall: wrongChainRpc, bytecodeManifest: publicBytecodeManifest })).errors.some((error) => error.field === "onchain.chainId"), "public on-chain gate rejects a non-Sepolia RPC");
+ok((await validatePublicStakeOnchain(publicStake, { rpcCall: wrongChainRpc, bytecodeManifest: publicBytecodeManifest })).errors.some((error) => error.field === "onchain.chainId"), "public on-chain gate rejects an RPC on another chain than the record's");
+// The manifest keys its library addresses by chain id and stays schemaVersion 1. The on-chain gate
+// loads it from the commit a record pins, so the flat pair of older commits must read the same:
+// the gate takes the linked addresses from the deployed runtime, never from the manifest.
+for (const [shape, libraryAddresses] of [
+  ["per-chain", { 11155111: { PoseidonT2: CONTRACT, PoseidonT3: CONTRACT }, 1: { PoseidonT2: CONTRACT, PoseidonT3: CONTRACT } }],
+  ["flat (pre-change)", { PoseidonT2: CONTRACT, PoseidonT3: CONTRACT }],
+  ["absent", undefined],
+]) {
+  const shaped = await validatePublicStakeOnchain(publicStake, { rpcCall: publicRpc, bytecodeManifest: { ...publicBytecodeManifest, libraryAddresses } });
+  ok(shaped.ok, `the on-chain gate reads a schemaVersion 1 manifest whose libraryAddresses are ${shape} (${shaped.errors.map((e) => e.field).join(",") || "no errors"})`);
+}
+ok(!(await validatePublicStakeOnchain(publicStake, { rpcCall: publicRpc, bytecodeManifest: { ...publicBytecodeManifest, schemaVersion: 2 } })).ok, "a manifest that is not schemaVersion 1 is still refused");
+// The chain is the record's, held to the profile's allowlist (packages/node/lib/stake-profiles.mjs).
+const mainnetStake = copy(publicStake);
+mainnetStake.network = "mainnet";
+mainnetStake.admission.roots.staked.chainId = 1;
+ok(validateDeploymentRecord(mainnetStake, { repoRoot: ROOT }).ok, "public-stake-v1 on Ethereum mainnet (chain id 1) passes the shape check");
+const mainnetOnchain = await validatePublicStakeOnchain(mainnetStake, { rpcCall: wrongChainRpc, bytecodeManifest: publicBytecodeManifest });
+ok(mainnetOnchain.ok, `a chain id 1 record passes the on-chain gate through an RPC that reports chain id 1 (${mainnetOnchain.errors.map((e) => e.field).join(",") || "no errors"})`);
+ok((await validatePublicStakeOnchain(mainnetStake, { rpcCall: publicRpc, bytecodeManifest: publicBytecodeManifest })).errors.some((error) => error.field === "onchain.chainId"), "a chain id 1 record refuses a Sepolia RPC: both chains are allowed, only the record's is right");
+for (const chainId of [5, 17000, 31337, 0, -1, "1", "11155111", 1.5, null, undefined, [1], { valueOf: () => 1 }]) {
+  const unlisted = copy(publicStake);
+  unlisted.admission.roots.staked.chainId = chainId;
+  let called = 0;
+  const countingRpc = async (url, method, params) => { called++; return publicRpc(url, method, params); };
+  const onchain = await validatePublicStakeOnchain(unlisted, { rpcCall: countingRpc, bytecodeManifest: publicBytecodeManifest });
+  ok(fields(validateDeploymentRecord(unlisted, { repoRoot: ROOT })).includes("admission.roots.staked.chainId") && !onchain.ok && onchain.errors.some((error) => error.field === "onchain.chainId") && called === 0,
+    `chain id ${JSON.stringify(chainId) ?? "undefined"} is refused by the shape check and by the on-chain gate, before any RPC call`);
+}
 const wrongBondRpc = async (url, method, params) => method === "eth_call" && params[0].data.startsWith(publicIface.getFunction("bondFor").selector)
   ? publicIface.encodeFunctionResult("bondFor", [1n])
   : publicRpc(url, method, params);

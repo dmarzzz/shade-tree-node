@@ -180,6 +180,12 @@ function main() {
       },
     };
     ok(validateDeploymentRecord(publicProfile).ok, "public stake profile validates in the client-facing record loader");
+    // The chains a profile may live on come from one shared table (stake-profiles.mjs).
+    const onChain = (chainId) => { const r = JSON.parse(JSON.stringify(publicProfile)); r.admission.roots.staked.chainId = chainId; return validateDeploymentRecord(r); };
+    ok(onChain(1).ok, "public-stake-v1 on Ethereum mainnet (chain id 1) validates");
+    for (const chainId of [5, 17000, 31337, 0, "1", "11155111", 1.5, null]) {
+      ok(errFields(onChain(chainId)).includes("admission.roots.staked.chainId"), `public-stake-v1 on chain id ${JSON.stringify(chainId)} is refused`);
+    }
     const defaults = envDefaultsFromRecords({ dir: "/x", deployment: publicProfile, contracts: null, bootnode: null });
     ok(defaults.SHADE_TREE_GROUP_CONTRACT === ADDR && defaults.SHADE_TREE_RPC_URL === "https://rpc.example.test" && defaults.SHADE_TREE_CHAIN_ID === "11155111" && defaults.SHADE_TREE_STAKE_PROFILE === "public-stake-v1" && defaults.SHADE_TREE_FROM_BLOCK === "0x2a", "live public set address/RPC/chain/profile/deploy block become client defaults");
 
