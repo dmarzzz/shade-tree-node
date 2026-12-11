@@ -19,7 +19,8 @@ import {
   readCommitmentInput,
   stakeLink,
 } from "../site-src/stake.mjs";
-import { CLIENT_RELEASE, SITE_NETWORK, formatEth, formatDuration } from "../site-src/profile.mjs";
+import { CHAIN, CHAIN_NAME, CLIENT_RELEASE, EXPLORER_URL, FAUCETS, NATIVE_LABEL, SITE_NETWORK, formatEth, formatDuration } from "../site-src/profile.mjs";
+import { chainFor } from "../site-src/chains.mjs";
 import { explainError, formatExplanation } from "../site-src/stake-errors.mjs";
 import { describeSetSize } from "../site-src/stake-live.mjs";
 import { COMMITMENT_PRINTED_FROM, PREVIEW_STATEMENT, PRIVACY_NOTE_HTML, agentBriefHtml, describeSlot, releaseAtLeast, renderStakePage } from "../site-src/stake-page.mjs";
@@ -43,12 +44,18 @@ const check = (name, condition) => {
   console.log(`  ok   ${name}`);
 };
 const count = (text, pattern) => (text.match(pattern) || []).length;
+const literal = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const throwsWith = (fn, pattern) => {
   try { fn(); } catch (error) { return pattern.test(error.message); }
   return false;
 };
 
 const staked = deployment.admission.roots.staked;
+// What the page says about the record's chain comes from the one chain table, by the record's id.
+const MAINNET = chainFor(1);
+check(`the record's chain (${staked.chainId}) has a row in the chain table, and the profile reads its name, currency label, explorer and faucets from it`, CHAIN.known
+  && CHAIN.id === CHAIN_ID && JSON.stringify(chainFor(staked.chainId), (_, v) => (typeof v === "bigint" ? `${v}` : v)) === JSON.stringify(CHAIN, (_, v) => (typeof v === "bigint" ? `${v}` : v))
+  && CHAIN_NAME === CHAIN.name && NATIVE_LABEL === CHAIN.nativeLabel && EXPLORER_URL === CHAIN.explorerUrl && FAUCETS === CHAIN.faucets);
 check(`browser profile is pinned to the ${SITE_NETWORK} deployment record`, CHAIN_ID === BigInt(staked.chainId)
   && CONTRACT.toLowerCase() === staked.contract.toLowerCase()
   && DEFAULT_LIMIT === BigInt(staked.defaultLimit)
@@ -149,7 +156,7 @@ check("staking for someone else is the same step, and the terminal path is one q
   && /shadenet register-member --identity ~\/\.config\/shadenet\/identity\.json<\/code>/.test(html) && !/--key-file funded\.key/.test(html) && /stake from the terminal\. It prints an address and an amount to send, then stakes once the ETH arrives\./.test(html) && count(html, /register-member --identity/g) === 2);
 check(TIERS.length === 1 ? "one tier in the record: the page offers no tier choice" : "several tiers in the record: one compact choice, every tier in it",
   count(html, /data-tier /g) === (TIERS.length === 1 ? 0 : TIERS.length)
-  && TIERS.every((tier) => TIERS.length === 1 || html.includes(`value="${tier.limit}" data-tier data-bond-text="${formatEth(tier.bondWei)} Sepolia ETH"`)));
+  && TIERS.every((tier) => TIERS.length === 1 || html.includes(`value="${tier.limit}" data-tier data-bond-text="${formatEth(tier.bondWei)} ${NATIVE_LABEL}"`)));
 check("page template hard-codes no bond, contract, rate or unbonding value", !/0\.1 |0\.8 |0\.01 |0\.001 |0x[0-9a-fA-F]{40}|40 MiB|60-second|24 hours|86400|41943040/.test(pageSource));
 check("step 3 has a Human and an Agent tab with commands the released client has", count(html, /role="tab"/g) === 2 && count(html, /role="tabpanel"/g) === 2 && /role="tablist"/.test(html)
   && /<code>shadenet status --wait<\/code>/.test(html) && /<code>shadenet proxy<\/code>/.test(html)
@@ -162,9 +169,11 @@ check("leaving is a CLI matter on the extra screen: exit, wait, withdraw to a fr
   && /shadenet withdraw-member --identity ~\/\.config\/shadenet\/identity\.json --recipient 0xFRESH --key-file gas\.key/.test(html)
   && html.includes(`The bond unlocks ${formatDuration(staked.unbondingSeconds)} later.`)
   && !/data-exit|data-withdraw|prover/i.test(html) && /docs\/PUBLIC-STAKING\.md/.test(html) && /docs\/THREAT-MODEL\.md/.test(html));
-check("the extra screen keeps what is still true: the bond, what each party learns, funding, the name", count(html, /<details name="access-details"/g) === 5
+check(`the extra screen keeps what is still true: the bond, what each party learns, the name, and ${FAUCETS.length ? "the chain's faucets" : "no faucet section, since the chain has none"}`, count(html, /<details name="access-details"/g) === 4 + (FAUCETS.length ? 1 : 0)
   && /lets anyone slash the bond/.test(html) && /lose it and the bond stays locked for good/.test(html)
-  && /<dt>Shade Tree nodes<\/dt>/.test(html) && /data-live-set/.test(html) && /sepolia-faucet\.pk910\.de/.test(html));
+  && /<dt>Shade Tree nodes<\/dt>/.test(html) && /data-live-set/.test(html)
+  && FAUCETS.every((faucet) => html.includes(`<li><a href="${faucet.url}" rel="noreferrer">${faucet.label}</a>, ${faucet.note}.</li>`))
+  && count(html, /<summary>No [^<]*ETH<\/summary>/g) === (FAUCETS.length ? 1 : 0) && /faucet/i.test(html) === FAUCETS.length > 0);
 check("the page says once, plainly, that ShadeNet is not Shade Network or Shade Protocol", count(html, /ShadeNet is not affiliated with Shade Network, Shade Protocol/g) === 1 && !/Shade Net\b/.test(html));
 check("copy rules: no em dash, no arrow, no question, the protocol is ShadeNet and a node is a Shade Tree node", (() => {
   const text = html.replace(/<script[\s\S]*?<\/script>|<[^>]+>/g, " ").replace(agentBriefHtml().replace(/&lt;/g, "<").replace(/&gt;/g, ">"), " ");
@@ -184,25 +193,48 @@ check("touch targets are 44 px: steps, buttons, copy, tabs and the tier choice",
 check("commands never wrap inside a flag: they are preformatted and scroll sideways in place", /\.cmd pre\s*{[^}]*overflow-x: auto;[^}]*white-space: pre;/.test(css) && /mask-image/.test(css));
 const balanceOk = describeBalance({ balanceWei: 10n ** 18n, tier: TIERS[0], gasPriceWei: 10n ** 9n });
 const balanceShort = describeBalance({ balanceWei: 1n, tier: TIERS[0], gasPriceWei: 10n ** 9n });
-check("the wallet's balance is judged against bond plus gas before any stake is attempted", balanceOk.enough && /^1 Sepolia ETH, enough for the bond and gas\.$/.test(balanceOk.message)
-  && !balanceShort.enough && /^under 0\.000001 Sepolia ETH\. The bond and gas come to about [\d.]+ ETH, so this wallet needs about [\d.]+ ETH more\.$/.test(balanceShort.message)
+check("the wallet's balance is judged against bond plus gas before any stake is attempted", balanceOk.enough && balanceOk.message === `1 ${NATIVE_LABEL}, enough for the bond and gas.`
+  && !balanceShort.enough && new RegExp(`^under 0\\.000001 ${literal(NATIVE_LABEL)}\\. The bond and gas come to about [\\d.]+ ETH, so this wallet needs about [\\d.]+ ETH more\\.$`).test(balanceShort.message)
   && /readBalance\(\)/.test(source) && approxEth(0n) === "0" && approxEth(10n ** 16n) === "0.01" && approxEth(10n ** 16n + 1n) === "0.010001");
+check("the balance sentence prints each chain's own currency label, and never a chain number", describeBalance({ balanceWei: 10n ** 18n, tier: TIERS[0], gasPriceWei: 10n ** 9n, nativeLabel: MAINNET.nativeLabel }).message === "1 ETH, enough for the bond and gas."
+  && describeBalance({ balanceWei: 10n ** 18n, tier: TIERS[0], gasPriceWei: 10n ** 9n, nativeLabel: chainFor(11155111).nativeLabel }).message === "1 Sepolia ETH, enough for the bond and gas."
+  && /^under 0\.000001 ETH\. The bond and gas come to about/.test(describeBalance({ balanceWei: 1n, tier: TIERS[0], gasPriceWei: 10n ** 9n, nativeLabel: chainFor(17000).nativeLabel }).message)
+  && !/\$\{CHAIN_NAME\} ETH/.test(source + pageSource));
 const explained = [
   [{ code: 4001, message: "User rejected the request." }, /cancelled in the wallet/],
   [{ code: -32002, message: "Request of type 'wallet_requestPermissions' already pending" }, /already has a request open/],
-  [new Error("Wallet is on chain 1; Sepolia (11155111) is required."), /not on Sepolia/],
-  [{ message: "insufficient funds for gas * price + value" }, /Not enough Sepolia ETH/],
+  [new Error("Wallet is on chain 1; Sepolia (11155111) is required."), /not on Sepolia\. Switch its network to Sepolia/],
+  [{ message: "insufficient funds for gas * price + value" }, /Not enough Sepolia ETH in this wallet\. The stake needs 0\.001 ETH plus gas\. Faucets are under Leave and details\. Someone else can stake for you/],
   [{ message: "transaction 0xab reverted" }, /rejected the transaction/],
   [{ message: "contract bond for tier 1 is 5 wei, the record says 6; refusing to send" }, /differs from the number this page shows/],
   [{ message: "this commitment is exiting and cannot be registered again yet" }, /still unbonding/],
   [new Error("No compatible Ethereum wallet was found in this browser."), /No Ethereum wallet/],
-  [{ message: "RPC eth_call failed: Failed to fetch" }, /Could not reach Sepolia/],
+  [{ message: "RPC eth_call failed: Failed to fetch" }, /Could not reach Sepolia through the wallet's RPC\. Try again in a moment\. If it keeps failing, switch the wallet's RPC endpoint for Sepolia\./],
+  [new Error("The pinned staking contract is not deployed on Sepolia as this wallet's RPC answers for it."), /staking contract is not on the network your wallet is using\. Switch the wallet to Sepolia\./],
   [{ message: "tier 3 is not offered on sepolia" }, /not offered/],
 ];
 check("every wallet and SDK failure gets a plain sentence and a next step", explained.every(([error, expected]) => {
-  const view = explainError(error, { chainName: "Sepolia", need: "0.001 ETH" });
+  const view = explainError(error, { chainName: "Sepolia", nativeLabel: "Sepolia ETH", faucets: true, need: "0.001 ETH" });
   return expected.test(formatExplanation(view)) && typeof view.text === "string" && view.text.length > 0;
 }) && /fail\(error/.test(source) && !/announce\(error\.message/.test(source));
+// The same failures on a chain with no faucets: its own name and currency label, and no pointer to
+// a faucet section the page does not have.
+const onMainnet = (error) => formatExplanation(explainError(error, { chainName: MAINNET.name, nativeLabel: MAINNET.nativeLabel, faucets: MAINNET.faucets.length > 0, need: "0.001 ETH" }));
+check("on a chain without faucets the same failures name that chain and its currency, and no hint points at faucets", [
+  [new Error("Wallet is on chain 11155111; Ethereum mainnet (1) is required."), "The wallet is not on Ethereum mainnet. Switch its network to Ethereum mainnet and connect again."],
+  [{ message: "insufficient funds for gas * price + value" }, "Not enough ETH in this wallet. The stake needs 0.001 ETH plus gas. Someone else can stake for you: copy the link and send it to them."],
+  [{ message: "transaction 0xab reverted" }, "Ethereum mainnet rejected the transaction, so nothing changed on chain beyond the gas it burned. Reload and connect the wallet to see whether this identity commitment is already staked. If it reverts again, report it with the transaction link."],
+  [{ message: "RPC eth_call failed: Failed to fetch" }, "Could not reach Ethereum mainnet through the wallet's RPC. Try again in a moment. If it keeps failing, switch the wallet's RPC endpoint for Ethereum mainnet."],
+  [new Error("The pinned staking contract is not deployed on Ethereum mainnet as this wallet's RPC answers for it."), "The staking contract is not on the network your wallet is using. Switch the wallet to Ethereum mainnet. If it already is, the wallet's RPC is answering for another chain."],
+].every(([error, expected]) => onMainnet(error) === expected)
+  && explained.every(([error]) => !/Sepolia|[Ff]aucet|chain 1\b/.test(onMainnet(error).replace(error.message ?? "", ""))));
+check("with no chain named, a failure reads for the chain of the record the page is built from", (() => {
+  const short = formatExplanation(explainError({ message: "insufficient funds for gas * price + value" }));
+  const unreachable = formatExplanation(explainError({ message: "RPC eth_call failed: Failed to fetch" }));
+  return short.startsWith(`Not enough ${NATIVE_LABEL} in this wallet.`) && /Faucets are under Leave and details\./.test(short) === FAUCETS.length > 0
+    && unreachable === `Could not reach ${CHAIN_NAME} through the wallet's RPC. Try again in a moment. If it keeps failing, switch the wallet's RPC endpoint for ${CHAIN_NAME}.`
+    && !/"Sepolia"|Sepolia/.test(readFileSync(join(ROOT, "site-src/stake-errors.mjs"), "utf8"));
+})());
 check("only the step, the public commitment and the stake transaction survive a reload, in sessionStorage, guarded", STORAGE_KEY === "shadenet.access.v1"
   && count(source, /sessionStorage\.(get|set)Item\(STORAGE_KEY/g) === 2 && count(source, /sessionStorage/g) === 2
   && /panel: state\.panel, input: el\.input\.value\.slice\(0, 600\), tx: state\.tx, limit: state\.limit,/.test(source)
@@ -239,15 +271,22 @@ check("committed page, bundle, API profile and shared nav are reproducible from 
 
 // The same sources must make a right page for a one-tier record and for a two-tier one, whichever
 // the committed record is: build both into a scratch tree from records derived from the real one.
+// The same goes for the chain: a chain-1 fixture record (the real record with its chain id and RPC
+// swapped) must build a mainnet page, and a chain the table has no row for a neutral one.
+const MAINNET_RPC = "https://ethereum-rpc.example.test";
 const scratch = mkdtempSync(join(tmpdir(), "shadenet-stake-"));
 try {
   const variants = {};
-  for (const [name, tiers, defaultLimit] of [
-    ["one", [{ limit: 8, bondWei: "10000000000000000" }], 8],
-    ["two", [{ limit: 1, bondWei: "10000000000000000" }, { limit: 8, bondWei: "80000000000000000" }], 1],
+  const oneTier = { tiers: [{ limit: 8, bondWei: "10000000000000000" }], defaultLimit: 8 };
+  for (const [name, change] of [
+    ["one", oneTier],
+    ["two", { tiers: [{ limit: 1, bondWei: "10000000000000000" }, { limit: 8, bondWei: "80000000000000000" }], defaultLimit: 1 }],
+    ["mainnet", { ...oneTier, chainId: 1, rpcUrl: MAINNET_RPC, rpcUrls: [MAINNET_RPC] }],
+    ["mainnetTwo", { tiers: [{ limit: 1, bondWei: "10000000000000000" }, { limit: 8, bondWei: "80000000000000000" }], defaultLimit: 1, chainId: 1, rpcUrl: MAINNET_RPC, rpcUrls: [MAINNET_RPC] }],
+    ["unknown", { ...oneTier, chainId: 17000 }],
   ]) {
     const record = structuredClone(deployment);
-    Object.assign(record.admission.roots.staked, { tiers, defaultLimit });
+    Object.assign(record.admission.roots.staked, change);
     mkdirSync(join(scratch, name, "record"), { recursive: true });
     writeFileSync(join(scratch, name, "record", "deployment.json"), JSON.stringify(record));
     const out = join(scratch, name, "site");
@@ -259,13 +298,37 @@ try {
     variants[name] = readFileSync(join(out, "docs/post/stake/index.html"), "utf8");
   }
   check("a one-tier record builds a page with no tier choice and that tier's bond and budget", count(variants.one, /type="radio"/g) === 0 && !/data-tier-row/.test(variants.one)
-    && /<span data-bond>0\.01 Sepolia ETH<\/span>/.test(variants.one) && /<summary>Leave<\/summary>/.test(variants.one) && !/To change tier/.test(variants.one)
+    && variants.one.includes(`<span data-bond>0.01 ${NATIVE_LABEL}</span>`) && /<summary>Leave<\/summary>/.test(variants.one) && !/To change tier/.test(variants.one)
     && variants.one.includes(`It buys <span data-buys>${describeSlot().unit(8)}</span>.`));
   check("a two-tier record builds one compact choice with the default tier checked", count(variants.two, /type="radio"/g) === 2 && /value="1" data-tier [^>]*checked/.test(variants.two)
-    && !/value="8" data-tier [^>]*checked/.test(variants.two) && /data-bond-text="0\.08 Sepolia ETH"/.test(variants.two)
+    && !/value="8" data-tier [^>]*checked/.test(variants.two) && variants.two.includes(`data-bond-text="0.08 ${NATIVE_LABEL}"`)
     && /<summary>Leave or change tier<\/summary>/.test(variants.two) && /To change tier/.test(variants.two));
   check("a preview for a release that prints the identity commitment drops the leaf caution", !/data-leaf-caution/.test(variants.one) && /<code>shadenet init<\/code> prints it\./.test(variants.one)
     && new RegExp(`SHADENET_VERSION=${COMMITMENT_PRINTED_FROM.replace(/\./g, "\\.")} sh`).test(variants.one));
+
+  // The chain-1 fixture: plain ETH, mainnet explorer links, the fixture's RPC endpoint, no faucets.
+  const mainnetPage = variants.mainnet;
+  check("a chain-1 record builds a page that prices the bond in plain ETH, in the step, the description and the tier choice", mainnetPage.includes("<span data-bond>0.01 ETH</span>")
+    && /<meta name="description" content="[^"]*stake 0\.01 ETH for its public identity commitment/.test(mainnetPage)
+    && variants.mainnetTwo.includes('data-bond-text="0.01 ETH"') && variants.mainnetTwo.includes('data-bond-text="0.08 ETH"')
+    && !/chain 1\b|chain 1 ETH|Sepolia ETH|Sepolia Ether/.test(mainnetPage + variants.mainnetTwo));
+  check("a chain-1 record builds mainnet explorer links for the contract and the receipt, and names Ethereum mainnet", mainnetPage.includes(`The contract is <a href="https://etherscan.io/address/${staked.contract}" rel="noreferrer">`)
+    && mainnetPage.includes('<a data-receipt-link href="https://etherscan.io" target="_blank" rel="noreferrer">view</a>')
+    && !/sepolia\.etherscan\.io/.test(mainnetPage) && count(mainnetPage, /etherscan\.io/g) === 2
+    && mainnetPage.includes('<p class="access-net">Research preview on Ethereum mainnet</p>') && /stake the bond on Ethereum mainnet for/.test(mainnetPage)
+    && / on Ethereum mainnet\. It, the bond and the unbonding time can change/.test(mainnetPage));
+  check("a chain-1 record builds a page with no faucet section, no faucet link and no faucet word", !/faucet/i.test(mainnetPage) && !/pk910|cloud\.google\.com|alchemy/i.test(mainnetPage)
+    && !/<summary>No [^<]*ETH<\/summary>/.test(mainnetPage) && count(mainnetPage, /<details name="access-details"/g) === 4
+    && /<summary>The name<\/summary>/.test(mainnetPage) && /<summary>What each party learns<\/summary>/.test(mainnetPage));
+  // The statement before the stake button and the agent brief are approved wordings with their own
+  // owner (they still name Sepolia); nothing else on a chain-1 page may.
+  check("outside the approved preview statement, a chain-1 page does not say Sepolia anywhere", !/sepolia/i.test(mainnetPage.replace(PREVIEW_STATEMENT, "").replace(agentBriefHtml(), ""))
+    && mainnetPage.includes(PREVIEW_STATEMENT) && /sepolia/i.test(variants.one.replace(PREVIEW_STATEMENT, "")) === (CHAIN_NAME === "Sepolia"));
+  check("a record on a chain the table does not know builds a neutral page: plain ETH, the chain's number, no explorer link, no faucets", variants.unknown.includes("<span data-bond>0.01 ETH</span>")
+    && variants.unknown.includes('<p class="access-net">Research preview on chain 17000</p>') && !/chain 17000 ETH/.test(variants.unknown)
+    && !/etherscan/.test(variants.unknown) && !/faucet/i.test(variants.unknown)
+    && variants.unknown.includes('<p class="status" data-receipt hidden>Transaction <span data-receipt-link></span></p>') && !/href="#"/.test(variants.unknown)
+    && new RegExp(`The contract is ${literal(staked.contract.slice(0, 6))}…${literal(staked.contract.slice(-4))} on chain 17000\\.`).test(variants.unknown));
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }

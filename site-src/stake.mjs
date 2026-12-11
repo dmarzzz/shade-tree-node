@@ -5,11 +5,13 @@ import { getAddress } from "ethers";
 import { createStaking } from "../packages/sdk/src/staking.mjs";
 import { FIELD, leafFromIdentityCommitment, parseCommitment as parseCore } from "../packages/node/lib/identity-core.mjs";
 import {
+  CHAIN,
   CHAIN_ID,
   CHAIN_NAME,
   CONTRACT as RECORD_CONTRACT,
   DEFAULT_LIMIT,
   EXPLORER_URL,
+  NATIVE_LABEL,
   REGISTER_INPUT,
   RPC_URL,
   TIERS,
@@ -22,7 +24,8 @@ import { explainError, formatExplanation } from "./stake-errors.mjs";
 
 export { CHAIN_ID, DEFAULT_LIMIT, EXPLORER_URL, REGISTER_INPUT, RPC_URL, TIERS };
 export const CONTRACT = getAddress(RECORD_CONTRACT);
-// Sepolia targets 12 s slots; finality is two epochs behind head in the normal case.
+// Ethereum mainnet and Sepolia both target 12 s slots; finality is two epochs behind head in the
+// normal case.
 const SLOT_SECONDS = 12;
 // Gas a register call needs, with room; only used to tell the visitor whether the wallet can pay.
 const REGISTER_GAS = 200_000n;
@@ -148,12 +151,13 @@ export function finalityEstimate(targetBlock, finalizedBlock) {
   return { final: false, seconds: Number(remaining) * SLOT_SECONDS };
 }
 
-// Whether a wallet can pay a tier's bond plus gas, as one sentence. Pure; balance and gas price in wei.
-export function describeBalance({ balanceWei, tier, gasPriceWei }) {
+// Whether a wallet can pay a tier's bond plus gas, as one sentence. Pure; balance and gas price in
+// wei. `nativeLabel` is the currency as the chain's row prints it ("Sepolia ETH", or "ETH").
+export function describeBalance({ balanceWei, tier, gasPriceWei, nativeLabel = NATIVE_LABEL }) {
   const balance = BigInt(balanceWei);
   const gas = BigInt(gasPriceWei ?? 0n) * REGISTER_GAS;
   const need = tier.bondWei + gas;
-  const have = `${approxEth(balance)} ${CHAIN_NAME} ETH`;
+  const have = `${approxEth(balance)} ${nativeLabel}`;
   if (balance >= need) return { enough: true, message: `${have}, enough for the bond and gas.` };
   const short = need - balance;
   return { enough: false, message: `${have}. The bond and gas come to about ${approxEth(need)} ETH, so this wallet needs about ${approxEth(short)} ETH more.` };
@@ -271,7 +275,7 @@ function mount() {
   }
 
   function fail(error, context = {}) {
-    const explained = explainError(error, { chainName: CHAIN_NAME, ...context });
+    const explained = explainError(error, context);
     announce(formatExplanation(explained), "bad");
     if (explained.detail && explained.detail !== explained.text) el.alert.title = explained.detail;
     else el.alert.removeAttribute("title");
@@ -328,7 +332,7 @@ function mount() {
 
   function update() {
     const tier = tierFor(stakeLimit());
-    const bond = tier ? `${formatEth(tier.bondWei)} ${CHAIN_NAME} ETH` : "";
+    const bond = tier ? `${formatEth(tier.bondWei)} ${NATIVE_LABEL}` : "";
     const staked = ["sent", "confirmed", "final", "left"].includes(state.stage);
     const resume = state.stage === "resume";
     el.shown.textContent = state.commitment ? short(state.commitment, 10, 8) : "None yet. Enter it in step 1.";
@@ -457,7 +461,7 @@ function mount() {
       await request("wallet_addEthereumChain", [{
         chainId: hexQuantity(CHAIN_ID),
         chainName: CHAIN_NAME,
-        nativeCurrency: { name: `${CHAIN_NAME} Ether`, symbol: "ETH", decimals: 18 },
+        nativeCurrency: { name: CHAIN.currencyName, symbol: "ETH", decimals: 18 },
         rpcUrls: [RPC_URL],
         blockExplorerUrls: EXPLORER_URL ? [EXPLORER_URL] : [],
       }]);
@@ -480,6 +484,8 @@ function mount() {
     }
   }
 
+  // With no explorer for the chain the template renders plain text, not a link, and the hash is
+  // still shown.
   function showReceipt(hash) {
     if (EXPLORER_URL) el.receiptLink.href = `${EXPLORER_URL}/tx/${hash}`;
     el.receiptLink.textContent = short(hash, 10, 8);
@@ -587,7 +593,7 @@ function mount() {
       await selectChain();
       state.account = getAddress(accounts[0]);
       const code = await request("eth_getCode", [CONTRACT, "latest"]);
-      if (!code || code === "0x") throw new Error(`The pinned staking contract is not deployed on this wallet's ${CHAIN_NAME} network.`);
+      if (!code || code === "0x") throw new Error(`The pinned staking contract is not deployed on ${CHAIN_NAME} as this wallet's RPC answers for it.`);
       announce("");
       await readBalance();
       state.stage = "ready";
@@ -619,7 +625,7 @@ function mount() {
     update();
     try {
       await selectChain();
-      announce(`Confirm the ${formatEth(tier.bondWei)} ${CHAIN_NAME} ETH transaction in your wallet.`);
+      announce(`Confirm the ${formatEth(tier.bondWei)} ${NATIVE_LABEL} transaction in your wallet.`);
       const sent = await staking().stake({
         commitment,
         limit: Number(tier.limit),
