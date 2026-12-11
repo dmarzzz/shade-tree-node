@@ -144,15 +144,16 @@ impl Canopy {
             let remaining = body_cap.saturating_sub(base_total);
             let budget = MAX_LISTED_ANNOUNCES_TOTAL_BYTES.min(remaining);
             if budget == 0 {
-                // The entries alone fill the response cap: the directory is served without any
-                // announce copy and clients refuse it as oversized. Only `max_entries` bounds
-                // this; an operator keeps it low enough for the fleet (WIRE-SPEC 4.5).
+                // The entries alone fill the reserved body budget: the directory is served without
+                // any announce copy, and clients may refuse it once its real framing takes it past
+                // their 2 MiB response cap. Only `max_entries` bounds this; an operator sizes it
+                // from the bytes the entries take (WIRE-SPEC 4.5).
                 if base_total > body_cap {
                     tracing::warn!(
                         bytes = base_total,
-                        cap = body_cap,
+                        body_budget = body_cap,
                         entries = base.len(),
-                        "the directory is past the client response cap even without announces"
+                        "the directory body is past the reserved body budget even without announces; clients may refuse it"
                     );
                 }
                 return (base, signed);

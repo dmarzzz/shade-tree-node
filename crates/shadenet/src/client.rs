@@ -103,6 +103,7 @@ struct MembersFile {
 /// A verified canopy snapshot.
 #[derive(Clone)]
 struct CanopySnapshot {
+    epoch: u64,
     dir: Directory,
     demo: Option<DemoAdvert>,
     fetched_at: Instant,
@@ -125,9 +126,31 @@ type SourceResult = (
     Option<(PathBuf, String)>,
 );
 
-/// A test hook run inside the blocking verification of each source, with its signer set.
+/// A test hook run inside the blocking verification of each source, with its signer set, once
+/// before the canopy is resolved and once after.
 #[cfg(test)]
-type VerifyHook = Arc<dyn Fn(&str) + Send + Sync>;
+type VerifyHook = Arc<dyn Fn(&str, VerifyStage) + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VerifyStage {
+    Before,
+    Resolved,
+}
+
+/// A test hook run in the blocking task of a refresh's cache commits, before each write, with
+/// the source's signer set and the `issued` it writes.
+#[cfg(test)]
+type CommitHook = Arc<dyn Fn(&str, u64) + Send + Sync>;
+
+/// Highest `issued` accepted per canopy source and the commit epochs that order publication.
+#[derive(Default)]
+struct CanopyFloors {
+    /// Highest `issued` accepted per source (keyed by its signer set).
+    issued: HashMap<String, u64>,
+    /// The epoch the next refresh to pass the floor check takes.
+    next_epoch: u64,
+}
 
 /// Add one Elder's active incidents to the union, once per incident id.
 fn merge_incidents(
@@ -382,10 +405,12 @@ pub struct Client {
     identity: Option<IdentityMaterial>,
     transport: transport::Client,
     canopy: Mutex<Option<CanopySnapshot>>,
-    /// Highest `issued` accepted per canopy source (keyed by its signer set).
-    canopy_floors: StdMutex<std::collections::HashMap<String, u64>>,
+    /// Per-source rollback floors and the commit epoch counter, checked and taken together.
+    canopy_floors: StdMutex<CanopyFloors>,
     #[cfg(test)]
     verify_hook: StdMutex<Option<VerifyHook>>,
+    #[cfg(test)]
+    commit_hook: StdMutex<Option<CommitHook>>,
     members: Mutex<BTreeMap<MemberKey, MemberSnapshot>>,
     health: StdMutex<(HealthCache, HashSet<String>)>,
     rotation: StdMutex<SmoothWeightedState>,
@@ -511,9 +536,11 @@ impl Client {
             identity,
             transport,
             canopy: Mutex::new(None),
-            canopy_floors: StdMutex::new(std::collections::HashMap::new()),
+            canopy_floors: StdMutex::new(CanopyFloors::default()),
             #[cfg(test)]
             verify_hook: StdMutex::new(None),
+            #[cfg(test)]
+            commit_hook: StdMutex::new(None),
             members: Mutex::new(BTreeMap::new()),
             health: StdMutex::new((cache, HashSet::new())),
             rotation: StdMutex::new(SmoothWeightedState::default()),
@@ -813,10 +840,10 @@ impl Client {
                 // a result the refresh keeps (#411).
                 let resolved = tokio::task::spawn_blocking(move || {
                     #[cfg(test)]
-                    if let Some(hook) = hook {
-                        hook(&signers);
+                    if let Some(hook) = &hook {
+                        hook(&signers, VerifyStage::Before);
                     }
-                    dircache::resolve_directory_deferred(
+                    let resolved = dircache::resolve_directory_deferred(
                         fresh,
                         cache_path.as_deref(),
                         &signers,
@@ -826,7 +853,12 @@ impl Client {
                     .map(|(outcome, accepted)| {
                         let commit = cache_path.zip(accepted);
                         (outcome, commit)
-                    })
+                    });
+                    #[cfg(test)]
+                    if let Some(hook) = &hook {
+                        hook(&signers, VerifyStage::Resolved);
+                    }
+                    resolved
                 })
                 .await
                 .map_err(|e| e.to_string())
@@ -881,8 +913,18 @@ impl Client {
         let mut accepted = Vec::new();
         let mut errors = Vec::new();
         let mut commits = Vec::new();
+        // Refreshes overlap (the background task, a caller's demand refresh, `refresh_canopy`
+        // called directly). Each takes a commit epoch in the same critical section as its floor
+        // checks, so a later epoch has checked every source it kept against the floors an
+        // earlier one raised. Publication below installs only an epoch above the one in use:
+        // a refresh that waited on its disk commits while a later one published leaves the
+        // later canopy and health set in place (#411).
+        let epoch;
         {
             let mut floors = self.canopy_floors.lock().unwrap_or_else(|p| p.into_inner());
+            floors.next_epoch += 1;
+            epoch = floors.next_epoch;
+            let floors = &mut floors.issued;
             for (source, result) in sources.iter().zip(results) {
                 let label = source.label();
                 let Some((signers, outcome, commit)) = result else {
@@ -932,9 +974,31 @@ impl Client {
         }
         if !commits.is_empty() {
             // Only retained answers that passed the in-memory floor reach the LKG cache.
+            // `commit_cache` serializes writers of one path and refuses to move it backward,
+            // so a refresh that reaches this point late cannot lower what a later one wrote.
+            #[cfg(test)]
+            let hook = self
+                .commit_hook
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
             let _ = tokio::task::spawn_blocking(move || {
                 for (path, signers, issued, raw) in commits {
-                    dircache::commit_cache(&path, &signers, issued, &raw);
+                    #[cfg(test)]
+                    if let Some(hook) = &hook {
+                        hook(&signers, issued);
+                    }
+                    match dircache::commit_cache(&path, &signers, issued, &raw) {
+                        Ok(true) => {}
+                        Ok(false) => tracing::debug!(
+                            path = %path.display(),
+                            issued,
+                            "a newer canopy is already cached"
+                        ),
+                        Err(error) => {
+                            tracing::warn!(%error, "last-known-good canopy cache not written")
+                        }
+                    }
                 }
             })
             .await;
@@ -955,6 +1019,18 @@ impl Client {
             tracing::warn!(problems = %errors.join("; "), "some canopy sources fell back or failed");
         }
         let (dir, demo) = merge_canopies(accepted);
+        let mut canopy = self.canopy.lock().await;
+        let installed = canopy.as_ref().map_or(0, |snapshot| snapshot.epoch);
+        if installed > epoch {
+            // A later refresh passed its floor checks after this one and has already published.
+            // Its canopy is at least as new for every source it kept; keep it.
+            tracing::debug!(
+                epoch,
+                installed,
+                "a later canopy refresh published first; this one is superseded"
+            );
+            return Ok(());
+        }
         if let Ok(mut health) = self.health.lock() {
             health.1 = dir.gateways.iter().map(|g| g.onion.clone()).collect();
         }
@@ -965,7 +1041,8 @@ impl Client {
             from_cache,
             "canopy verified"
         );
-        *self.canopy.lock().await = Some(CanopySnapshot {
+        *canopy = Some(CanopySnapshot {
+            epoch,
             dir,
             demo,
             fetched_at: Instant::now(),
@@ -1007,7 +1084,7 @@ impl Client {
         let floors = self.canopy_floors.lock().unwrap_or_else(|p| p.into_inner());
         outcome.source == dircache::Source::Fresh
             && !outcome.dir.gateways.is_empty()
-            && outcome.dir.issued >= floors.get(signers).copied().unwrap_or(0)
+            && outcome.dir.issued >= floors.issued.get(signers).copied().unwrap_or(0)
     }
 
     async fn canopy_snapshot(&self) -> Result<CanopySnapshot, Error> {
@@ -3927,9 +4004,13 @@ mod tests {
 
     // ---- #411: the straggler deadline over several Elders ----
 
-    /// Elders served in memory: each onion answers `GET /directory` with its canopy after
-    /// its delay, and every other path with a 404.
-    struct Elders(HashMap<String, (Duration, String)>);
+    /// Elders served in memory: each onion answers `GET /directory` after its delay with the
+    /// next canopy of its script (the last one once the script is down to it), and every other
+    /// path with a 404.
+    struct Elders(HashMap<String, (Duration, Script)>);
+
+    /// The canopies one in-memory Elder serves, in order.
+    type Script = Arc<StdMutex<std::collections::VecDeque<String>>>;
 
     impl transport::Dialer for Elders {
         fn dial<'a>(&'a self, gateway: &'a Gateway) -> transport::DialFuture<'a> {
@@ -3937,7 +4018,7 @@ mod tests {
                 let Gateway::Onion { onion, .. } = gateway else {
                     return Err("not an onion".to_string());
                 };
-                let (delay, canopy) = self.0.get(onion).cloned().ok_or("unknown Elder")?;
+                let (delay, script) = self.0.get(onion).cloned().ok_or("unknown Elder")?;
                 let (client, mut elder) = tokio::io::duplex(64 * 1024);
                 tokio::spawn(async move {
                     let mut request = Vec::new();
@@ -3948,6 +4029,14 @@ mod tests {
                         request.push(byte[0]);
                     }
                     let reply = if request.starts_with(b"GET /directory ") {
+                        let canopy = {
+                            let mut script = script.lock().unwrap();
+                            if script.len() > 1 {
+                                script.pop_front().unwrap()
+                            } else {
+                                script.front().cloned().unwrap_or_default()
+                            }
+                        };
                         tokio::time::sleep(delay).await;
                         format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{canopy}")
                     } else {
@@ -3976,8 +4065,13 @@ mod tests {
     /// A canopy signed by `seed`, issued now, listing one legacy entry per node seed.
     /// `expired` adds to every entry an announce that is long past `MAX_ENTRY_AGE`.
     fn signed_canopy(seed: u8, nodes: &[u8], expired: bool) -> String {
+        signed_canopy_at(seed, nodes, expired, now_secs())
+    }
+
+    /// [`signed_canopy`] issued at `issued`.
+    fn signed_canopy_at(seed: u8, nodes: &[u8], expired: bool, issued: u64) -> String {
         let key = [seed; 32];
-        let mut dir = outcome(now_secs(), &[]).dir;
+        let mut dir = outcome(issued, &[]).dir;
         for node in nodes {
             let mut entry = outcome(0, &["node"]).dir.gateways.remove(0);
             entry.onion = onion_of_seed(*node);
@@ -4043,6 +4137,19 @@ mod tests {
         second: (Duration, String),
         cache_dir: Option<PathBuf>,
     ) -> Client {
+        two_elders_scripted(
+            (first.0, vec![first.1]),
+            (second.0, vec![second.1]),
+            cache_dir,
+        )
+    }
+
+    /// A two-Elder client whose Elders serve their canopies in script order, one per fetch.
+    fn two_elders_scripted(
+        first: (Duration, Vec<String>),
+        second: (Duration, Vec<String>),
+        cache_dir: Option<PathBuf>,
+    ) -> Client {
         let mut record: serde_json::Value =
             serde_json::from_str(crate::profile::SEPOLIA_DEPLOYMENT).unwrap();
         let mut served = HashMap::new();
@@ -4054,7 +4161,11 @@ mod tests {
             elder["canopySigner"] =
                 hex::encode(shadenet_proto::ed25519_public_key(&[seed; 32])).into();
             elders.push(elder);
-            served.insert(onion.trim_end_matches(".onion").to_string(), answer);
+            let (delay, script) = answer;
+            served.insert(
+                onion.trim_end_matches(".onion").to_string(),
+                (delay, Arc::new(StdMutex::new(script.into()))),
+            );
         }
         record["elder"] = elders[0].clone();
         record["elders"] = elders.into();
@@ -4131,10 +4242,19 @@ mod tests {
         let (finished, done) = std::sync::mpsc::channel::<()>();
         let held = Arc::new(StdMutex::new(held));
         let finished = Arc::new(StdMutex::new(finished));
-        let hook: VerifyHook = Arc::new(move |signers: &str| {
-            if signers == slow_signers {
-                let _ = held.lock().unwrap().recv();
-                let _ = finished.lock().unwrap().send(());
+        let hook: VerifyHook = Arc::new(move |signers: &str, stage| {
+            if signers != slow_signers {
+                return;
+            }
+            match stage {
+                VerifyStage::Before => {
+                    let _ = held.lock().unwrap().recv();
+                }
+                // Sent after the canopy is resolved: the task has nothing left to do that
+                // could touch the cache.
+                VerifyStage::Resolved => {
+                    let _ = finished.lock().unwrap().send(());
+                }
             }
         });
         *client.verify_hook.lock().unwrap() = Some(hook);
@@ -4153,10 +4273,10 @@ mod tests {
             .clone();
         assert!(problem.unwrap().contains("no answer within 3s"));
 
-        // The dropped verification now runs to completion on the blocking pool.
+        // The dropped verification now runs to completion on the blocking pool; `done` fires
+        // once it has resolved its canopy, the last step that could have written the cache.
         release.send(()).unwrap();
         done.recv_timeout(Duration::from_secs(10)).unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
 
         let cache_of = |seed: u8| {
             let source = CanopySource::Elder {
@@ -4170,6 +4290,101 @@ mod tests {
             !cache_of(2).exists(),
             "the answer dropped at the deadline left no rollback floor behind"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #411 (review round 3): two refreshes overlap. The older one passes its floor checks
+    /// first, then waits on its cache commit while the newer one fetches, commits and publishes.
+    /// When the older one resumes it must not install its canopy or health set over the newer
+    /// ones, and its late cache commit must not move the cache back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_overlapping_older_refresh_never_replaces_the_newer_canopy() {
+        let dir =
+            std::env::temp_dir().join(format!("shadenet-overlap-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let older = now_secs();
+        let newer = older + 1;
+        let client = Arc::new(two_elders_scripted(
+            (
+                NOW,
+                vec![
+                    signed_canopy_at(1, &[10], false, older),
+                    signed_canopy_at(1, &[11], false, newer),
+                ],
+            ),
+            (
+                NOW,
+                vec![
+                    signed_canopy_at(2, &[20], false, older),
+                    signed_canopy_at(2, &[21], false, newer),
+                ],
+            ),
+            Some(dir.clone()),
+        ));
+
+        // The first commit of the older canopy reports that it got there, then waits.
+        let (at_commit, reached) = std::sync::mpsc::channel::<()>();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let gate = Arc::new(StdMutex::new(Some((at_commit, held))));
+        let hook: CommitHook = Arc::new(move |_signers: &str, issued| {
+            if issued != older {
+                return;
+            }
+            if let Some((at_commit, held)) = gate.lock().unwrap().take() {
+                at_commit.send(()).unwrap();
+                held.recv().unwrap();
+            }
+        });
+        *client.commit_hook.lock().unwrap() = Some(hook);
+
+        let first = {
+            let client = client.clone();
+            tokio::spawn(async move { client.refresh_canopy().await })
+        };
+        tokio::task::spawn_blocking(move || reached.recv_timeout(Duration::from_secs(10)))
+            .await
+            .unwrap()
+            .expect("the older refresh reached its cache commit");
+
+        client.refresh_canopy().await.unwrap();
+        let mut expected = vec![onion_of_seed(11), onion_of_seed(21)];
+        expected.sort();
+        let mut listed = listed_nodes(&client).await;
+        listed.sort();
+        assert_eq!(listed, expected, "the newer refresh published");
+
+        release.send(()).unwrap();
+        first.await.unwrap().unwrap();
+
+        let mut listed = listed_nodes(&client).await;
+        listed.sort();
+        assert_eq!(
+            listed, expected,
+            "the older refresh did not replace the newer canopy"
+        );
+        assert_eq!(
+            client.canopy.lock().await.as_ref().unwrap().dir.issued,
+            newer
+        );
+        let health: Vec<String> = {
+            let health = client.health.lock().unwrap();
+            let mut onions: Vec<String> = health.1.iter().cloned().collect();
+            onions.sort();
+            onions
+        };
+        assert_eq!(health, expected, "the health set is the newer canopy's");
+        for seed in [1_u8, 2] {
+            let signers = hex::encode(shadenet_proto::ed25519_public_key(&[seed; 32]));
+            let source = CanopySource::Elder {
+                onion: onion_of_seed(seed),
+                signers: signers.clone(),
+            };
+            let path = client.canopy_cache_path(&source, false).unwrap();
+            let cached = std::fs::read_to_string(&path).unwrap();
+            let cached = dircache::parse_and_verify_document(&cached, &signers).unwrap();
+            assert_eq!(cached.dir.issued, newer, "the cache kept the newer canopy");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

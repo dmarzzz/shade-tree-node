@@ -572,9 +572,10 @@ export function makeRegistry({ signer, stake, admission = "open", ttlSec = 900, 
     const baseBytes = Buffer.byteLength(JSON.stringify({ version: 1, issued, gateways: base, signer: signer.pub, signature: "0".repeat(128) }), "utf8");
     const bodyCap = MAX_DIRECTORY_RESPONSE_BYTES - DIRECTORY_FRAMING_RESERVE;
     const budget = Math.min(MAX_LISTED_ANNOUNCES_TOTAL_BYTES, Math.max(0, bodyCap - baseBytes));
-    // When the entries alone pass the cap, the directory goes out without copies and clients
-    // refuse it as oversized; only maxEntries bounds that (WIRE-SPEC 4.5).
-    if (baseBytes > bodyCap) log.warn("directory past the client response cap even without announces", { bytes: baseBytes, cap: bodyCap, entries: entries.length });
+    // When the entries alone pass the reserved body budget, the directory goes out without copies
+    // and clients may refuse it once its real framing takes it past their 2 MiB response cap;
+    // only maxEntries bounds that, sized from the bytes the entries take (WIRE-SPEC 4.5).
+    if (baseBytes > bodyCap) log.warn("directory body past the reserved body budget even without announces; clients may refuse it", { bytes: baseBytes, bodyBudget: bodyCap, entries: entries.length });
     const listed = listedWithin(entries, budget);
     const gateways = entries.map(([onion, e]) => entryOf(onion, e, listed.has(onion) ? e.listed : null));
     const dir = { version: 1, issued, gateways, signer: signer.pub };

@@ -53,6 +53,25 @@ async function main() {
     const picked = listedWithin([["c", fake(10)], ["a", fake(30)], ["b", fake(10)], ["d", { listed: null }]], 2 * (Buffer.byteLength(JSON.stringify(fake(10).listed)) + 12));
     ok(picked.size === 2 && picked.has("b") && picked.has("c"), "the smallest copies are listed first and an exact fit is admitted");
     ok(listedWithin([["a", fake(10)]], 0).size === 0, "a zero budget lists nothing");
+    // Two equal-size copies across the cutoff: the budget holds one, and the ASCII-lower onion
+    // takes it whatever order the registry holds them in.
+    const one = Buffer.byteLength(JSON.stringify(fake(10).listed)) + 12;
+    for (const order of [[["n", fake(10)], ["m", fake(10)]], [["m", fake(10)], ["n", fake(10)]]]) {
+      const tie = listedWithin(order, 2 * one - 1);
+      ok(tie.size === 1 && tie.has("m"), `a tie at the cutoff goes to the ASCII-lower onion (${order.map(([o]) => o).join(",")})`);
+    }
+    const upper = listedWithin([["b", fake(10)], ["B", fake(10)]], one);
+    ok(upper.size === 1 && upper.has("B"), "the tie-break is byte order, not locale order");
+    // Copies are sized in emitted UTF-8 bytes, escapes included, not in JS string length.
+    const wide = { listed: { pad: "\u00e9\u4e2d\u{1f600}" } }; // 2 + 3 + 4 bytes, 4 code units
+    const escaped = { listed: { pad: "\"\\\n" } }; // three characters emitted as six bytes
+    // Literal sizes, worked by hand: `{"pad":""}` is 10 bytes and `,"announce":` is 12.
+    const wideCost = 10 + 9 + 12;
+    const escapedCost = 10 + 6 + 12;
+    ok(JSON.stringify(wide.listed).length === 14, "the multibyte fixture is 14 UTF-16 code units, fewer than its 19 bytes");
+    ok(listedWithin([["w", wide]], wideCost).has("w"), "a multibyte copy fits a budget of exactly its UTF-8 size");
+    ok(listedWithin([["w", wide]], wideCost - 1).size === 0, "and not one byte less, though its code-unit length is smaller");
+    ok(listedWithin([["e", escaped]], escapedCost).has("e") && listedWithin([["e", escaped]], escapedCost - 1).size === 0, "an escaped copy is charged its escaped bytes");
 
     console.log("\ntotal budget:");
     const padded = open();

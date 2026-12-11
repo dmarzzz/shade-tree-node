@@ -312,9 +312,13 @@ the same bytes as before and a verifier that does not know the field accepts the
 unchanged. `GET /directory/delta` carries `announce` on entries in `added` the same way, so a
 node's re-announce changes its entry and re-ships it in the next delta.
 
-An Elder lists `announce` only when `JSON.stringify(announce)` is at most
+An Elder lists `announce` only when the announce text it emits is at most
 `MAX_LISTED_ANNOUNCE_BYTES` UTF-8 bytes, and otherwise serves the entry without it (a legacy
-entry, below). The signed `nonce` and `caps.ports` have no length bound, so without the cap a
+entry, below). Every size in this section is a count of the UTF-8 bytes the Elder emits, escapes
+included. The Rust Elder emits the announce text exactly as it arrived; the Node Elder
+re-serializes the parsed announce (`JSON.stringify`). Whitespace or a different escape spelling
+can therefore make the two Elders size, and so list, a different set of copies, each within its
+own budget. The signed `nonce` and `caps.ports` have no length bound, so without the cap a
 few padded announces could push a directory past a client's 2 MiB response limit. The
 announces one directory lists also stay within `MAX_LISTED_ANNOUNCES_TOTAL_BYTES` together: the
 Elder lists the smallest announces first and serves the rest as legacy entries, so padded
@@ -323,16 +327,29 @@ padded to the per-announce cap pass the same 2 MiB limit.
 
 The 2 MiB is the client's cap on the whole HTTP response, status line and headers included
 (`MAX_DIRECTORY_RESPONSE_BYTES`; `packages/node/bootnode/fetch.mjs` `MAX_RESP`, Rust
-`dircache::MAX_HTTP_RESP`). An Elder budgets the body against that cap less
-`DIRECTORY_FRAMING_RESERVE`, which covers its `/directory` status line and headers (about 250
-bytes today). The announce copies get the smaller of `MAX_LISTED_ANNOUNCES_TOTAL_BYTES` and
-the room the entries without copies leave under that body budget. When the entries alone
-already pass it, the Elder serves them with no copy and clients refuse the response as
-oversized; the copy rule cannot shrink a directory below its entries, so the Elder's
-`maxEntries` (`SHADE_TREE_BOOTNODE_MAX_ENTRIES`) is what keeps it under the cap. At the default
-of 10000 a plain entry is about 260 bytes, about 2.6 MB in all, so an Elder expected to hold
-more than about 8000 live nodes needs a lower cap (or a client cap raised to match). Both
-Elders (`packages/node/bootnode/server.mjs` and `crates/shadenet-elder`) apply this rule.
+`dircache::MAX_HTTP_RESP`). An Elder budgets the body against the reserved body budget, that cap
+less `DIRECTORY_FRAMING_RESERVE` (`2097152 - 1024` bytes). The reserve covers the `/directory`
+status line and headers these Elders send (about 250 bytes today), not headers an intermediary
+adds. The announce copies get the smaller of `MAX_LISTED_ANNOUNCES_TOTAL_BYTES` and the room the
+directory without copies (entries, envelope and signature) leaves under the body budget.
+
+When the directory without copies already passes the body budget, the Elder serves it with no
+copy and logs the body size against the body budget. Clients may refuse such a response: one
+that also passes the 2 MiB cap with its real status line and headers is refused as oversized,
+while one only slightly past the body budget can still fit, since its real framing is usually
+smaller than the reserve. The copy rule cannot shrink a directory below its entries. What keeps
+it under the cap is the Elder's `maxEntries` (`SHADE_TREE_BOOTNODE_MAX_ENTRIES`), and an operator
+sizes that from the bytes its entries actually take, not from a node count. Signed capabilities
+(`caps` with `capsSig`) and operator labels stay in an entry when its `announce` copy is
+dropped, so they count in full. As an estimate only: a plain entry with no capabilities or
+operator is about 260 bytes, so about 8000 such entries fill the body budget, and the default
+`maxEntries` of 10000 allows about 2.6 MB; entries with signed capabilities are larger and fill
+it with fewer nodes. Both Elders (`packages/node/bootnode/server.mjs` and
+`crates/shadenet-elder`) apply this rule.
+
+`GET /directory/delta` takes its `added` entries, with or without their copy, from this budgeted
+directory, but the delta has no size check of its own: its `removed` list and envelope are not
+bounded by this rule.
 
 **Constants.**
 

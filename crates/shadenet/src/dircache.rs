@@ -548,36 +548,92 @@ fn read_verified_cache(cache_path: Option<&Path>, signer: &str) -> Option<Direct
     parse_and_verify_document(&raw, signer).ok()
 }
 
-/// Best-effort write-through of an accepted fresh directory to the LKG cache.
-fn write_cache(cache_path: Option<&Path>, raw: &str) {
-    let Some(path) = cache_path else { return };
-    write_cache_file(path, raw);
-}
-
-/// Commit a fresh directory that [`resolve_directory_deferred`] accepted to the LKG cache, once
-/// the caller has decided to use it. The floor is read again here, so a commit never moves the
-/// cache backward past a write made since the directory was resolved. Returns whether it wrote.
-pub fn commit_cache(cache_path: &Path, signer: &str, issued: u64, raw: &str) -> bool {
-    let floor = read_verified_cache(Some(cache_path), signer)
-        .map(|d| d.dir.issued)
-        .unwrap_or(0);
-    if issued < floor {
-        return false;
+/// Commit a fresh directory to the LKG cache once the caller has decided to use it: the
+/// directory [`resolve_directory_deferred`] accepted, or the one [`resolve_directory`] accepted
+/// just now.
+///
+/// The compare and the replace are one step for every writer of `cache_path`, threads and
+/// separate processes alike: both run under an exclusive OS lock on the sibling
+/// `<cache>.lock` file (`flock` on Unix, `LockFileEx` on Windows, through [`std::fs::File::lock`]).
+/// Under it the floor is read again from disk, so a commit never moves the cache backward past
+/// a write made since the directory was resolved, and the new text goes to a unique temporary
+/// file in the same directory, is synced, and is renamed over the cache. A reader therefore sees
+/// the old document or the new one, never a partial write. The lock file is left in place:
+/// removing it would let two writers lock two different files.
+///
+/// `Ok(true)`: the cache now holds `raw`. `Ok(false)`: refused, the cache already holds a
+/// directory issued after `issued`. `Err`: nothing was replaced (lock, write, sync or rename
+/// failed); the temporary file is removed.
+pub fn commit_cache(
+    cache_path: &Path,
+    signer: &str,
+    issued: u64,
+    raw: &str,
+) -> Result<bool, String> {
+    if let Some(parent) = cache_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
-    write_cache_file(cache_path, raw);
-    true
-}
-
-fn write_cache_file(path: &Path, raw: &str) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let body = if raw.ends_with('\n') {
-        raw.to_string()
-    } else {
-        format!("{raw}\n")
+    let lock_path = sibling(cache_path, ".lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("open {}: {e}", lock_path.display()))?;
+    lock.lock()
+        .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
+    let floor = match std::fs::read(cache_path) {
+        Ok(bytes) => std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|text| parse_and_verify_document(text, signer).ok())
+            .map_or(0, |doc| doc.dir.issued),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(format!("read {}: {e}", cache_path.display())),
     };
-    let _ = std::fs::write(path, body);
+    if issued < floor {
+        return Ok(false);
+    }
+    replace_atomically(cache_path, raw)?;
+    // Dropping `lock` closes the file, which releases the lock.
+    drop(lock);
+    Ok(true)
+}
+
+/// `path` with `suffix` appended to its file name.
+fn sibling(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    std::path::PathBuf::from(name)
+}
+
+/// Write `raw` (newline-terminated) to a fresh temporary file next to `path`, sync it and rename
+/// it over `path`. The caller holds the cache lock.
+fn replace_atomically(path: &Path, raw: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let (tmp, mut file) = loop {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = sibling(path, &format!(".tmp-{}-{seq}", std::process::id()));
+        match std::fs::File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create {}: {e}", tmp.display())),
+        }
+    };
+    let written = (|| {
+        file.write_all(raw.as_bytes())?;
+        if !raw.ends_with('\n') {
+            file.write_all(b"\n")?;
+        }
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    written.map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("write {}: {e}", path.display())
+    })
 }
 
 /// Resolve the directory to use from a (maybe-failed) FRESH fetch + the LKG cache.
@@ -597,8 +653,12 @@ pub fn resolve_directory(
 ) -> Result<LoadOutcome, String> {
     let (outcome, accepted) =
         resolve_directory_deferred(fresh, cache_path, signer, max_age, now_ms)?;
-    if let Some(raw) = accepted {
-        write_cache(cache_path, &raw);
+    if let (Some(path), Some(raw)) = (cache_path, accepted) {
+        // The same guarded replace as a deferred commit: a concurrent writer of this cache that
+        // already stored a newer directory keeps it.
+        if let Err(error) = commit_cache(path, signer, outcome.dir.issued, &raw) {
+            tracing::warn!(%error, "last-known-good cache not written");
+        }
     }
     Ok(outcome)
 }
@@ -1042,6 +1102,138 @@ mod tests {
         assert_eq!(out.source, Source::Cache);
         assert_eq!(out.dir.issued, 200);
         assert!(out.fresh_error.unwrap().contains("rollback"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #411 (review round 3): writers of one cache path, each with its own lock handle as a
+    /// separate process would have, race an older and a newer directory. The newer one always
+    /// ends up cached, and a reader polling the path never sees a partial document.
+    #[test]
+    fn concurrent_commits_keep_the_newest_and_never_expose_a_partial_file() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+        let d = workdir("commit-race");
+        let cache = d.join("dir.lkg");
+        let signer = SIGNER.trim().to_string();
+        for round in 0..40 {
+            let _ = std::fs::remove_file(&cache);
+            assert!(commit_cache(&cache, &signer, 100, &signed_dir(100)).unwrap());
+            let writers = 6;
+            let start = Arc::new(Barrier::new(writers + 1));
+            let stop = Arc::new(AtomicBool::new(false));
+            let reader = {
+                let (cache, signer, stop) = (cache.clone(), signer.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let mut seen = 0;
+                    let mut previous = 100;
+                    loop {
+                        match std::fs::read_to_string(&cache) {
+                            Ok(raw) => {
+                                let doc = parse_and_verify_document(&raw, &signer)
+                                    .unwrap_or_else(|e| panic!("partial cache read: {e}"));
+                                assert!([100, 200].contains(&doc.dir.issued));
+                                assert!(doc.dir.issued >= previous);
+                                previous = doc.dir.issued;
+                                seen += 1;
+                            }
+                            Err(e) => panic!("cache vanished during replacement: {e}"),
+                        }
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                    seen
+                })
+            };
+            let handles: Vec<_> = (0..writers)
+                .map(|i| {
+                    let (cache, signer, start) = (cache.clone(), signer.clone(), start.clone());
+                    // Alternate the order the two versions start in from round to round.
+                    let issued = if (i + round) % 2 == 0 { 100 } else { 200 };
+                    std::thread::spawn(move || {
+                        start.wait();
+                        let outcome =
+                            commit_cache(&cache, &signer, issued, &signed_dir(issued)).unwrap();
+                        (issued, outcome)
+                    })
+                })
+                .collect();
+            start.wait();
+            let outcomes: Vec<(u64, bool)> =
+                handles.into_iter().map(|h| h.join().unwrap()).collect();
+            stop.store(true, Ordering::Release);
+            assert!(reader.join().unwrap() > 0);
+            let raw = std::fs::read_to_string(&cache).unwrap();
+            let doc = parse_and_verify_document(&raw, &signer).unwrap();
+            assert_eq!(
+                doc.dir.issued, 200,
+                "round {round}: the newer directory won"
+            );
+            assert!(
+                outcomes
+                    .iter()
+                    .all(|(issued, wrote)| *issued == 100 || *wrote),
+                "round {round}: a newer commit is never refused: {outcomes:?}"
+            );
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no temporary file left: {leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A commit refused by the floor reports `false` and leaves the cache as it was; a commit
+    /// whose replace fails reports an error, not success, and leaves no temporary file.
+    #[test]
+    fn commit_outcomes_are_accurate() {
+        let d = workdir("commit-outcome");
+        let cache = d.join("dir.lkg");
+        let signer = SIGNER.trim();
+        assert_eq!(
+            commit_cache(&cache, signer, 200, &signed_dir(200)),
+            Ok(true)
+        );
+        assert_eq!(
+            commit_cache(&cache, signer, 100, &signed_dir(100)),
+            Ok(false)
+        );
+        let kept = parse_and_verify_document(&std::fs::read_to_string(&cache).unwrap(), signer);
+        assert_eq!(kept.unwrap().dir.issued, 200);
+
+        // A directory where the cache file should be: the rename cannot replace it.
+        let blocked = d.join("blocked.lkg");
+        std::fs::create_dir_all(blocked.join("inside")).unwrap();
+        let error = commit_cache(&blocked, signer, 100, &signed_dir(100)).unwrap_err();
+        assert!(error.contains("blocked.lkg"), "{error}");
+        assert!(replace_atomically(&blocked, &signed_dir(100)).is_err());
+        assert!(blocked.is_dir(), "nothing replaced");
+
+        // The one-shot path goes through the same helper: a cache it cannot write is
+        // reported in the log, and the verified fresh answer is still served.
+        let out = resolve_directory(
+            Ok(signed_dir(100)),
+            Some(&blocked),
+            signer,
+            MaxAge::default(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(out.source, Source::Fresh);
+        let leftovers: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no temporary file left: {leftovers:?}"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
