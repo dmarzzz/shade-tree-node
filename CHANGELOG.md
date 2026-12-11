@@ -35,6 +35,12 @@ No contract source and no deployed bytecode changes.
   code and why it is left out, the two upstream circuit reviews and the 4-line delta to the ceremony
   commit, known issues, and open questions including the BN254 warning of 2026-12-06.
 
+### Elder HTTP rate-limit test
+
+The HTTP test now starts with one announce token and disables refills so a slow CI runner
+still receives the expected 429 response. The bucket unit test checks the `Retry-After`
+countdown against a controlled clock.
+
 ### Mainnet range-cap texts and an RPC endpoint probe (#478, MN2)
 
 - The `eth_getLogs` range-error matchers recognise the cap texts measured on public mainnet
