@@ -161,6 +161,11 @@ containment, member exits and announcing a replacement contract.
 - No new ignores. All four kept `cargo deny --locked check` and `cargo audit` red repo-wide (seen
   2026-12-10); both pass again.
 
+### Keep automatic Anvil registrations on the local development chain
+
+Rust `register-member` retains chain ID 31337 as a signing requirement whenever it selects the
+automatic Anvil key. A conflicting configured chain stops registration before key selection.
+
 ### The Rust node binds to the chain its record names (#478 MN1)
 
 - The node parsed `admission.roots.staked.chainId` from its record and never used it at run time:
