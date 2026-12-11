@@ -657,11 +657,11 @@ ok(libraryDeployGas([16_569_787n, 25_864_500n]) === (16_569_787n * 13n) / 10n + 
 console.log("a fork kept up for a command (--fork-out):");
 {
   const forkArgs = (...extra) => parseArgs(["--network", "mainnet", "--fork", ...extra], {});
-  const kept = forkArgs("--fork-out", "/tmp/fork-out", "--fork-block", "21000000", "--", "bash", "run.sh", "--flag");
-  ok(kept.forkOut === "/tmp/fork-out" && kept.forkBlock === 21000000 && JSON.stringify(kept.forkCommand) === JSON.stringify(["bash", "run.sh", "--flag"]) && kept.fork && !kept.broadcast && kept.fromBroadcast === null, "--fork-out <dir> --fork-block <n> -- <command> parses; everything after -- is the command, flags included");
-  ok(forkArgs().forkOut === null && forkArgs().forkCommand === null && forkArgs().forkBlock === null, "a plain --fork run has none of them");
+  const kept = forkArgs("--fork-out", "/tmp/fork-out", "--", "bash", "run.sh", "--flag");
+  ok(kept.forkOut === "/tmp/fork-out" && JSON.stringify(kept.forkCommand) === JSON.stringify(["bash", "run.sh", "--flag"]) && kept.fork && !kept.broadcast && kept.fromBroadcast === null, "--fork-out <dir> -- <command> parses; everything after -- is the command, flags included");
+  ok(forkArgs().forkOut === null && forkArgs().forkCommand === null, "a plain --fork run has neither");
   for (const mode of [["--broadcast"], ["--from-broadcast", "run-latest.json"]]) {
-    for (const extra of [["--fork-out", "/tmp/fork-out", "--", "true"], ["--fork-block", "5"], ["--", "true"], ["--fork-out", "/tmp/fork-out"]]) {
+    for (const extra of [["--fork-out", "/tmp/fork-out", "--", "true"], ["--", "true"], ["--fork-out", "/tmp/fork-out"]]) {
       ok(/apply to --fork only/.test(message(() => parseArgs(["--network", "mainnet", ...mode, ...extra], {}))), `${mode[0]} with ${extra.filter((a) => a.startsWith("--")).join(" ")} is a usage error: the fork-out flags are not a way to send`);
     }
   }
@@ -669,8 +669,6 @@ console.log("a fork kept up for a command (--fork-out):");
   ok(/needs --fork-out/.test(message(() => forkArgs("--", "true"))), "a command with no --fork-out is refused");
   ok(/--deploy-libraries/.test(message(() => forkArgs("--deploy-libraries", "--fork-out", "/tmp/fork-out", "--", "true"))), "--fork-out does not go with --deploy-libraries");
   ok(/names the fork itself/.test(message(() => forkArgs("--record-rpc-url", "https://rpc.example.test", "--fork-out", "/tmp/fork-out", "--", "true"))), "--record-rpc-url does not go with --fork-out: the record names the fork");
-  for (const bad of ["0", "-1", "latest", "0x10", "1.5"]) ok(throws(() => forkArgs("--fork-block", bad)), `--fork-block ${bad} is refused`);
-  ok(forkArgs("--fork-block", "21000000").forkBlock === 21000000 && parseArgs(["--network", "mainnet", "--deploy-libraries", "--fork", "--fork-block", "7"], {}).forkBlock === 7, "--fork-block alone goes with any --fork run");
 
   const places = { networkRoot: join(ROOT, "network"), manifestPath: join(ROOT, "deploy/v4/public-stake-v1-bytecode.json") };
   for (const inside of [join(ROOT, "network"), join(ROOT, "network/mainnet"), join(ROOT, "network/mainnet-fork"), join(ROOT, "deploy/v4"), join(ROOT, "deploy")]) {
@@ -684,11 +682,11 @@ console.log("a fork kept up for a command (--fork-out):");
   const forkUrl = "http://127.0.0.1:49152";
   const public_ = buildRecord(pending, { staked: root(["https://rpc.example.test"]), gatewayRegistry: REGISTRY, commit: "a".repeat(40), version: "9.9.9" });
   const onFork = buildRecord(pending, { staked: root([forkUrl]), gatewayRegistry: REGISTRY, commit: "a".repeat(40), version: "9.9.9" });
-  const forkRecord = forkRecordOf(onFork, { forkUrl, forkedFrom: 21000000 });
+  const forkRecord = forkRecordOf(onFork, { forkUrl });
   const staked = forkRecord.admission.roots.staked;
   ok(FORK_SUFFIX === "-fork" && forkRecord.network === "mainnet-fork" && staked.chainId === MAINNET_ID && staked.rpcUrl === forkUrl && JSON.stringify(staked.rpcUrls) === JSON.stringify([forkUrl]), "the fork's record is called mainnet-fork, keeps chain id 1 and names the fork's URL as its only endpoint");
   ok(staked.contract === onFork.admission.roots.staked.contract && JSON.stringify(staked.tiers) === JSON.stringify(mainnetEcon.tiers.map(({ limit, bondWei }) => ({ limit, bondWei }))) && staked.unbondingSeconds === mainnetEcon.unbondingSeconds && staked.slashRewardDivisor === mainnetEcon.slash.rewardDivisor && onFork.network === "mainnet", "everything else is the record the deploy built from network/mainnet/economics.json; the record it was made from is not changed");
-  ok(/block 21000000/.test(forkRecord.note) && /is not a network/.test(forkRecord.note), "its note says what it is and where the fork was taken");
+  ok(/an Anvil fork of chain 1,/.test(forkRecord.note) && /is not a network/.test(forkRecord.note), "its note says what it is");
   ok(forkRecordShapeErrors(onFork).length === 0 && forkRecordShapeErrors(forkRecord).length === 0, "the fork's record passes both validators apart from the endpoint rule");
   const asNetworkRecord = preflightRecord(forkRecord, { requireLive: false }).errors;
   ok(asNetworkRecord.length > 0 && asNetworkRecord.every((error) => /^admission\.roots\.staked\.rpcUrls?$/.test(error.field)) && recordShapeErrors(forkRecord).length > 0, "the fleet preflight refuses it for exactly that endpoint: a fork's record cannot pass as a network's record");
@@ -707,8 +705,7 @@ console.log("a fork kept up for a command (--fork-out):");
   const writes = forkBranch.match(/writeFileSync\((recordPath|join\(opts\.forkOut, "[a-z-]+\.json"\)),/g) || [];
   ok(forkBranch.includes("if (!opts.forkOut) return;") && writes.length === 3 && (forkBranch.match(/writeFileSync\(|renameSync\(|writeFileAtomic\(/g) || []).length === 3 && forkBranch.includes('const recordPath = join(opts.forkOut, "deployment.json");') && !/netDir|manifestPath/.test(forkBranch.replace("nothing written under network/", "")), "a fork run writes three files, all into --fork-out, and the fork branch names neither the network directory nor the manifest");
   ok(/process\.exitCode = command\.status \?\? 1;\n      return;\n    \}\s*$/.test(forkBranch), "the fork branch always returns before the code that writes a network's record, and the command's exit code is the run's");
-  ok(at("if (!isLoopbackUrl(url)) fail(") > at("const fork = opts.fork ? await startFork(rpcUrls[0], { block: opts.forkBlock }) : null;") && at("if (!isLoopbackUrl(url)) fail(") < at('spawnSync("forge", ["script"') && /spawn\("anvil", \["--fork-url", forkUrl, [^\n]*"--host", "127\.0\.0\.1", "--port", String\(port\)/.test(SOURCE) && /const url = `http:\/\/127\.0\.0\.1:\$\{port\}`;\n  const anvil = spawn\("anvil"/.test(SOURCE), "the fork is an Anvil this script starts on 127.0.0.1, and a --fork-out run checks that before forge is given its URL");
-  ok(/\.\.\.\(block === null \? \[\] : \["--fork-block-number", String\(block\)\]\)/.test(SOURCE) && (SOURCE.match(/await startFork\(rpcUrls\[0\], \{ block: opts\.forkBlock \}\)/g) || []).length === 3 && !/startFork\(rpcUrls\[0\]\)/.test(SOURCE), "--fork-block reaches Anvil as --fork-block-number in every fork this script starts");
+  ok(at("if (!isLoopbackUrl(url)) fail(") > at("const fork = opts.fork ? await startFork(rpcUrls[0]) : null;") && at("if (!isLoopbackUrl(url)) fail(") < at('spawnSync("forge", ["script"') && /spawn\("anvil", \["--fork-url", forkUrl, [^\n]*"--host", "127\.0\.0\.1", "--port", String\(port\)/.test(SOURCE) && /const url = `http:\/\/127\.0\.0\.1:\$\{port\}`;\n  const anvil = spawn\("anvil"/.test(SOURCE), "the fork is an Anvil this script starts on 127.0.0.1, and a --fork-out run checks that before forge is given its URL");
   ok(/SHADENET_FORK_DIR: opts\.forkOut, SHADENET_FORK_RECORD: recordPath, SHADENET_FORK_RPC_URL: url, SHADENET_FORK_CHAIN_ID: String\(chainId\)/.test(forkBranch) && at("const command = spawnSync(opts.forkCommand[0]") > at('if (smoke.status !== 0) fail("staking smoke failed on the fork");'), "the command runs after the smoke with the fork's directory, record, URL and chain id in its environment");
   ok(!existsSync(join(ROOT, "network/mainnet-fork")), "no network/mainnet-fork directory is committed: the name exists only in a fork's own directory");
 }

@@ -665,7 +665,7 @@ async function main() {
       const forkArgs = ["--network", "mainnet", "--rpc-url", source.url, "--fork"];
       await refused("--fork-out inside the network directory", /is inside the network directory[\s\S]*a fork writes nothing there/, [...forkArgs, "--fork-out", join(networkRoot, "mainnet-fork"), "--", process.execPath, probePath]);
       await refused("--fork-out as the directory that holds the bytecode manifest", /holds the (network directory|bytecode manifest)[\s\S]*a fork writes nothing there/, [...forkArgs, "--fork-out", work, "--", process.execPath, probePath]);
-      await refused("the fork-out flags with --broadcast", /--fork-out, --fork-block and a command after -- apply to --fork only/, [...mainnet, "--broadcast", "--record-rpc-url", RECORD_RPC, "--fork-out", forkOut, "--", process.execPath, probePath]);
+      await refused("the fork-out flags with --broadcast", /--fork-out and a command after -- apply to --fork only/, [...mainnet, "--broadcast", "--record-rpc-url", RECORD_RPC, "--fork-out", forkOut, "--", process.execPath, probePath]);
       ok(source.methods.size === 0 && !existsSync(forkOut), "each of those stopped before the source was asked anything and before anything was written");
 
       const kept = await deployAsync([...forkArgs, "--fork-out", forkOut, "--", process.execPath, probePath]);
@@ -690,10 +690,7 @@ async function main() {
       const stillUp = await rpc(forkUrl, "eth_chainId").then(() => true, () => false);
       ok(!stillUp, "the fork was stopped when the command ended");
 
-      // The command's exit code is the run's. (--fork-block is not exercised here: Anvil reads
-      // a named block of a chain id 1 source as mainnet history, and this source's block numbers
-      // are a few dozen, which is before the opcodes the contracts use. The fork lifecycle run
-      // against a real mainnet endpoint pins a block every time.)
+      // The command's exit code is the run's.
       rmSync(forkOut, { recursive: true, force: true });
       const failing = await deployAsync([...forkArgs, "--fork-out", forkOut, "--", process.execPath, probePath, "7"]);
       ok(failing.status === 7 && /the command ended \(exit 7\); stopping the fork/.test(failing.out) && existsSync(join(forkOut, "probe.json")), `a command that exits 7 makes the run exit 7 (status ${failing.status})${failing.status === 7 ? "" : `\n${failing.out}`}`);
