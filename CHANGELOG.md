@@ -38,7 +38,10 @@ Sepolia; it takes the chain from the network and holds it to one allowlist.
   URL use. Only Sepolia has default RPCs; any other chain needs `--rpc-url` (or
   `SHADE_TREE_RPC_URL`). `network/sepolia/economics.json` and
   `network/sepolia-staging/economics.json` gain `"chainId": 11155111`, so existing commands run
-  unchanged.
+  unchanged. The added field changes the bytes of the live Sepolia file: `economicsSha256` in
+  `network/sepolia/contracts-deploy.json` (it begins `82066bc3`) is the SHA-256 of
+  `network/sepolia/economics.json` as it stood before this change (main at `d75a142`), no longer
+  of the file at HEAD. No number in the file changed.
 - **Production gate by field, not by name.** The gate (final economics, ceremony keys) used to
   apply only to a network called `sepolia`, so a network called `mainnet` would have broadcast from
   placeholder numbers. It now applies to every `--broadcast` and `--from-broadcast`. The one
