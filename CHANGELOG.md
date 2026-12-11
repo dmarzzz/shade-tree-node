@@ -77,6 +77,12 @@ No contract source and no deployed bytecode changes.
   `npm audit --omit=dev --audit-level=high` was clean on 8.23.1 too. The bump lands before they are
   ingested, when the required supply-chain audit would otherwise turn red again.
 
+### Rust CI requires Foundry for the node and member lifecycle tests (#511)
+
+The Rust workspace job fails if the node on-chain test or the register, exit and withdraw
+script cannot run its Foundry tools. Set `SHADENET_REQUIRE_FOUNDRY=1` locally for the same
+check. Local runs with the flag unset print a skip when a prerequisite is missing.
+
 ### Node: canonical RLN signals and fail-closed spent snapshots (#444)
 
 - Both node runtimes (Rust `shadenet-node` and the JS gateway) now refuse to start when the

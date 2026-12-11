@@ -85,6 +85,8 @@ jobs:
           version: stable
 
       - name: Test workspace (all features)
+        env:
+          SHADENET_REQUIRE_FOUNDRY: "1"
         run: cargo test --workspace --all-features --locked
 
       - name: Set up Node for cross-implementation verification
@@ -113,6 +115,8 @@ jobs:
         run: bash crates/shadenet-rln/interop/proxy-concurrency-run.sh
 
       - name: Rust member lifecycle on the real contracts (register, exit, withdraw) (blocking)
+        env:
+          SHADENET_REQUIRE_FOUNDRY: "1"
         run: bash crates/shadenet-rln/interop/member-lifecycle-run.sh
 
       # The ADR 0014 conformance guard: both clients talk to the Rust node, and the Rust client
