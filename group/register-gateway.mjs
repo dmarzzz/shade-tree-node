@@ -25,7 +25,7 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { networkDefault } from "../packages/node/lib/network-record.mjs";
-import { makeBoundedJsonRpcProvider, registrationKey, waitForTransactionReceipt } from "../packages/node/lib/rpc-safety.mjs";
+import { isLoopbackRpcUrl, makeBoundedJsonRpcProvider, registrationKey, waitForTransactionReceipt } from "../packages/node/lib/rpc-safety.mjs";
 import { requireRegistrationChain } from "../packages/node/lib/registration-chain.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -42,6 +42,10 @@ async function main() {
   // Resolution: explicit env > committed network record (SHADE_TREE_NETWORK) > deployer-local cache.
   const rpcUrl = process.env.SHADE_TREE_RPC_URL || networkDefault("SHADE_TREE_RPC_URL") || deployed.rpcUrl || "http://127.0.0.1:8545";
   const address = process.env.SHADE_TREE_GATEWAY_REGISTRY || networkDefault("SHADE_TREE_GATEWAY_REGISTRY") || deployed.gatewayRegistry || deployed.GatewayRegistry;
+  // A remote RPC is never a development chain, so a missing key is refused here, before any
+  // request is made to it. Only a loopback RPC is asked for its chain id without a key.
+  const explicitKey = process.env.SHADE_TREE_REGISTER_KEY;
+  if (!explicitKey && !isLoopbackRpcUrl(rpcUrl)) registrationKey({ rpcUrl, developmentKey: ANVIL_KEY_1, label: "gateway registration" });
   if (!address) {
     console.error("no GatewayRegistry address: set SHADE_TREE_GATEWAY_REGISTRY, or SHADE_TREE_NETWORK=<name> with contracts.gatewayRegistry recorded, or write contracts/deployed.local.json");
     process.exit(1);
@@ -64,7 +68,7 @@ async function main() {
   const key = registrationKey({
     rpcUrl,
     chainId,
-    explicitKey: process.env.SHADE_TREE_REGISTER_KEY,
+    explicitKey,
     developmentKey: ANVIL_KEY_1,
     label: "gateway registration",
   });

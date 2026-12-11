@@ -6,7 +6,8 @@
 //   - a loopback RPC on chain 1 or 11155111 (a node of one's own) gets the funding wallet
 //     (register-member) or is asked for SHADE_TREE_REGISTER_KEY (register-gateway);
 //   - a chain nothing names, or one that differs from the named one, is refused before any key
-//     is chosen, any funding wallet is created and any contract call is made.
+//     is chosen, any funding wallet is created and any contract call is made;
+//   - register-gateway with no key on an RPC that is not loopback is refused before any request.
 //
 // The fake never accepts a transaction: every case asserts eth_sendRawTransaction was not asked.
 // No real chain, no real key, no network beyond loopback.
@@ -64,7 +65,7 @@ const BLOCK = {
 
 // A JSON-RPC endpoint on loopback that reports `chain` and serves just enough reads for a quote.
 // Gas estimation and sending are refused, so a run that reaches the signing step stops there.
-async function fakeRpc(chain) {
+async function fakeRpc(chain, host = "127.0.0.1") {
   const asked = [];
   const answer = (call) => {
     asked.push(call.method);
@@ -89,9 +90,9 @@ async function fakeRpc(chain) {
       res.end(JSON.stringify(Array.isArray(payload) ? payload.map(answer) : answer(payload)));
     });
   });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, host, resolve); });
   return {
-    url: `http://127.0.0.1:${server.address().port}`,
+    url: `http://${host}:${server.address().port}`,
     asked,
     close: () => { server.closeAllConnections?.(); return new Promise((resolve) => server.close(resolve)); },
   };
@@ -239,6 +240,25 @@ try {
   ]) {
     const r = await gateway(chain, { ...env, SHADE_TREE_REGISTER_KEY: OPERATOR_KEY });
     ok(r.code === 1 && reason.test(r.out) && onlyAskedTheChain(r.asked) && !r.out.includes(OPERATOR_ADDR) && noKeyLeaked(r.out), `${label}: refused before any contract call`);
+  }
+
+  // 127.0.0.2 is not one of the loopback names the key rule accepts, so the command treats it as
+  // a remote RPC. Where the OS routes it (Linux), the fake listens there and shows what it was
+  // asked; elsewhere nothing listens and the reason alone tells the two orders apart.
+  console.log("\nregister-gateway: a remote RPC without a key is refused before any request to it:");
+  const remote = await fakeRpc("0x1", "127.0.0.2").catch(() => null);
+  try {
+    const env = { HOME: work, SHADE_TREE_RPC_URL: remote ? remote.url : "http://127.0.0.2:8545", SHADE_TREE_GATEWAY_REGISTRY: REGISTRY, SHADE_TREE_CHAIN_ID: "1", SHADE_TREE_RPC_TIMEOUT_MS: "5000" };
+    const r = await run(REGISTER_GATEWAY, [], env);
+    ok(r.code === 1 && /gateway registration requires SHADE_TREE_REGISTER_KEY/.test(r.out) && noKeyLeaked(r.out) && !r.out.includes(ANVIL_ADDR_1), "no key on a remote RPC: asks for SHADE_TREE_REGISTER_KEY");
+    if (!remote) console.log("  SKIP nothing can listen on 127.0.0.2 on this machine, so what the RPC was asked is not observed");
+    else {
+      ok(remote.asked.length === 0, "no key on a remote RPC: the RPC was asked nothing, not even its chain id");
+      const keyed = await run(REGISTER_GATEWAY, [], { ...env, SHADE_TREE_REGISTER_KEY: OPERATOR_KEY });
+      ok(keyed.out.includes(`operator: ${OPERATOR_ADDR}`) && remote.asked[0] === "eth_chainId" && neverSent(remote.asked) && noKeyLeaked(keyed.out), "a key on a remote RPC: the chain is asked and that operator is used");
+    }
+  } finally {
+    await remote?.close();
   }
 } finally {
   rmSync(work, { recursive: true, force: true });
