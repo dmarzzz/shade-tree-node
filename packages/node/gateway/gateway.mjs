@@ -42,6 +42,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { verifyEnvelope, loadGroupOnchain, loadGroup, currentEpoch, EPOCH_SECONDS, MEMBERS_PATH, getArtifactSet } from "../lib/semaphore.mjs";
 import { reconstructSecret, resolveSlashLeaf, deriveCommitments, TIERS, K_SLOTS } from "../lib/rln.mjs";
+import { legacyField } from "../lib/rln-field.mjs";
 import { verifySessionEnvelope } from "../lib/rln.mjs";
 import { validateSessionInit, validateTicket, policyEcho, SESSION_CLASS_IDS, STREAM_MAX_MS } from "../lib/session-tickets.mjs";
 import { makeSessionBooks, SESSION_REASONS } from "./session.mjs";
@@ -774,17 +775,37 @@ export function makeSpentSet({
   }
 
   function importState(state) {
-    if (!state || state.version !== 1 || !Array.isArray(state.entries)) return 0;
+    if (state?.version !== 1 || !Array.isArray(state.entries) || !Array.isArray(state.envs)
+        || state.entries.length > 1_000_000 || state.envs.length > 1_000_000) throw new Error("unsupported or oversized spent snapshot");
     const cutoff = now() - ttlMs;
     let restored = 0;
-    for (const e of state.entries.slice(0, 1_000_000)) {
-      if (!e || typeof e.n !== "string" || !Array.isArray(e.xs) || !e.first || !Number.isFinite(e.at) || e.at < cutoff) continue;
-      if (seen.has(e.n)) continue; // live state wins over the snapshot
-      seen.set(e.n, { xs: new Set(e.xs.map(String)), first: { x: String(e.first.x), y: String(e.first.y) }, slashed: e.slashed === true, at: e.at });
-      restored += 1;
+    for (const e of state.entries) {
+      if (!Number.isSafeInteger(e?.at) || e.at < 0) throw new Error("invalid spent timestamp");
+      if (e.at < cutoff) continue;
+      if (!Array.isArray(e.xs) || !e.first || typeof e.slashed !== "boolean") throw new Error("invalid live spent entry");
+      const n = legacyField(e.n), x = legacyField(e.first.x), y = legacyField(e.first.y);
+      const xs = new Set([x, ...e.xs.map(legacyField)]);
+      if (n === null || y === null || xs.has(null)) throw new Error("invalid live spent field");
+      const slashed = e.slashed || xs.size > 1;
+      const previous = seen.get(n);
+      if (previous) {
+        previous.slashed ||= slashed || previous.first.x !== x || previous.first.y !== y;
+        previous.at = Math.max(previous.at, e.at);
+        for (const v of xs) previous.xs.add(v);
+      } else {
+        seen.set(n, { xs, first: { x, y }, slashed, at: e.at });
+        restored += 1;
+      }
     }
-    for (const pair of Array.isArray(state.envs) ? state.envs.slice(0, 1_000_000) : []) {
-      if (Array.isArray(pair) && typeof pair[0] === "string" && Number.isFinite(pair[1]) && pair[1] >= cutoff && !seenEnv.has(pair[0])) seenEnv.set(pair[0], pair[1]);
+    for (const pair of state.envs) {
+      if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" || !Number.isSafeInteger(pair[1]) || pair[1] < 0) throw new Error("invalid spent fingerprint");
+      if (pair[1] < cutoff) continue;
+      const [rawN, rawX, ...nonce] = pair[0].split("|");
+      const n = legacyField(rawN), x = legacyField(rawX);
+      if (!nonce.length || n === null || x === null) throw new Error("invalid live spent fingerprint");
+      if (!seen.get(n)?.xs.has(x)) continue;
+      const key = envKeyOf(n, { x }, nonce.join("|"));
+      seenEnv.set(key, Math.min(seenEnv.get(key) ?? pair[1], pair[1]));
     }
     return restored;
   }
@@ -807,16 +828,50 @@ export function spentStatePath(env = process.env) {
   return existsSync(dir) ? join(dir, "spent-set.json") : null;
 }
 
+// JSON.parse keeps the last of two equal member names, so a damaged snapshot with a second
+// `entries` could restore empty. Scan the raw text first and refuse any repeated object key
+// (compared after unescaping, as JSON.parse would). Syntax errors are left to JSON.parse.
+export function assertUniqueJsonKeys(text) {
+  const stack = [];
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    const top = stack.at(-1);
+    if (c === "\"") {
+      let j = i + 1;
+      while (j < text.length && text[j] !== "\"") j += text[j] === "\\" ? 2 : 1;
+      if (top?.keys && top.expectKey) {
+        const key = JSON.parse(text.slice(i, j + 1));
+        if (top.keys.has(key)) throw new Error(`duplicate JSON key ${JSON.stringify(key)}`);
+        top.keys.add(key);
+        top.expectKey = false;
+      }
+      i = j;
+    } else if (c === "{") {
+      stack.push({ keys: new Set(), expectKey: true });
+    } else if (c === "[") {
+      stack.push({ keys: null, expectKey: false });
+    } else if (c === "}" || c === "]") {
+      stack.pop();
+    } else if (c === "," && top?.keys) {
+      top.expectKey = true;
+    }
+  }
+}
+
 export function makeSpentStatePersister(spentSet, { path, fs = { readFileSync, writeFileSync, renameSync } } = {}) {
   let lastWritten = "";
   function load() {
     if (!path) return 0;
     try {
-      const restored = spentSet.importState(JSON.parse(fs.readFileSync(path, "utf8")));
+      const text = fs.readFileSync(path, "utf8");
+      assertUniqueJsonKeys(text);
+      const restored = spentSet.importState(JSON.parse(text));
       log.info("spent set restored", { restored });
       return restored;
     } catch (error) {
-      if (error?.code !== "ENOENT") log.warn("spent set snapshot unreadable; starting empty", { errorType: error?.name || "Error" });
+      if (error?.code !== "ENOENT") {
+        throw new Error(`cannot restore spent snapshot ${path}: ${error?.message ?? error} (do not delete it; move it aside only if you accept reopening budgets for up to two epochs)`, { cause: error });
+      }
       return 0;
     }
   }
