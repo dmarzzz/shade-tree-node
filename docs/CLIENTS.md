@@ -226,12 +226,26 @@ example `,`) is an error, not "no bridges", so it never cancels the `config.toml
 When bridges are configured, the client's own embedded Tor is built with them and with bridges
 explicitly enabled, so it does not bootstrap directly. One-shot commands (`fetch`, `status`,
 `plan`) then do not use an already-running `shadenet proxy`: the proxy cannot report which
-bridges its Tor started with, so the command starts its own bridged client instead. `init`'s
-network check keeps the bridge list of the config you selected and is skipped, not run
-unbridged, when it cannot. A build without the feature refuses bridge lines with a `config`
-error that names `--features bridges`, rather than ignoring them.
+bridges its Tor started with, so the command starts its own bridged client instead, and an
+unusable bridge setting (a malformed line, a helper with no line, a missing helper) is an error
+before the proxy is contacted. `shadenet run` only ever hands its child a running proxy, so with
+any bridge setting in `SHADENET_BRIDGES`, `SHADENET_BRIDGE_HELPER` or `config.toml` (or one that
+cannot be read) it exits with status 2 before it checks the proxy or starts the command; start
+`shadenet proxy` with your bridges yourself and point the agent's `HTTPS_PROXY` at it. A bridge
+variable whose value is not valid UTF-8 is an error that names the variable, never read as
+unset. A build without the feature refuses bridge lines with a `config` error that names
+`--features bridges`, rather than ignoring them.
 
-Error messages, `doctor` and config-file parse errors do not repeat bridge lines. The helper
+`init`'s network check runs under the bridge policy of the config you selected (`--config`,
+`SHADENET_CONFIG`). The policy is `bridges` and `bridge_helper` together: a destination
+`config.toml` that sets neither takes them, one that sets the same pair is checked as is, and
+one that sets any other pair (including `bridges = []`) skips the check with a message instead
+of checking with no bridges or with other ones. A destination that cannot be read also skips
+the check. `init` never rewrites an existing `config.toml`.
+
+Error messages and `doctor` do not repeat bridge lines. A `config.toml` parse error names the
+file, the line and column, and a fixed description (unknown key, wrong type, key set twice, not
+valid TOML); it does not quote the file's text. The helper
 program, its directory and PATH are trusted local inputs: whoever can write them decides what
 runs with your bridge lines, so keep them owner- or root-owned. `bridge_helper` must be an
 absolute path (`~/` is expanded); a relative one is refused.

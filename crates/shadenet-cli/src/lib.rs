@@ -409,20 +409,22 @@ pub struct LeavesArgs {
 /// refuse to start when the two disagree. Runs before any thread exists.
 fn normalize_environment() -> Result<(), String> {
     use shadenet::env::{LEGACY_PREFIX, PREFIX};
-    let vars: Vec<(String, String)> = std::env::vars().collect();
+    // `vars_os`, not `vars`: `vars` panics on a value that is not valid UTF-8. Such a value is
+    // copied as is; whoever reads it gets a value-free error instead of "unset" (#421).
+    let vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
     for (key, value) in &vars {
-        let Some(name) = key.strip_prefix(PREFIX) else {
+        let Some(name) = key.to_str().and_then(|key| key.strip_prefix(PREFIX)) else {
             continue;
         };
         let legacy = format!("{LEGACY_PREFIX}{name}");
-        match std::env::var(&legacy) {
-            Ok(existing) if existing != *value => {
+        match std::env::var_os(&legacy) {
+            Some(existing) if existing != *value => {
                 return Err(format!(
-                    "{key} and {legacy} are both set to different values; unset one"
+                    "{PREFIX}{name} and {legacy} are both set to different values; unset one"
                 ));
             }
-            Ok(_) => {}
-            Err(_) => std::env::set_var(&legacy, value),
+            Some(_) => {}
+            None => std::env::set_var(&legacy, value),
         }
     }
     Ok(())
@@ -518,6 +520,22 @@ pub fn main() -> ExitCode {
     dispatch(cli.command, &ctx)
 }
 
+/// Why `run` must not start (#421): it hands the child a running proxy, and a running proxy
+/// cannot show which bridges, if any, its Tor bootstrapped with. So any configured bridge
+/// setting (lines or helper, flag-free sources: `SHADENET_BRIDGES`, `SHADENET_BRIDGE_HELPER`,
+/// `config.toml`) refuses, and so does one that cannot be read. Never names a bridge line.
+fn run_bridge_refusal(ctx: &net::Context) -> Option<String> {
+    match net::NetArgs::default().bridge_policy(ctx) {
+        Err(message) => Some(format!(
+            "the Tor bridge settings cannot be read ({message}); command not started"
+        )),
+        Ok((lines, helper)) if !lines.is_empty() || helper.is_some() => Some(
+            "Tor bridges are configured (SHADENET_BRIDGES, SHADENET_BRIDGE_HELPER or config.toml), and a running proxy cannot show which bridges its Tor uses, so the command is not started and the proxy is not contacted. Point the agent's HTTPS_PROXY at a `shadenet proxy` you started with these bridges yourself (docs/CLIENTS.md)".into(),
+        ),
+        Ok(_) => None,
+    }
+}
+
 #[cfg(not(feature = "live"))]
 fn not_live(name: &str) -> ExitCode {
     eprintln!("{name}: requires a build with the `live` feature (the release `-live` binary)");
@@ -539,6 +557,7 @@ fn dispatch(command: Command, ctx: &net::Context) -> ExitCode {
             &run::RunDefaults {
                 listen: ctx.file.listen.clone(),
                 proxy_token_file: ctx.file.proxy_token_file.clone(),
+                bridge_refusal: run_bridge_refusal(ctx),
             },
         ),
         #[cfg(feature = "live")]

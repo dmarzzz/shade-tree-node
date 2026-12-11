@@ -83,28 +83,40 @@ fn expand(path: PathBuf, base: Option<&Path>) -> PathBuf {
     }
 }
 
-/// A TOML error without the source line or any quoted value. The parser's own rendering
-/// repeats the offending line, and serde's type errors quote the value: either can be a private
-/// bridge line (#421). Keys (named in backticks) stay, so a typo is still named.
+/// The keys `config.toml` accepts, for the unknown-key diagnostic.
+const KEYS: &str = "network, identity, proxy_token_file, listen, rpc_url, cache_dir, leaf_source, members, contract, prover_workers, max_tunnels, max_setups, allow_non_loopback, searxng_url, queue_max_wait_secs, warm_nodes, preopen_books, circuit_per_tunnel, targets, avoid_nodes, bridges, bridge_helper";
+
+/// A TOML error as a location and a fixed message. The parser's and serde's own text repeats
+/// the source line, quotes values and names unknown keys, and any of those can be a private
+/// bridge line (#421). Filtering that prose is not reliable, so none of it is used: the message
+/// is chosen from a fixed set and only the line and column come from the error.
 fn describe_toml_error(error: &toml::de::Error, raw: &str) -> String {
-    let mut message = String::new();
-    let mut quoted = false;
-    for c in error.message().trim().chars() {
-        if c == '"' {
-            if !quoted {
-                message.push_str("\"<value not shown>\"");
-            }
-            quoted = !quoted;
-        } else if !quoted {
-            message.push(c);
-        }
-    }
+    let text = error.message();
+    let what = if text.starts_with("unknown field") {
+        format!("unknown key (the keys are: {KEYS})")
+    } else if text.starts_with("invalid type") || text.starts_with("invalid value") {
+        "a value has the wrong type for its key".to_string()
+    } else if text.starts_with("duplicate key") || text.contains("duplicate") {
+        "a key is set twice".to_string()
+    } else if text.starts_with("missing field") {
+        "a required key is missing".to_string()
+    } else {
+        "not valid TOML".to_string()
+    };
     match error.span() {
         Some(span) => {
-            let line = raw[..span.start.min(raw.len())].matches('\n').count() + 1;
-            format!("TOML error at line {line}: {message}")
+            let start = span.start.min(raw.len());
+            // a byte offset into `raw`; back off to a char boundary before slicing
+            let start = (0..=start)
+                .rev()
+                .find(|i| raw.is_char_boundary(*i))
+                .unwrap_or(0);
+            let before = &raw[..start];
+            let line = before.matches('\n').count() + 1;
+            let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+            format!("TOML error at line {line}, column {column}: {what} (the text is not shown)")
         }
-        None => format!("TOML error: {message}"),
+        None => format!("TOML error: {what} (the text is not shown)"),
     }
 }
 
@@ -289,7 +301,8 @@ mod tests {
         // Errors stay errors: an unknown key (named in the message), a wrong type, a duplicate
         // key, and broken syntax.
         let unknown = parse("listn = \"x\"\n", None).unwrap_err();
-        assert!(unknown.contains("listn"), "{unknown}");
+        assert!(unknown.contains("unknown key"), "{unknown}");
+        assert!(unknown.contains("line 1, column 1"), "{unknown}");
         assert!(parse("max_tunnels = \"8\"\n", None).is_err());
         assert!(parse("listen = \"a\"\nlisten = \"b\"\n", None).is_err());
         assert!(parse("network = \"sepolia\n", None).is_err());
@@ -299,20 +312,62 @@ mod tests {
     #[test]
     fn a_toml_error_never_repeats_a_bridge_line() {
         let marker = "Zq9MarkerCert";
-        for raw in [
-            format!("bridges = \"obfs4 198.51.100.77:9443 cert={marker}\"\n"),
-            format!("bridges = [\"obfs4 198.51.100.77:9443 cert={marker}\", 7]\n"),
-            format!("bridges = [\"obfs4 198.51.100.77:9443 cert={marker}\"\n"),
-            format!("bridge = [\"obfs4 198.51.100.77:9443 cert={marker}\"]\n"),
+        for (raw, line) in [
+            (
+                format!("bridges = \"obfs4 198.51.100.77:9443 cert={marker}\"\n"),
+                1,
+            ),
+            (
+                format!("bridges = [\"obfs4 198.51.100.77:9443 cert={marker}\", 7]\n"),
+                1,
+            ),
+            (
+                format!("bridges = [\"obfs4 198.51.100.77:9443 cert={marker}\"\n"),
+                1,
+            ),
+            (
+                format!("bridge = [\"obfs4 198.51.100.77:9443 cert={marker}\"]\n"),
+                1,
+            ),
+            // an escaped quote inside the value defeats quote-toggling filters
+            (
+                format!("bridges = \"obfs4 \\\" 198.51.100.77:9443 cert={marker}\"\n"),
+                1,
+            ),
+            (
+                format!("bridges = [\"a \\\"q\\\" 198.51.100.77 cert={marker}\", 7]\n"),
+                1,
+            ),
+            // a bridge line used as an unknown key, bare (backticks) or quoted
+            (format!("network = \"sepolia\"\nobfs4_{marker} = 1\n"), 2),
+            (
+                format!("\"obfs4 198.51.100.77:9443 cert={marker}\" = 1\n"),
+                1,
+            ),
+            (format!("[\"198.51.100.77 {marker}\"]\nx = 1\n"), 1),
+            // broken syntax right after the value
+            (format!("bridges = [\"198.51.100.77 {marker}\" \"x\"]\n"), 1),
         ] {
             let error = parse(&raw, None).unwrap_err();
             assert!(!error.contains(marker), "{error}");
             assert!(!error.contains("198.51.100.77"), "{error}");
-            assert!(error.contains("line 1"), "{error}");
+            assert!(!error.contains('`'), "{error}");
+            assert!(error.contains(&format!("line {line}, column ")), "{error}");
+            assert!(error.contains("the text is not shown"), "{error}");
         }
-        // keys are still named, so a typo is still found
-        let typo = parse("bridge = []\n", None).unwrap_err();
-        assert!(typo.contains("bridge"), "{typo}");
+        // a typo is still located, and the valid keys are listed
+        let typo = parse("network = \"sepolia\"\n  bridge = []\n", None).unwrap_err();
+        assert!(typo.contains("line 2, column 3: unknown key"), "{typo}");
+        assert!(typo.contains("bridge_helper"), "{typo}");
+        // through `load`, the file path is named as well
+        let dir = std::env::temp_dir().join(format!("shadenet-toml-err-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        std::fs::write(&file, format!("bridges = \"{marker}\"\n")).unwrap();
+        let loaded = load(Some(&file)).unwrap_err();
+        assert!(loaded.contains(&file.display().to_string()), "{loaded}");
+        assert!(!loaded.contains(marker), "{loaded}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

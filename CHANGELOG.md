@@ -15,8 +15,14 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
   `SHADENET_BRIDGE_HELPER` / `--bridge-helper` / `bridge_helper` (absolute). One managed
   transport runs per distinct helper program.
 - With bridges configured, `fetch`, `status` and `plan` do not reuse a running `shadenet proxy`
-  (it cannot report its Tor settings) and start their own bridged client; `init`'s network check
-  keeps the selected config's bridges and is skipped, not run unbridged, when it cannot.
+  (it cannot report its Tor settings) and start their own bridged client; a helper with no line
+  is an error before any proxy is contacted, as it is in the SDK config builder. `shadenet run`,
+  which only hands its child a running proxy, exits 2 before the proxy check or the child start
+  when any bridge setting is present or cannot be read. `init`'s network check runs under the
+  selected config's `bridges` + `bridge_helper` as a unit and is skipped, not run unbridged or
+  with other bridges, when an existing destination sets a different pair (`bridges = []`
+  included). A `SHADENET_*` or `SHADE_TREE_*` value that is not valid UTF-8 is now an error
+  naming the variable, not "unset", and no longer panics the environment scan.
   `Client::with_transport` does not apply `config.bridges` to an injected transport.
 - A build without the feature refuses bridge lines with a `config` error that names
   `--features bridges`; it never ignores them and dials Tor directly. The released binaries and
@@ -25,7 +31,8 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
   "a corporate network may need a bridge".
 - **Node:** `SHADENET_BRIDGES` / `bridges` in `node.toml` writes `UseBridges 1`, the `Bridge`
   lines and one `ClientTransportPlugin` line per distinct helper program into the generated Tor
-  configuration, written owner-only (0600) and atomically, as is `check`'s `torrc.check`;
+  configuration, written atomically through a fresh exclusive temporary file, never through a
+  symlink and created owner-only (0600) on Unix, as is `check`'s `torrc.check`;
   `SHADENET_BRIDGE_HELPER` / `bridge_helper` names the helper program. `shadenet-node check`
   reports the line count and the helper found, and fails when a transport has none or its path,
   given or found on PATH, is not one plain token Tor can execute. `check --probe` reuses the
@@ -35,7 +42,10 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
   value cannot add a directive to the Tor configuration or be cut short by it. A set
   `SHADENET_BRIDGES` that names no line is an error, not "no bridges". Errors, `check` (text and
   JSON, including the `SHADE_TREE_BRIDGES` alias), `doctor` and config-file parse errors do not
-  repeat bridge lines, and relayed Tor diagnostics have bridge words replaced.
+  repeat bridge lines: a parse error is the file, line, column and a fixed description. With
+  bridges, the node relays no Tor text, only bootstrap percentages with Tor's step name and fixed
+  warning labels. The node's advanced layer (no record, an operator-run Tor) refuses bridge
+  settings instead of ignoring them.
 - `docs/HOME-NODE.md` says which bridges suit a node (obfs4, WebTunnel, a private bridge) and why
   Snowflake does not.
 

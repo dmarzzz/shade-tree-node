@@ -1277,18 +1277,33 @@ fn config_network_value(spec: &str) -> String {
 }
 
 /// The SDK config for `init`'s network check: the config file `init` just wrote (or found),
-/// with the bridge policy of the selected config (`--config`, `SHADENET_CONFIG`) kept when the
-/// written one has none (#421). A config that cannot be read is an error, never a default.
+/// under the bridge policy of the selected config (`--config`, `SHADENET_CONFIG`) (#421). The
+/// policy is the pair `bridges` + `bridge_helper`, kept or refused as a unit: a destination
+/// that sets neither takes the selected pair; one that sets the same pair is fine; one that
+/// sets any other pair (`bridges = []`, other lines, another helper) is an error, so the check
+/// is skipped rather than run without the selected bridges or with others. A config that
+/// cannot be read is an error, never a default. Bridge lines are never named.
 pub(crate) fn init_check_client(
     ctx: &Context,
     config_path: &Path,
     identity_path: &Path,
 ) -> Result<shadenet::Config, String> {
     let mut file = config_file::load(Some(config_path))?;
-    if file.bridges.is_none() {
-        file.bridges = ctx.file.bridges.clone();
-        if file.bridge_helper.is_none() {
-            file.bridge_helper = ctx.file.bridge_helper.clone();
+    let selected = (
+        ctx.file.bridges.clone().filter(|lines| !lines.is_empty()),
+        ctx.file.bridge_helper.clone(),
+    );
+    if selected.0.is_some() || selected.1.is_some() {
+        let destination = (file.bridges.clone(), file.bridge_helper.clone());
+        if destination == (None, None) {
+            file.bridges = selected.0;
+            file.bridge_helper = selected.1;
+        } else if destination != selected {
+            return Err(format!(
+                "{} sets a different Tor bridge policy (bridges, bridge_helper) than the selected config; the network check is not run with either. Make them match, or check with `shadenet status --config {}`",
+                config_path.display(),
+                config_path.display()
+            ));
         }
     }
     let config_ctx = Context {
@@ -1692,16 +1707,17 @@ fn doctor(args: DoctorArgs, ctx: &Context) -> ExitCode {
                 "run `shadenet init` once; it writes ~/.config/shadenet/config.toml",
             ),
         });
-        let legacy: Vec<String> = std::env::vars()
-            .map(|(k, _)| k)
+        // `vars_os`: `vars` panics on a value that is not UTF-8 (#421)
+        let legacy: Vec<String> = std::env::vars_os()
+            .filter_map(|(k, _)| k.into_string().ok())
             .filter(|k| k.starts_with(shadenet::env::LEGACY_PREFIX))
             .filter(|k| {
-                std::env::var(format!(
+                std::env::var_os(format!(
                     "{}{}",
                     shadenet::env::PREFIX,
                     &k[shadenet::env::LEGACY_PREFIX.len()..]
                 ))
-                .is_err()
+                .is_none()
             })
             .collect();
         if !legacy.is_empty() {
@@ -2335,6 +2351,127 @@ mod tests {
         let error = init_check_client(&selected, &written, &identity).unwrap_err();
         assert!(error.contains("config"), "{error}");
         assert!(!error.contains("not an array"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_existing_init_destination_never_cancels_or_swaps_the_selected_bridges() {
+        let dir = std::env::temp_dir().join(format!("shadenet-cli-init-cf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let identity = dir.join("identity.json");
+        crate::enroll::create_identity(&identity, 1).unwrap();
+        let written = dir.join("config.toml");
+        let other = "192.0.2.9:443 89ABCDEF0123456789ABCDEF0123456789ABCDEF";
+        let helper = if cfg!(windows) {
+            "C:/opt/pt/lyrebird"
+        } else {
+            "/opt/pt/lyrebird"
+        };
+        let selected = Context {
+            network: None,
+            file: config_file::ConfigFile {
+                bridges: Some(vec![BRIDGE.into()]),
+                ..Default::default()
+            },
+        };
+        // (a) `bridges = []` would cancel the selected bridges: refused, never a direct check
+        // (b) other lines would substitute them: refused, and neither list is named
+        // (c) the same lines with a helper the selected config does not have: refused
+        for body in [
+            "network = \"sepolia\"\nbridges = []\n".to_string(),
+            format!("network = \"sepolia\"\nbridges = [\"{other}\"]\n"),
+            format!(
+                "network = \"sepolia\"\nbridges = [\"{BRIDGE}\"]\nbridge_helper = \"{helper}\"\n"
+            ),
+            format!("network = \"sepolia\"\nbridge_helper = \"{helper}\"\n"),
+        ] {
+            std::fs::write(&written, &body).unwrap();
+            let error = init_check_client(&selected, &written, &identity).unwrap_err();
+            assert!(
+                error.contains("different Tor bridge policy"),
+                "{body}: {error}"
+            );
+            assert!(!error.contains("192.0.2"), "{error}");
+        }
+        // the same policy in both is fine, and so is a destination with none
+        std::fs::write(
+            &written,
+            format!("network = \"sepolia\"\nbridges = [\"{BRIDGE}\"]\n"),
+        )
+        .unwrap();
+        let same = init_check_client(&selected, &written, &identity);
+        std::fs::write(&written, "network = \"sepolia\"\n").unwrap();
+        let none = init_check_client(&selected, &written, &identity);
+        for config in [same, none] {
+            if cfg!(feature = "bridges") {
+                assert_eq!(config.unwrap().bridges, vec![BRIDGE.to_string()]);
+            } else {
+                assert!(config.unwrap_err().contains("--features bridges"));
+            }
+        }
+        // a selected helper travels with the selected lines, as a unit
+        let with_helper = Context {
+            network: None,
+            file: config_file::ConfigFile {
+                bridges: Some(vec![BRIDGE.into()]),
+                bridge_helper: Some(helper.into()),
+                ..Default::default()
+            },
+        };
+        std::fs::write(
+            &written,
+            format!("network = \"sepolia\"\nbridges = [\"{BRIDGE}\"]\n"),
+        )
+        .unwrap();
+        assert!(init_check_client(&with_helper, &written, &identity)
+            .unwrap_err()
+            .contains("different Tor bridge policy"));
+        // no selected policy: the destination's own settings apply, as they will afterwards
+        std::fs::write(&written, "network = \"sepolia\"\nbridges = []\n").unwrap();
+        let plain = Context {
+            network: None,
+            file: config_file::ConfigFile::default(),
+        };
+        assert!(init_check_client(&plain, &written, &identity)
+            .unwrap()
+            .bridges
+            .is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_helper_only_policy_fails_before_any_proxy_is_contacted() {
+        let (listen, seen) = stub_proxy();
+        let (mut ctx, dir) = proxy_ctx("helper-only", &listen);
+        let helper = if cfg!(windows) {
+            "C:/usr/bin/obfs4proxy"
+        } else {
+            "/usr/bin/obfs4proxy"
+        };
+        // from config.toml
+        ctx.file.bridge_helper = Some(helper.into());
+        let error = proxy_for(false, &crate::NetArgs::default(), &ctx)
+            .err()
+            .unwrap();
+        assert!(error.contains("no bridge lines"), "{error}");
+        // from the flag
+        let mut flag_ctx = ctx.clone();
+        flag_ctx.file.bridge_helper = None;
+        let flagged = crate::NetArgs {
+            bridge_helper: Some(helper.into()),
+            ..crate::NetArgs::default()
+        };
+        assert!(proxy_for(false, &flagged, &flag_ctx).is_err());
+        // `bridges = []` with a helper is the same helper-only policy
+        ctx.file.bridges = Some(Vec::new());
+        assert!(proxy_for(false, &crate::NetArgs::default(), &ctx).is_err());
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            seen.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the stub proxy received a health request for a helper-only policy"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

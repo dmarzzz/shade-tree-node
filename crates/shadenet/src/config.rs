@@ -489,13 +489,9 @@ impl ConfigBuilder {
                 "avoid_nodes entry {bad:?} is not a v3 onion"
             )));
         }
-        crate::bridges::check_lines(&config.bridges).map_err(Error::Config)?;
-        if config.bridges.is_empty() && config.bridge_helper.is_some() {
-            return Err(Error::Config(
-                "bridge helper is set but no bridge lines are; a helper only runs for a bridge"
-                    .into(),
-            ));
-        }
+        // the same rule the CLI applies before it would use a running proxy (#421)
+        crate::bridges::check_policy(&config.bridges, config.bridge_helper.as_deref())
+            .map_err(Error::Config)?;
         if let Some(nonce) = &config.nonce {
             if nonce.len() != 32 || hex::decode(nonce).is_err() {
                 return Err(Error::Config("nonce must be 32 hex characters".into()));

@@ -205,6 +205,9 @@ impl NetArgs {
     /// `SHADENET_BRIDGES`, else `bridges` in config.toml; `--bridge-helper`, else
     /// `SHADENET_BRIDGE_HELPER`, else `bridge_helper`. A set `SHADENET_BRIDGES` that names no
     /// line is an error rather than "no bridges", so it never erases the config file's policy.
+    ///
+    /// A bridge variable whose value is not valid UTF-8 is an error (it names the variable, not
+    /// the bytes), never read as unset.
     pub fn bridge_policy(&self, ctx: &Context) -> Result<(Vec<String>, Option<PathBuf>), String> {
         let bridges = if !self.bridge.is_empty() {
             self.bridge.clone()
@@ -223,10 +226,12 @@ impl NetArgs {
     }
 
     /// True when this command must reach Tor through bridges. An unusable policy (malformed
-    /// line, missing helper, a build without the feature) is an error, never "no bridges".
+    /// line, missing helper, a helper with no line, a build without the feature, a bridge
+    /// variable that is not valid UTF-8) is an error, never "no bridges". The policy check is
+    /// the one the SDK config builder applies ([`shadenet::bridges::check_policy`]).
     pub fn requires_bridges(&self, ctx: &Context) -> Result<bool, String> {
         let (lines, helper) = self.bridge_policy(ctx)?;
-        let lines = shadenet::bridges::check_lines(&lines)?;
+        let lines = shadenet::bridges::check_policy(&lines, helper.as_deref())?;
         if lines.is_empty() {
             return Ok(false);
         }

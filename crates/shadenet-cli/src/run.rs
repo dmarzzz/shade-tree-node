@@ -73,6 +73,9 @@ ShadeNet, start the proxy with --targets.
 pub struct RunDefaults {
     pub listen: Option<String>,
     pub proxy_token_file: Option<std::path::PathBuf>,
+    /// Set when the bridge policy forbids handing the child a running proxy (#421): checked
+    /// before the proxy health request and before any child starts.
+    pub bridge_refusal: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +131,10 @@ pub fn run(args: &[String], defaults: &RunDefaults) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Some(reason) = &defaults.bridge_refusal {
+        eprintln!("shadenet run: {reason}");
+        return ExitCode::from(2);
+    }
     let config = match resolve_config(&parsed, defaults) {
         Ok(config) => config,
         Err(error) => {

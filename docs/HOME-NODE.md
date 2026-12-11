@@ -143,10 +143,27 @@ without the leading `Bridge` word. Each one needs a numeric `address:port` and t
 such as `,` that names no line) is refused at start. The node writes `UseBridges 1`, one `Bridge`
 line each and one `ClientTransportPlugin` line per distinct helper program (a `lyrebird` that
 serves obfs4 and WebTunnel is one line) into its Tor configuration, `<state>/torrc`, which it
-writes owner-only (0600) and replaces atomically. `check --probe` starts its temporary Tor with
-the settings `check` already verified, never looked up a second time. `shadenet-node check`
-reports the line count and the helper program it found, not the lines; Tor diagnostics it
-relays have bridge addresses, fingerprints and arguments replaced by `<bridge>`.
+replaces atomically through a fresh temporary file and never writes through a symlink. On Unix
+the file is created owner-only (0600); on other platforms it takes the directory's default
+permissions. `check --probe` starts its temporary Tor with the settings `check` already
+verified, never looked up a second time. `shadenet-node check` reports the line count and the
+helper program it found, not the lines.
+
+While bridges are configured, the node does not relay Tor's own log text, which can quote a
+bridge line in forms a filter cannot be sure to catch. Its log shows only Tor's bootstrap
+progress as a percentage and Tor's step name (`bootstrapped 50% (loading_descriptors)`), and for
+each Tor warning or error a fixed label (`warning (bridge)`, `warning (pluggable transport)`,
+`warning (network)`, `warning (other)`). A failed `check` reports the number of Tor warning
+lines and their labels. Tor's full text stays in `<state>/tor.log`, which does contain bridge
+details; read it there, and treat it like the bridge lines themselves.
+
+Bridges apply only to the Tor the node starts itself, with `SHADENET_RECORD` set. A node on the
+advanced layer (no record, a Tor you run yourself) refuses to start when any bridge setting is
+present (`SHADENET_BRIDGES`, `SHADENET_BRIDGE_HELPER`, their `SHADE_TREE_*` names, or
+`bridges`/`bridge_helper` in `node.toml`), because it cannot put them into your Tor or confirm
+that your Tor uses them; configure `UseBridges`, `Bridge` and `ClientTransportPlugin` in that
+Tor's own torrc instead. A bridge variable whose value is not valid UTF-8 is an error that names
+the variable, never read as unset.
 
 The helper program is run by Tor with your bridge lines. Its path, given or found on PATH, must
 be one plain token (no spaces, `#`, `\`, `"` or control characters), and it, its directory and

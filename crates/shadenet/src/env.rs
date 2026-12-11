@@ -29,16 +29,30 @@ fn warn_legacy(name: &str) {
     }
 }
 
-fn read(key: &str) -> Option<String> {
-    std::env::var(key).ok()
+/// One variable. A value that is set but is not valid UTF-8 is an error, never "unset": an
+/// unreadable setting (a Tor bridge list, #421) must not quietly turn into its default. The
+/// error names the variable only, never the bytes.
+fn read(key: &str) -> Result<Option<String>, String> {
+    decode(key, std::env::var_os(key))
 }
 
-/// Read `SHADENET_<name>`, else `SHADE_TREE_<name>`. Conflicting values are an error.
+/// [`read`] on a value already taken from the environment, separated for tests.
+pub fn decode(key: &str, value: Option<std::ffi::OsString>) -> Result<Option<String>, String> {
+    match value {
+        None => Ok(None),
+        Some(value) => value.into_string().map(Some).map_err(|_| {
+            format!("{key} is set but is not valid UTF-8 (the value is not shown); fix or unset it")
+        }),
+    }
+}
+
+/// Read `SHADENET_<name>`, else `SHADE_TREE_<name>`. Conflicting values are an error, and so is
+/// a value under either name that is not valid UTF-8.
 pub fn var(name: &str) -> Result<Option<String>, String> {
     resolve(
         name,
-        read(&format!("{PREFIX}{name}")),
-        read(&format!("{LEGACY_PREFIX}{name}")),
+        read(&format!("{PREFIX}{name}"))?,
+        read(&format!("{LEGACY_PREFIX}{name}"))?,
     )
 }
 
@@ -134,6 +148,21 @@ mod tests {
         );
         assert!(resolve("X", Some("a".into()), Some("b".into())).is_err());
         assert_eq!(resolve("X", None, None), Ok(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_value_that_is_not_utf8_is_an_error_not_unset() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let raw = std::ffi::OsString::from_vec(b"obfs4 Zq9Marker\xff".to_vec());
+        let error = decode("SHADENET_BRIDGES", Some(raw)).unwrap_err();
+        assert!(error.contains("SHADENET_BRIDGES") && error.contains("not valid UTF-8"));
+        assert!(!error.contains("Zq9Marker"), "{error}");
+        assert_eq!(decode("SHADENET_BRIDGES", None), Ok(None));
+        assert_eq!(
+            decode("SHADENET_BRIDGES", Some("x".into())),
+            Ok(Some("x".into()))
+        );
     }
 
     #[test]

@@ -598,6 +598,70 @@ pub(crate) fn parse_bandwidth(text: &str) -> Option<u64> {
     digits.parse::<u64>().ok()?.checked_mul(unit)
 }
 
+/// The bridge variables, both prefixes (the node reads `SHADENET_*`; `SHADE_TREE_BRIDGES` is
+/// the client's alias and is refused where it could be mistaken for a node setting).
+pub(crate) const BRIDGE_VARS: [&str; 4] = [
+    "SHADENET_BRIDGES",
+    "SHADENET_BRIDGE_HELPER",
+    "SHADE_TREE_BRIDGES",
+    "SHADE_TREE_BRIDGE_HELPER",
+];
+
+/// One process variable as text. A value that is not valid UTF-8 reads as `None` here and is
+/// reported by [`unreadable_vars`], which [`load_process`] turns into an error.
+pub(crate) fn process_env(name: &str) -> Option<String> {
+    std::env::var_os(name).and_then(|value| value.into_string().ok())
+}
+
+/// The names of `SHADENET_*` and `SHADE_TREE_*` variables in `vars` that are set but whose value
+/// is not valid UTF-8. Names only: the bytes may be a private bridge line (#421).
+pub(crate) fn unreadable_vars(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<String> {
+    let mut names: Vec<String> = vars
+        .into_iter()
+        .filter(|(_, value)| value.to_str().is_none())
+        .filter_map(|(key, _)| key.into_string().ok())
+        .filter(|key| shadenet::env::is_protected(key))
+        .collect();
+    names.sort();
+    names
+}
+
+/// The process variables under either prefix whose value is valid UTF-8, without panicking on
+/// one that is not (unlike `std::env::vars`).
+pub(crate) fn protected_vars() -> BTreeMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .filter(|(key, _)| shadenet::env::is_protected(key))
+        .collect()
+}
+
+/// True when any bridge variable is set (to anything, readable or not) or `node.toml` names a
+/// bridge or a helper.
+pub(crate) fn bridge_inputs(
+    knobs: &Knobs,
+    present: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> bool {
+    !knobs.bridges.is_empty()
+        || knobs.bridge_helper.is_some()
+        || BRIDGE_VARS
+            .iter()
+            .any(|name| present(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// [`load`] from the process environment, with every variable that is set but not valid
+/// UTF-8 an error (named, value not shown) rather than unset.
+pub(crate) fn load_process() -> Result<Resolved, String> {
+    let mut resolved = load(&process_env)?;
+    for name in unreadable_vars(std::env::vars_os()) {
+        resolved.errors.push(format!(
+            "{name}: set but not valid UTF-8 (the value is not shown); fix or unset it"
+        ));
+    }
+    Ok(resolved)
+}
+
 /// Read `node.toml` from the state directory (when present) and resolve. Fails only on an
 /// unreadable or malformed `node.toml`.
 pub(crate) fn load(env: &dyn Fn(&str) -> Option<String>) -> Result<Resolved, String> {

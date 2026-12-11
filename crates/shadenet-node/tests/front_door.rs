@@ -434,3 +434,172 @@ fn the_front_door_commands_behave_like_the_javascript_ones() {
     assert_eq!(unknown.code, 2);
     assert!(unknown.err.contains("SHADENET_RECORD"), "{}", unknown.err);
 }
+
+/// `shadenet-node` with `env` (OS strings, so a value need not be UTF-8) over a clean
+/// environment: the test runner's own variables are never changed.
+fn cli_os(state: &Path, args: &[&str], env: &[(&str, &std::ffi::OsStr)]) -> Run {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_shadenet-node"));
+    command.args(args);
+    for (key, _) in std::env::vars_os() {
+        if let Some(key) = key.to_str() {
+            if key.starts_with("SHADENET_") || key.starts_with("SHADE_TREE_") {
+                command.env_remove(key);
+            }
+        }
+    }
+    let output = command
+        .env("SHADENET_STATE", state)
+        .env("SHADE_TREE_LOG_FORMAT", "text")
+        .envs(env.iter().copied())
+        .output()
+        .expect("run shadenet-node");
+    Run {
+        code: output.status.code().unwrap_or(-1),
+        out: String::from_utf8_lossy(&output.stdout).to_string(),
+        err: String::from_utf8_lossy(&output.stderr).to_string(),
+    }
+}
+
+/// Without a record the node runs against a Tor it does not start, so it cannot apply bridges:
+/// every bridge input, readable or not, is refused before anything else (#421).
+#[test]
+fn the_advanced_layer_refuses_bridge_settings_it_cannot_apply() {
+    let dir = std::env::temp_dir().join(format!("shadenet-advanced-br-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state = dir.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let marker = "Zq9AdvancedMarker";
+    let line =
+        format!("obfs4 198.51.100.77:9443 0123456789ABCDEF0123456789ABCDEF01234567 cert={marker}");
+    let members = dir.join("members.json");
+    std::fs::write(&members, "[]").unwrap();
+    let os = std::ffi::OsStr::new;
+    let mut cases: Vec<(&str, Vec<(&str, std::ffi::OsString)>)> = vec![
+        ("lines", vec![("SHADENET_BRIDGES", line.clone().into())]),
+        (
+            "legacy lines",
+            vec![("SHADE_TREE_BRIDGES", line.clone().into())],
+        ),
+        (
+            "malformed",
+            vec![("SHADENET_BRIDGES", format!("nonsense {marker}").into())],
+        ),
+        (
+            "helper",
+            vec![("SHADENET_BRIDGE_HELPER", "/usr/bin/obfs4proxy".into())],
+        ),
+        (
+            "with members",
+            vec![
+                ("SHADENET_BRIDGES", line.clone().into()),
+                ("SHADE_TREE_MEMBERS_FILE", members.clone().into_os_string()),
+            ],
+        ),
+    ];
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        let mut raw = line.clone().into_bytes();
+        raw.push(0xff);
+        cases.push((
+            "not utf-8",
+            vec![(
+                "SHADENET_BRIDGES",
+                std::ffi::OsString::from_vec(raw.clone()),
+            )],
+        ));
+        cases.push((
+            "helper not utf-8",
+            vec![("SHADENET_BRIDGE_HELPER", std::ffi::OsString::from_vec(raw))],
+        ));
+    }
+    for (what, env) in &cases {
+        let env: Vec<(&str, &std::ffi::OsStr)> =
+            env.iter().map(|(k, v)| (*k, v.as_os_str())).collect();
+        let run = cli_os(&state, &["run"], &env);
+        assert_eq!(run.code, 2, "{what}: {}", run.err);
+        assert!(
+            run.err
+                .contains("only apply to the Tor this node starts itself"),
+            "{what}: {}",
+            run.err
+        );
+        assert!(run.err.contains("torrc"), "{what}: {}", run.err);
+        for stream in [&run.out, &run.err] {
+            assert!(
+                !stream.contains(marker) && !stream.contains("198.51.100.77"),
+                "{what}: {stream}"
+            );
+            assert!(!stream.contains("panicked"), "{what}: {stream}");
+        }
+    }
+    // node.toml bridges count too
+    std::fs::write(state.join("node.toml"), format!("bridges = [\"{line}\"]\n")).unwrap();
+    let run = cli_os(
+        &state,
+        &["run"],
+        &[("SHADE_TREE_MEMBERS_FILE", members.as_os_str())],
+    );
+    assert_eq!(run.code, 2, "{}", run.err);
+    assert!(
+        run.err
+            .contains("only apply to the Tor this node starts itself"),
+        "{}",
+        run.err
+    );
+    std::fs::remove_file(state.join("node.toml")).unwrap();
+    // control: without bridge settings the advanced layer gets past the bridge check
+    let run = cli_os(&state, &["run"], &[("SHADENET_BRIDGES", os(""))]);
+    assert!(!run.err.contains("only apply to the Tor"), "{}", run.err);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `check` with a bridge variable that is not UTF-8: a named error, no panic, no bytes (#421).
+#[cfg(unix)]
+#[test]
+fn check_reports_a_bridge_variable_that_is_not_utf8_without_its_bytes() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let dir = std::env::temp_dir().join(format!("shadenet-check-utf8-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state = dir.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let mut raw =
+        b"obfs4 198.51.100.77:9443 0123456789ABCDEF0123456789ABCDEF01234567 cert=Zq9CheckMarker"
+            .to_vec();
+    raw.push(0xfe);
+    let bad = std::ffi::OsStr::from_bytes(&raw);
+    for key in [
+        "SHADENET_BRIDGES",
+        "SHADENET_BRIDGE_HELPER",
+        "SHADE_TREE_BRIDGES",
+    ] {
+        for args in [&["check"][..], &["check", "--json"][..]] {
+            let run = cli_os(
+                &state,
+                args,
+                &[
+                    (
+                        "SHADENET_RECORD",
+                        std::ffi::OsStr::new("/nonexistent/record.json"),
+                    ),
+                    (key, bad),
+                ],
+            );
+            assert_eq!(run.code, 1, "{key}: {}{}", run.out, run.err);
+            let both = format!("{}{}", run.out, run.err);
+            assert!(
+                both.contains(&format!("{key}: set but not valid UTF-8")),
+                "{key}: {both}"
+            );
+            assert!(
+                !both.contains("Zq9CheckMarker") && !both.contains("198.51.100.77"),
+                "{both}"
+            );
+            assert!(
+                !both.contains("panicked") && !both.contains('\u{fffd}'),
+                "{both}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -81,18 +81,21 @@ fn bridge_lines(bridges: &Settings) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-/// Write a generated `torrc` owner-only (0600), atomically and without following a symlink:
-/// a temporary sibling created exclusively with mode 0600, then renamed over `path`. The file
-/// may hold private bridge lines (#421), so a previous, wider-mode or symlinked file is
-/// replaced rather than reused.
+/// Distinguishes the temporary siblings of concurrent writers in one process.
+static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Write a generated `torrc` atomically and never through a symlink: a fresh temporary sibling
+/// (named for this process and this call, created exclusively; on Unix with mode 0600 and
+/// `O_NOFOLLOW`), then renamed over `path`. The file may hold private bridge lines (#421), so a
+/// previous, wider-mode or symlinked file is replaced rather than reused. Only a temporary file
+/// this call created is ever removed. Off Unix no private ACL is set: the file takes the
+/// directory's default permissions.
 pub(crate) fn write_private_torrc(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write as _;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let temp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    let _ = std::fs::remove_file(&temp);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -100,14 +103,34 @@ pub(crate) fn write_private_torrc(path: &Path, text: &str) -> Result<(), String>
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let result = options
-        .open(&temp)
-        .and_then(|mut file| {
-            file.write_all(text.as_bytes())?;
-            file.sync_all()
-        })
-        .and_then(|()| std::fs::rename(&temp, path));
+    // a name already taken (a leftover, or something planted) is skipped, never removed
+    let mut created = None;
+    let mut last_error = None;
+    for _ in 0..16 {
+        let sequence = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp = path.with_file_name(format!(".{name}.{}.{sequence}.tmp", std::process::id()));
+        match options.open(&temp) {
+            Ok(file) => {
+                created = Some((temp, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_error = Some(e),
+            Err(e) => return Err(format!("write {}: {e}", path.display())),
+        }
+    }
+    let Some((temp, mut file)) = created else {
+        let e = last_error.map_or_else(|| "no free temporary name".to_string(), |e| e.to_string());
+        return Err(format!("write {}: {e}", path.display()));
+    };
+    let result = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| {
+            drop(file);
+            std::fs::rename(&temp, path)
+        });
     if result.is_err() {
+        // ours: created exclusively above by this call
         let _ = std::fs::remove_file(&temp);
     }
     result.map_err(|e| format!("write {}: {e}", path.display()))
@@ -148,7 +171,10 @@ pub(crate) fn render_torrc(settings: &TorrcSettings<'_>) -> Result<String, Strin
     Ok(format!("{}\n", lines.join("\n")))
 }
 
-/// `tor --verify-config -f <torrc>`: `Ok` when it verifies, else the `[warn]`/`[err]` lines.
+/// `tor --verify-config -f <torrc>`: `Ok` when it verifies. Without bridges the error is Tor's
+/// `[warn]`/`[err]` lines. With bridges it is a fixed summary (a line count and fixed
+/// categories): Tor's prose can quote a bridge line in forms no filter can be sure to catch,
+/// so none of it is relayed (#421).
 pub(crate) fn verify_config(torrc: &Path, bridges: &Settings) -> Result<(), String> {
     let out = std::process::Command::new("tor")
         .args(["--verify-config", "-f"])
@@ -163,14 +189,45 @@ pub(crate) fn verify_config(torrc: &Path, bridges: &Settings) -> Result<(), Stri
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    // Tor quotes a refused Bridge line's endpoint; a bridge is a secret (#421)
-    Err(bridges.scrub(
-        &text
-            .lines()
-            .filter(|line| line.contains("[warn]") || line.contains("[err]"))
-            .collect::<Vec<_>>()
-            .join("; "),
-    ))
+    Err(verify_failure(&text, !bridges.is_empty()))
+}
+
+/// What a failed `--verify-config` reports, separated for tests.
+fn verify_failure(text: &str, bridged: bool) -> String {
+    let problems: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("[warn]") || line.contains("[err]"))
+        .collect();
+    if !bridged {
+        return problems.join("; ");
+    }
+    let mut categories: Vec<&'static str> = problems.iter().map(|line| category(line)).collect();
+    categories.sort_unstable();
+    categories.dedup();
+    format!(
+        "{} warning or error line(s) ({}); Tor's text is not shown while bridges are configured, run `tor --verify-config -f <torrc>` yourself to read it",
+        problems.len(),
+        if categories.is_empty() {
+            "none recognised".to_string()
+        } else {
+            categories.join(", ")
+        }
+    )
+}
+
+/// A fixed, value-free label for a Tor warning. Chosen from the text, never copied from it.
+fn category(line: &str) -> &'static str {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("transport") || lower.contains("managed proxy") {
+        "pluggable transport"
+    } else if lower.contains("bridge") {
+        "bridge"
+    } else if lower.contains("bootstrap") || lower.contains("connect") || lower.contains("network")
+    {
+        "network"
+    } else {
+        "other"
+    }
 }
 
 fn interesting(line: &str) -> bool {
@@ -184,6 +241,46 @@ fn interesting(line: &str) -> bool {
 
 fn strip_timestamp(line: &str) -> &str {
     line.find('[').map_or(line, |i| &line[i..])
+}
+
+/// `(percent, tag)` from Tor's `Bootstrapped 50% (loading_descriptors): ...`, when both have
+/// the shape Tor gives them: a number up to 100 and a lower-case identifier.
+fn bootstrap_progress(line: &str) -> Option<(u8, &str)> {
+    let rest = &line[line.find("Bootstrapped ")? + "Bootstrapped ".len()..];
+    let (percent, rest) = rest.split_once("% (")?;
+    let percent: u8 = percent.parse().ok().filter(|p| *p <= 100)?;
+    let tag = rest.split_once(')')?.0;
+    let well_formed = !tag.is_empty()
+        && tag.len() <= 40
+        && tag.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    well_formed.then_some((percent, tag))
+}
+
+/// The log line relayed for one line of Tor output, if any. Without bridges: Tor's warnings
+/// and bootstrap milestones as Tor wrote them. With bridges: only the parsed bootstrap
+/// percentage and tag, and for a warning a fixed severity and category; no Tor text.
+fn relayed(line: &str, bridged: bool) -> Option<String> {
+    if !interesting(line) {
+        return None;
+    }
+    if !bridged {
+        return Some(strip_timestamp(line).to_string());
+    }
+    let severity = if line.contains("[err]") {
+        Some("error")
+    } else if line.contains("[warn]") {
+        Some("warning")
+    } else {
+        None
+    };
+    match severity {
+        Some(severity) => Some(format!(
+            "{severity} ({}); text not shown while bridges are configured, see <state>/tor.log",
+            category(line)
+        )),
+        None => bootstrap_progress(line)
+            .map(|(percent, tag)| format!("bootstrapped {percent}% ({tag})")),
+    }
 }
 
 pub(crate) struct Tor {
@@ -208,7 +305,7 @@ pub(crate) async fn start(settings: &TorrcSettings<'_>, timeout: Duration) -> Re
     let (bootstrapped_tx, bootstrapped_rx) = oneshot::channel();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let scrubber = settings.bridges.clone();
+    let bridged = !settings.bridges.is_empty();
     tokio::spawn(async move {
         let mut bootstrapped = Some(bootstrapped_tx);
         let mut stdout = stdout.map(|s| BufReader::new(s).lines());
@@ -224,8 +321,8 @@ pub(crate) async fn start(settings: &TorrcSettings<'_>, timeout: Duration) -> Re
             if line.trim().is_empty() {
                 continue;
             }
-            if interesting(&line) {
-                tracing::info!("[tor] {}", scrubber.scrub(strip_timestamp(&line)));
+            if let Some(text) = relayed(&line, bridged) {
+                tracing::info!("[tor] {text}");
             }
             if line.contains("Bootstrapped 100%") {
                 if let Some(tx) = bootstrapped.take() {
@@ -586,19 +683,69 @@ Bridge webtunnel [2001:db8::1]:443 {FP} url=https://example.com/p\n"
     }
 
     #[test]
-    fn verify_config_diagnostics_are_scrubbed_of_bridge_words() {
+    fn bridged_tor_diagnostics_relay_no_tor_text() {
         let marker = "Zq9MarkerCertValue";
-        let settings = Settings {
-            lines: shadenet::bridges::parse_list(&format!(
-                "obfs4 198.51.100.77:9443 {FP} cert={marker} iat-mode=0"
-            ))
-            .unwrap(),
-            helpers: Vec::new(),
-        };
-        let tor =
-            format!("[warn] Bridge line 'obfs4 198.51.100.77:9443 {FP} cert={marker}' refused");
-        let shown = settings.scrub(&tor);
-        assert!(!shown.contains(marker) && !shown.contains(FP) && !shown.contains("198.51.100.77"));
+        let lowered = FP.to_ascii_lowercase();
+        let spaced = "0123 4567 89AB CDEF 0123 4567 89AB CDEF 0123 4567";
+        let ts = "Dec 11 10:00:00.000";
+        let lines = [
+            format!(
+                "{ts} [warn] Bridge line 'obfs4 198.51.100.77:9443 {FP} cert={marker}' refused"
+            ),
+            // a short PT argument, a reformatted fingerprint, an address Tor rewrote
+            format!("{ts} [warn] Managed proxy obfs4: arg iat-mode=1 x=ab"),
+            format!("{ts} [warn] Bridge ${lowered} ~ unreachable"),
+            format!("{ts} [err] Could not connect to bridge {spaced} at 198.51.100.077"),
+            format!("{ts} [warn] arbitrary text {marker} 2001:db8::77"),
+            format!("{ts} [notice] Bootstrapped 10% (conn_done{marker}): at 198.51.100.77"),
+            format!("{ts} [notice] Bootstrapped 50% (loading_descriptors): via 198.51.100.77"),
+        ];
+        let shown: Vec<String> = lines.iter().filter_map(|l| relayed(l, true)).collect();
+        let all = shown.join("\n");
+        for secret in [
+            marker,
+            FP,
+            lowered.as_str(),
+            spaced,
+            "198.51.100",
+            "2001:db8",
+            "iat-mode",
+            "x=ab",
+            "~",
+        ] {
+            assert!(!all.contains(secret), "{secret} in {all}");
+        }
+        assert!(all.contains("warning (bridge)"), "{all}");
+        assert!(all.contains("warning (pluggable transport)"), "{all}");
+        assert!(all.contains("error (bridge)"), "{all}");
+        assert!(all.contains("warning (other)"), "{all}");
+        // a malformed tag is dropped; a well-formed one is kept with its percentage
+        assert!(!all.contains("10%"), "{all}");
+        assert!(
+            all.contains("bootstrapped 50% (loading_descriptors)"),
+            "{all}"
+        );
+        // without bridges, the lines are Tor's own, as before
+        assert_eq!(
+            relayed(&lines[6], false).unwrap(),
+            "[notice] Bootstrapped 50% (loading_descriptors): via 198.51.100.77"
+        );
+        assert_eq!(bootstrap_progress("Bootstrapped 101% (done): x"), None);
+        assert_eq!(
+            bootstrap_progress("Bootstrapped 100% (done): x"),
+            Some((100, "done"))
+        );
+
+        let verify = lines.join("\n");
+        let bridged = verify_failure(&verify, true);
+        for secret in [marker, FP, lowered.as_str(), "198.51.100", "x=ab"] {
+            assert!(!bridged.contains(secret), "{bridged}");
+        }
+        assert!(
+            bridged.starts_with("5 warning or error line(s) ("),
+            "{bridged}"
+        );
+        assert!(verify_failure(&verify, false).contains("[warn] Bridge line"));
     }
 
     #[cfg(unix)]
@@ -634,12 +781,39 @@ Bridge webtunnel [2001:db8::1]:443 {FP} url=https://example.com/p\n"
             .file_type()
             .is_symlink());
         assert_eq!(mode(&link), 0o600);
-        // a symlink planted at the temporary name is not followed either
-        let planted = dir.join(format!(".torrc2.{}.tmp", std::process::id()));
+        // a symlink planted at the next temporary name is neither followed nor removed
+        let next = TEMP_COUNTER.load(std::sync::atomic::Ordering::Relaxed);
+        let planted = dir.join(format!(".torrc2.{}.{next}.tmp", std::process::id()));
         std::os::unix::fs::symlink(&target, &planted).unwrap();
         write_private_torrc(&dir.join("torrc2"), "Bridge secret\n").unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched\n");
         assert_eq!(mode(&dir.join("torrc2")), 0o600);
+        assert!(std::fs::symlink_metadata(&planted)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        // concurrent writers to one path each use their own temporary file
+        let shared = dir.join("torrc3");
+        let writers: Vec<_> = (0..8)
+            .map(|i| {
+                let shared = shared.clone();
+                std::thread::spawn(move || write_private_torrc(&shared, &format!("Bridge {i}\n")))
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap().unwrap();
+        }
+        assert_eq!(mode(&shared), 0o600);
+        assert!(std::fs::read_to_string(&shared)
+            .unwrap()
+            .starts_with("Bridge "));
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".torrc3."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
         unsafe { libc::umask(old) };
         let _ = std::fs::remove_dir_all(&dir);
     }

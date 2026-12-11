@@ -143,7 +143,7 @@ while probes from this address are challenged), `SHADENET_PROFILE` (`home` prese
 residential connection; see [HOME-NODE.md](HOME-NODE.md)), `SHADENET_REGION`, `SHADENET_METRICS` (loopback port or off), `SHADENET_LOG`,
 `SHADENET_OPERATOR_KEY_FILE` or `SHADENET_OPERATOR` + `SHADENET_OPERATOR_SIG`, `SHADENET_POW`,
 `SHADENET_BRIDGES` (Tor bridge lines for a network that blocks Tor; the generated torrc is
-owner-only). The same
+created owner-only on Unix; refused without a record). The same
 keys work in `/state/node.toml`. Any `SHADE_TREE_*` variable set explicitly still wins, so the
 advanced surface is unchanged.
 

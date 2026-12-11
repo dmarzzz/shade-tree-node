@@ -141,6 +141,22 @@ pub fn check_lines<S: AsRef<str>>(lines: &[S]) -> Result<Vec<Line>, String> {
     Ok(parsed)
 }
 
+/// The one rule for a whole bridge policy, shared by the SDK config builder and the CLI's
+/// proxy gate: every line valid (and the `bridges` feature present when there is one), and no
+/// helper program without a line. Returns the parsed lines.
+pub fn check_policy<S: AsRef<str>>(
+    lines: &[S],
+    helper: Option<&Path>,
+) -> Result<Vec<Line>, String> {
+    let parsed = check_lines(lines)?;
+    if parsed.is_empty() && helper.is_some() {
+        return Err(
+            "bridge helper is set but no bridge lines are; a helper only runs for a bridge".into(),
+        );
+    }
+    Ok(parsed)
+}
+
 /// Split the `SHADENET_BRIDGES` form: lines separated by commas. The raw value is checked
 /// before anything is trimmed or split, so a control character is never a separator and never
 /// trimmed away. A value that is set but names no line (`,`, blanks) is an error, not "no
@@ -295,33 +311,6 @@ impl Settings {
             torrc_helper_path(path)?;
         }
         Ok(())
-    }
-
-    /// `text` with every word of every bridge line (address, IP, fingerprint, argument value)
-    /// replaced by `<bridge>`, for diagnostics from programs that may quote them (C Tor).
-    pub fn scrub(&self, text: &str) -> String {
-        let mut words: Vec<String> = Vec::new();
-        for line in &self.lines {
-            let skip = usize::from(line.transport.is_some());
-            for word in line.text.split(' ').skip(skip) {
-                words.push(word.to_string());
-                if let Some((_, value)) = word.split_once('=') {
-                    if value.len() >= 4 {
-                        words.push(value.to_string());
-                    }
-                }
-                if let Ok(address) = word.parse::<SocketAddr>() {
-                    words.push(address.ip().to_string());
-                }
-            }
-        }
-        words.sort_by_key(|w| std::cmp::Reverse(w.len()));
-        words.dedup();
-        let mut out = text.to_string();
-        for word in words.iter().filter(|w| !w.is_empty()) {
-            out = out.replace(word.as_str(), "<bridge>");
-        }
-        out
     }
 
     /// Pair every transport in `lines` with its helper: `helper` when given (one program for
@@ -492,9 +481,10 @@ mod tests {
             "the webtunnel transport needs webtunnel-client or lyrebird on PATH (or SHADENET_BRIDGE_HELPER set to its absolute path)"
         );
 
+        let lyrebird = absolute_fixture("/opt/pt/lyrebird");
         let explicit = Settings::resolve_with(
             lines.clone(),
-            Some(Path::new("/opt/pt/lyrebird")),
+            Some(Path::new(&lyrebird)),
             &|_| None,
             &|_| true,
         )
@@ -502,13 +492,11 @@ mod tests {
         assert!(explicit
             .helpers
             .iter()
-            .all(|(_, path)| path == Path::new("/opt/pt/lyrebird")));
+            .all(|(_, path)| path == Path::new(&lyrebird)));
+        let injected = format!("{lyrebird}\nSocksPort 0.0.0.0:9050");
         for (helper, needle) in [
             ("lyrebird", "must be an absolute path"),
-            (
-                "/opt/pt/lyrebird\nSocksPort 0.0.0.0:9050",
-                "control characters",
-            ),
+            (injected.as_str(), "control characters"),
         ] {
             let error =
                 Settings::resolve_with(lines.clone(), Some(Path::new(helper)), &|_| None, &|_| {
@@ -517,16 +505,12 @@ mod tests {
                 .unwrap_err();
             assert!(error.contains(needle), "{helper:?}: {error}");
         }
-        let absent = Settings::resolve_with(
-            lines,
-            Some(Path::new("/opt/pt/lyrebird")),
-            &|_| None,
-            &|_| false,
-        )
-        .unwrap_err();
+        let absent =
+            Settings::resolve_with(lines, Some(Path::new(&lyrebird)), &|_| None, &|_| false)
+                .unwrap_err();
         assert_eq!(
             absent,
-            "bridge helper /opt/pt/lyrebird is not an executable file"
+            format!("bridge helper {lyrebird} is not an executable file")
         );
 
         let snowflake =
@@ -580,12 +564,21 @@ mod tests {
         }
     }
 
+    /// An absolute path on this platform for a Unix-style fixture: `C:/usr/bin/x` on Windows,
+    /// where `/usr/bin/x` has a root but no drive prefix and so is not absolute.
+    fn absolute_fixture(unix: &str) -> String {
+        if cfg!(windows) {
+            format!("C:{unix}")
+        } else {
+            unix.to_string()
+        }
+    }
+
     #[test]
     fn the_torrc_helper_path_is_one_lossless_token() {
-        assert_eq!(
-            torrc_helper_path(Path::new("/usr/bin/obfs4proxy")).unwrap(),
-            "/usr/bin/obfs4proxy"
-        );
+        let plain = absolute_fixture("/usr/bin/obfs4proxy");
+        assert!(Path::new(&plain).is_absolute(), "{plain}");
+        assert_eq!(torrc_helper_path(Path::new(&plain)).unwrap(), plain);
         for bad in [
             "/opt/my pt/lyrebird",
             "/opt/pt/lyrebird\nSocksPort 0.0.0.0:9050",
@@ -675,26 +668,5 @@ mod tests {
         let settings = Settings::resolve_with(lines, Some(&found), &|_| None, &regular).unwrap();
         assert!(settings.check_torrc().is_err());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn scrub_removes_every_identifying_word() {
-        let marker = "Zq9MarkerCertValue";
-        let lines = parse_list(&format!(
-            "obfs4 198.51.100.77:9443 {FP} cert={marker} iat-mode=0"
-        ))
-        .unwrap();
-        let settings = Settings {
-            lines,
-            helpers: Vec::new(),
-        };
-        let tor = format!(
-            "[warn] Bridge line 198.51.100.77:9443 {FP} cert={marker} refused (198.51.100.77)"
-        );
-        let scrubbed = settings.scrub(&tor);
-        for secret in [marker, FP, "198.51.100.77"] {
-            assert!(!scrubbed.contains(secret), "{scrubbed}");
-        }
-        assert!(scrubbed.contains("[warn]"));
     }
 }

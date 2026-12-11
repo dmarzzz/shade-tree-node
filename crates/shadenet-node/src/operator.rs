@@ -66,10 +66,6 @@ impl Findings {
     }
 }
 
-fn process_env(name: &str) -> Option<String> {
-    std::env::var(name).ok()
-}
-
 fn log(message: &str) {
     eprintln!("[shadenet-node] {message}");
 }
@@ -206,7 +202,7 @@ fn short(text: &str) -> String {
 /// Returns whether the node is ready to run.
 fn check(probe: bool, as_json: bool) -> Result<bool, Error> {
     let mut findings = Findings(Vec::new());
-    let resolved = knobs::load(&process_env).map_err(Error::Operator)?;
+    let resolved = knobs::load_process().map_err(Error::Operator)?;
     for error in &resolved.errors {
         findings.fail(format!("config: {error}"));
     }
@@ -482,7 +478,10 @@ fn check(probe: bool, as_json: bool) -> Result<bool, Error> {
 
 fn explicit_vars() -> BTreeMap<String, String> {
     let knob_names: Vec<&str> = knobs::KNOBS.iter().map(|k| k.env).collect();
-    std::env::vars()
+    // never `std::env::vars`, which panics on a value that is not UTF-8 (#421); such a value is
+    // a knob error from `load_process` already
+    knobs::protected_vars()
+        .into_iter()
         .filter(|(key, value)| {
             !value.trim().is_empty()
                 // the client alias SHADE_TREE_BRIDGES carries bridge lines; the node never
@@ -566,7 +565,7 @@ fn probe_elders(
 
 /// `identity`: mint (or show) the onion identity without starting.
 fn identity() -> Result<(), Error> {
-    let resolved = knobs::load(&process_env).map_err(Error::Operator)?;
+    let resolved = knobs::load_process().map_err(Error::Operator)?;
     let hs_dir = resolved.knobs.hs_dir();
     let signer = ensure_identity(&hs_dir).map_err(Error::Operator)?;
     let out = json!({
@@ -614,7 +613,7 @@ fn fetch_local(port: u64, path: &str) -> Option<(bool, String)> {
 
 /// `status [--quiet]`: what a running node is doing. Returns whether it is running.
 fn status(quiet: bool) -> Result<bool, Error> {
-    let resolved = knobs::load(&process_env).map_err(Error::Operator)?;
+    let resolved = knobs::load_process().map_err(Error::Operator)?;
     let state = &resolved.knobs.state;
     let Some(saved) = status::read(state) else {
         if !quiet {
@@ -676,7 +675,7 @@ fn status(quiet: bool) -> Result<bool, Error> {
 
 /// `retire`: stop announcing; the node leaves every Elder's directory within the TTL.
 fn retire() -> Result<(), Error> {
-    let resolved = knobs::load(&process_env).map_err(Error::Operator)?;
+    let resolved = knobs::load_process().map_err(Error::Operator)?;
     let state = &resolved.knobs.state;
     let saved = status::read(state);
     let heartbeat_pid = saved
