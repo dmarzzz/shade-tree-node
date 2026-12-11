@@ -103,7 +103,10 @@ Sepolia; it takes the chain from the network and holds it to one allowlist.
   addresses and runs both validators on it before anything is sent. Before, a deploy through an
   own node (`http://127.0.0.1:8545`) mined four creations and then stopped on "record is invalid".
   `--record-rpc-url` names the public endpoints the record carries; on Sepolia it defaults to the
-  deploy RPC, on any other chain a real deploy must pass it.
+  deploy RPC, on any other chain a real deploy must pass it. Every endpoint the record will carry
+  is asked for `eth_chainId` before anything is sent (another chain or no answer is a refusal that
+  names the endpoint by origin, without its path or query), and the deployed set is read back
+  through each one, with a bounded retry, before the record is written.
 - **`contracts/script/DeployRegistry.s.sol`.** The public profile's `require(block.chainid ==
   11155111)` is now two checks before `startBroadcast()`: the chain is on the profile's allowlist
   (a Solidity copy of the table; `stake-profiles.selftest.mjs` fails if it differs), and it equals

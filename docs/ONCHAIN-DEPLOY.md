@@ -25,20 +25,27 @@ another network's files. Each network supplies its own inputs:
 | Record template | `network/<network>/deployment.json` if it exists, else `--record-template <file>` | everything in the record that is not the staked root: protocol, rate policy, services, Elder, artifacts, and the network's own `security` block and `admission.operatorAuthorization` |
 | GatewayRegistry | the template's `elder.gatewayRegistry`, or `--gateway-registry` | the registry the record points Elders at; it is reused, never deployed here, and must have code on the network's chain |
 | Deploy RPC | `--rpc-url` or `SHADE_TREE_RPC_URL` | where transactions go, and the fork source. Only Sepolia has a public default |
-| Record RPC | `--record-rpc-url` | the public endpoints written into the record. On Sepolia it defaults to the deploy RPC; on any other chain a real deploy must name it |
+| Record RPC | `--record-rpc-url` | the public endpoints written into the record. On Sepolia it defaults to the deploy RPC; on any other chain a real deploy must name it. Every endpoint is asked for its chain id before anything is sent, and the deployed set is read back through each one before the record is written |
 
 The wrapper validates the economics, resolves the chain (`chainId` in the file, or `--chain-id`
 when the file names none; both must agree and be on the allowlist), and refuses an RPC whose
 `eth_chainId` is any other chain. It builds the record it would write with stand-in addresses and
 runs both record validators on it before a transaction is sent, so a record that cannot be
 committed (an `http://127.0.0.1` deploy RPC as the record's RPC, a URL with credentials) stops the
-run before the spend, not after it. It checks that the registry has code and that the pinned
+run before the spend, not after it. It asks every endpoint the record will carry for
+`eth_chainId` and stops, still before the spend, when one reports another chain or does not
+answer; the refusal names the endpoint by its place in the list and its origin, never by a path
+or query. It checks that the registry has code and that the pinned
 Poseidon libraries match the manifest's hashes on that chain, runs `DeployRegistry.s.sol` with
 the key in the environment (never argv) and the chain id it expects
 (`SHADE_TREE_EXPECTED_CHAIN_ID`), reads every constructor value, getter and runtime bytecode back
 through the preflight on-chain gate, and writes `network/<network>/deployment.json` plus an audit
 trail in `contracts-deploy.json` (chain id, commit, economics and artifact-lock hashes, every
-CREATE transaction).
+CREATE transaction). The read-back runs through the deploy RPC and then through each of the
+record's endpoints (the first with the deploy history, a fallback for current state, as
+`deploy/v4/preflight.mjs` reads a record). An endpoint that does not show the deploy is asked
+again for up to 15 seconds; if it still disagrees no record is written and the run says how to
+record the deploy with `--from-broadcast` once the endpoint list is right.
 
 **The production gate.** Every `--broadcast` and `--from-broadcast` needs final economics (H2)
 and ceremony keys (H3). The gate reads a field, never the network's name: the only exemption is

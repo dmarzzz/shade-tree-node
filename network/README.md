@@ -54,7 +54,10 @@ it built a wrong member tree. `scripts/deploy-contracts.mjs` writes the list fro
 `--record-rpc-url` (comma-separated). On Sepolia it defaults to the deploy RPC
 (`SHADE_TREE_RPC_URL` / `--rpc-url`; default ethpandaops then tenderly); on any other chain a
 real deploy must name the record's endpoints, because the deploy RPC may be the operator's own
-node or a provider URL with a key in it.
+node or a provider URL with a key in it. The script asks every endpoint on the list for its
+chain id before it sends anything, and reads the deployed set back through each one before it
+writes the record, so an endpoint on another chain, a dead one or one that does not show the
+deploy never reaches the record.
 
 ### Which chain (`economics.json` `chainId`, `admission.roots.staked.chainId`)
 
