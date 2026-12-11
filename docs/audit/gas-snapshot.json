@@ -1,0 +1,211 @@
+{
+  "schemaVersion": 1,
+  "//": "Gas per step of the staking contracts, measured by scripts/gas-snapshot.mjs with real transactions on anvil. Every step must reproduce exactly, except the steps that carry a Groth16 proof: the prover draws fresh randomness, and each zero byte in the proof is 12 gas cheaper, so those carry a tolerance. docs/ECONOMICS.md \"What a stake costs, measured\" is the table of these values.",
+  "measured": "2026-12-11",
+  "rules": "The gas rules Ethereum mainnet runs on 2026-12-11 (hard fork Osaka). Sepolia has run newer gas rules since 2026-10-06 and these figures do not hold there.",
+  "hardfork": "osaka",
+  "chainId": 1,
+  "tool": {
+    "foundry": "1.3.2",
+    "solc": "0.8.24",
+    "optimizerRuns": 200
+  },
+  "setup": "anvil --chain-id 1 --hardfork osaka, coinbase moved off address(0), address(0) funded",
+  "steps": [
+    {
+      "id": "deploy.poseidonT2",
+      "label": "Deploy the PoseidonT2 library",
+      "gas": 2323240
+    },
+    {
+      "id": "deploy.poseidonT3",
+      "label": "Deploy the PoseidonT3 library",
+      "gas": 3612854
+    },
+    {
+      "id": "deploy.hasher",
+      "label": "Deploy RateCommitmentHasher",
+      "gas": 305993
+    },
+    {
+      "id": "deploy.groth16Verifier",
+      "label": "Deploy WithdrawGroth16Verifier",
+      "gas": 364354
+    },
+    {
+      "id": "deploy.withdrawVerifier",
+      "label": "Deploy WithdrawVerifier",
+      "gas": 370042
+    },
+    {
+      "id": "deploy.stakedSet",
+      "label": "Deploy StakedReputationSet (one tier, 0.01 ETH, 86400 s, divisor 10)",
+      "gas": 2693096
+    },
+    {
+      "id": "register.1",
+      "label": "First registration (leaf index 0)",
+      "gas": 1317674
+    },
+    {
+      "id": "register.2",
+      "label": "Second registration (leaf index 1)",
+      "gas": 956445
+    },
+    {
+      "id": "exit.index0",
+      "label": "initiateExit with a Groth16 proof, leaf index 0",
+      "gas": 1105193,
+      "tolerance": 120
+    },
+    {
+      "id": "slash.active.freshReceiver",
+      "label": "Slash of an active member, bounty to an address with no balance",
+      "gas": 954193
+    },
+    {
+      "id": "withdraw.freshRecipient",
+      "label": "Withdraw with a Groth16 proof to an address with no balance",
+      "gas": 305147,
+      "tolerance": 120
+    },
+    {
+      "id": "register.3",
+      "label": "Registration 3 (leaf index 2)",
+      "gas": 990645
+    },
+    {
+      "id": "register.4",
+      "label": "Registration 4 (leaf index 3)",
+      "gas": 954316
+    },
+    {
+      "id": "register.5",
+      "label": "Registration 5 (leaf index 4)",
+      "gas": 990645
+    },
+    {
+      "id": "exit.index2",
+      "label": "initiateExit with a Groth16 proof, leaf index 2",
+      "gas": 1100921,
+      "tolerance": 120
+    },
+    {
+      "id": "withdraw.fundedRecipient",
+      "label": "Withdraw with a Groth16 proof to an address that holds ETH",
+      "gas": 280171,
+      "tolerance": 120
+    },
+    {
+      "id": "exit.index3",
+      "label": "initiateExit with a Groth16 proof, leaf index 3",
+      "gas": 1100911,
+      "tolerance": 120
+    },
+    {
+      "id": "slash.exiting.fundedReceiver",
+      "label": "Slash of a member that is already exiting (no tree update), bounty to a funded address",
+      "gas": 105844
+    },
+    {
+      "id": "slash.active.fundedReceiver",
+      "label": "Slash of an active member, bounty to a funded address",
+      "gas": 927193
+    },
+    {
+      "id": "register.6",
+      "label": "Registration 6 (leaf index 5)",
+      "gas": 971416
+    },
+    {
+      "id": "register.7",
+      "label": "Registration 7 (leaf index 6)",
+      "gas": 971416
+    },
+    {
+      "id": "register.8",
+      "label": "Registration 8 (leaf index 7)",
+      "gas": 952187
+    },
+    {
+      "id": "register.9",
+      "label": "Registration 9 (leaf index 8)",
+      "gas": 1007745
+    },
+    {
+      "id": "register.10",
+      "label": "Registration 10 (leaf index 9)",
+      "gas": 954316
+    },
+    {
+      "id": "register.11",
+      "label": "Registration 11 (leaf index 10)",
+      "gas": 971404
+    },
+    {
+      "id": "register.12",
+      "label": "Registration 12 (leaf index 11)",
+      "gas": 952187
+    },
+    {
+      "id": "register.13",
+      "label": "Registration 13 (leaf index 12)",
+      "gas": 988516
+    },
+    {
+      "id": "register.14",
+      "label": "Registration 14 (leaf index 13)",
+      "gas": 952187
+    },
+    {
+      "id": "register.15",
+      "label": "Registration 15 (leaf index 14)",
+      "gas": 969275
+    },
+    {
+      "id": "register.16",
+      "label": "Registration 16 (leaf index 15)",
+      "gas": 950058
+    },
+    {
+      "id": "register.17",
+      "label": "Registration 17 (leaf index 16)",
+      "gas": 1024845
+    },
+    {
+      "id": "register.18",
+      "label": "Registration 18 (leaf index 17)",
+      "gas": 954316
+    },
+    {
+      "id": "register.19",
+      "label": "Registration 19 (leaf index 18)",
+      "gas": 971416
+    },
+    {
+      "id": "register.20",
+      "label": "Registration 20 (leaf index 19)",
+      "gas": 952187
+    },
+    {
+      "id": "register.21",
+      "label": "Registration 21 (leaf index 20)",
+      "gas": 988516
+    },
+    {
+      "id": "register.22",
+      "label": "Registration 22 (leaf index 21)",
+      "gas": 952187
+    },
+    {
+      "id": "register.23",
+      "label": "Registration 23 (leaf index 22)",
+      "gas": 969287
+    },
+    {
+      "id": "register.24",
+      "label": "Registration 24 (leaf index 23)",
+      "gas": 950058
+    }
+  ]
+}
