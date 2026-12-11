@@ -35,6 +35,12 @@ No contract source and no deployed bytecode changes.
   code and why it is left out, the two upstream circuit reviews and the 4-line delta to the ceremony
   commit, known issues, and open questions including the BN254 warning of 2026-12-06.
 
+### Elder HTTP rate-limit test
+
+The HTTP test now starts with one announce token and disables refills so a slow CI runner
+still receives the expected 429 response. The bucket unit test checks the `Retry-After`
+countdown against a controlled clock.
+
 ### Mainnet range-cap texts and an RPC endpoint probe (#478, MN2)
 
 - The `eth_getLogs` range-error matchers recognise the cap texts measured on public mainnet
@@ -63,6 +69,13 @@ No contract source and no deployed bytecode changes.
   keyless endpoints, one 13 minute window with 3 Tor exits per endpoint. Through Tor one endpoint
   served everything a client reads.
 
+### Durable spent-state snapshots (#502)
+
+Both node runtimes sync the snapshot file before replacement and sync the parent directory
+afterward on Unix. The Rust node writes on a blocking worker and releases the admission lock
+before disk I/O. Operators can follow the [recovery procedure](docs/INCIDENT.md#recovering-an-unreadable-spent-snapshot)
+when the node rejects a snapshot at startup.
+
 ### Dependencies: GHSA-w7p6-25gg-jppr, GHSA-rx28-c24h-x234
 
 - `ws` override 8.23.1 -> 8.23.2, the override and its one lock entry only. Clears
@@ -76,6 +89,12 @@ No contract source and no deployed bytecode changes.
 - On 2026-12-11 neither advisory was in the GitHub Advisory Database yet, so
   `npm audit --omit=dev --audit-level=high` was clean on 8.23.1 too. The bump lands before they are
   ingested, when the required supply-chain audit would otherwise turn red again.
+
+### Rust CI requires Foundry for the node and member lifecycle tests (#511)
+
+The Rust workspace job fails if the node on-chain test or the register, exit and withdraw
+script cannot run its Foundry tools. Set `SHADENET_REQUIRE_FOUNDRY=1` locally for the same
+check. Local runs with the flag unset print a skip when a prerequisite is missing.
 
 ### Node: canonical RLN signals and fail-closed spent snapshots (#444)
 
@@ -218,6 +237,11 @@ Sepolia; it takes the chain from the network and holds it to one allowlist.
 - The Foundry job runs both gateway selftests against local contracts. Set
   `SHADENET_REQUIRE_FOUNDRY=1` locally to fail instead of skipping unavailable prerequisites.
 
+### Incident response for the immutable staking set
+
+The [operator playbook](docs/INCIDENT.md#9-immutable-staking-contract-incident) covers
+containment, member exits and announcing a replacement contract.
+
 ### Registration: the Anvil key needs chain id 31337, and the chain is checked everywhere (#478, MN1)
 
 - The public Anvil development key was selected for any loopback RPC. A mainnet or Sepolia node of
@@ -262,6 +286,11 @@ Sepolia; it takes the chain from the network and holds it to one allowlist.
   `ark-circom` and `ark-groth16` under `shadenet-rln`.
 - No new ignores. All four kept `cargo deny --locked check` and `cargo audit` red repo-wide (seen
   2026-12-10); both pass again.
+
+### Keep automatic Anvil registrations on the local development chain
+
+Rust `register-member` retains chain ID 31337 as a signing requirement whenever it selects the
+automatic Anvil key. A conflicting configured chain stops registration before key selection.
 
 ### The Rust node binds to the chain its record names (#478 MN1)
 
@@ -332,6 +361,11 @@ Sepolia; it takes the chain from the network and holds it to one allowlist.
   hid that line, and the run read as if they had passed.
 - The exit code does not change: a SKIP is still green. The parser is `scripts/suite-skips.mjs`,
   with a selftest that also checks every SKIP message the repo's suites print today.
+
+### Proxy budget queue integration test (#478)
+
+The concurrency test starts its four-request batch in the first half of an epoch so it can
+observe the two waiting requests before their slots become available.
 
 ### A node at home
 
@@ -524,6 +558,12 @@ Sepolia; it takes the chain from the network and holds it to one allowlist.
   tree, the identity math and `verify`, with no witness calculator or wasmer, which is what a
   node links.
 - Known JavaScript node behaviours the port will not copy are listed in the ADR.
+
+### Public Sepolia staking guide (#478 MN0)
+
+The guide and the client's identity diagnostic now point members to local identity setup and
+explain which public value to share with a sponsor. Registration, admission, exit and withdrawal
+examples use `shadenet`.
 
 ### Get access page: the terminal path is the keyless command
 
