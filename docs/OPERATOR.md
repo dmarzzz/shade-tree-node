@@ -842,6 +842,110 @@ Since that night the gateway does three things on its own (`packages/node/lib/ro
 If you see the error anyway: check `SHADE_TREE_RPC_URL` is the RPC you think, lower `SHADE_TREE_LOGS_CHUNK`
 (some providers cap at 2k), or pin the start blocks. Your own node has no such cap.
 
+### Public mainnet endpoints, measured 2026-12-11
+
+Before the set moves to mainnet (#478, milestone MN2) the question is which keyless public
+endpoints a client can read it from, directly and through Tor. This is one measurement, kept here
+with its date so that it is not mistaken for a standing fact.
+
+**What was run.** 26 keyless public mainnet endpoints, each asked for what a client reads:
+`eth_chainId`, the finalized block, `eth_getLogs` over 1,000 blocks near the head and one year
+back (2,628,000 blocks), one 10,000 block page near the head (the client's first page size),
+`eth_getProof` at finalized and `eth_call` at finalized. Each endpoint got 3 tries through Tor,
+each on a new circuit, and 1 try directly.
+
+**How far it reaches.** One window of 13 minutes (12:22 to 12:35 EST on 2026-12-11), 3 exits per
+endpoint (72 distinct exit addresses over 78 tries), from one machine, with the system `tor`
+0.4.9.9 and `curl`, not the client's embedded Tor. Head block 26608436. Mainnet has no ShadeNet
+set yet, so the read was a stand-in: WETH Deposit logs filtered by topic (207, 1,172 and 5,725 logs
+expected for the three pages), WETH storage slot 3 and `totalSupply()`. A Tor exit block is per
+exit address and changes, a free tier's quota depends on what else that exit sent, and a public
+pool answers from a different backend each time. Measure again before a record names any of
+these, and on a schedule after.
+
+| Endpoint | Over Tor | chain id | finalized block | logs 1k near head | logs 1k year old | logs 10k near head (1 try) | proof at finalized (short key + padded key) | eth_call at finalized | Tor median latency | Direct, 1 try | Cap or error text |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `rpc.mevblocker.io` | ok, all calls | 3/3 | 3/3 | 3/3 | 3/3 | ok | 3/3 + 3/3 | 3/3 | 0.9 s small, 1.5 s head logs, 5.2 s old logs, 5.4 s 10k | all ok (0.2 s small, 2.8 s old logs) | range 49999 exceeds limit of 10000; query returned more than 10000 results |
+| `ethereum-rpc.publicnode.com` | ok for recent reads; archive refused | 3/3 | 3/3 | 3/3 | 0/3 refused | refused | 2/3 + 3/3 | 3/3 | 1.0 s small, 1.8 s head logs | same; proof 0/2 (proof window) | HTTP 403 Archive requests require a personal token; logs served to head-7000, refused at head-10000 |
+| `rpc.flashbots.net` | partial; eth_call refused | 3/3 | 3/3 | 3/3 | 3/3 (later 0/1 at 2,000 blocks: pruned) | range cap | 1/3 + 2/3 | 0/3 refused | 1.0 s small, 1.8 s head logs, 3.6 s old logs | old logs refused (pruned history unavailable); eth_call refused | block range greater than 2000 max; rpc method is not whitelisted (HTTP 403); distance to target block exceeds maximum proof window |
+| `eth.drpc.org` | ok but 100 block log cap | 3/3 | 3/3 | 0/3 cap | 0/3 cap | cap | 2/3 + 1/3 (429) | 2/3 (429) | 0.7 s | same cap; rest ok | ranges over 100 blocks are not supported on free plan; You reached Public endpoint rate limit |
+| `eth-mainnet.public.blastapi.io` | ok but 10 block log cap | 1/3 (429 x2) | 3/3 | 0/3 cap | 0/3 cap | cap | 3/3 + 3/3 | 3/3 | 0.9 s | same cap; rest ok | You can make eth_getLogs requests with up to a 10 block range; exceeded its compute units per second capacity |
+| `ethereum-public.nodies.app` | ok but 50 block cap, no proof | 3/3 | 3/3 | 0/3 cap | 0/3 cap | cap | 0/3 refused | 3/3 | 0.8 s | same | Block range too large: maximum allowed is 50 blocks on your current plan; Method not available on this plan: eth_getProof |
+| `cloudflare-eth.com` | degraded, same directly | 3/3 | 0/3 error | 0/3 cap | 0/3 cap | cap | 0/3 error | 0/3 error | 0.8 s | same | -32046 Cannot fulfill request; range too large. Max range: 800 |
+| `1rpc.io/eth` | quota exhausted on most exits | 0/3 | 0/3 | 0/3 | 0/3 | refused | 0/3 + 2/3 | 0/3 | 1.8 s (proof only) | ok except logs cap; finalized block 191 behind others | You've reached the usage limit for your current plan; eth_getLogs is limited to 0 - 50 blocks range |
+| `api.zan.top/eth-mainnet` | logs and eth_call refused | 3/3 | 3/3 | 0/3 refused | 0/3 refused | refused | 2/3 (1 rate limited) + 3/3 | 0/3 refused | 1.1 s | same | Method eth_getLogs / eth_call is not available for unregistered accounts |
+| `eth.meowrpc.com` | logs and eth_call refused | 3/3 | 3/3 | 0/3 refused | 0/3 refused | refused | 2/3 + 3/3 | 0/3 refused | 0.8 s | same, plus 429 on 2 of 7 | The method eth_getLogs / eth_call is not supported |
+| `ethereum-mainnet.gateway.tatum.io` | 403 on 2 of 3 exits; 5 req/min | 1/3 | 1/3 | 0/3 (cap, then 403) | 0/3 (cap, then 403) | rate limited | 0/3 + 0/3 (broken) | 0/3 | 0.8 s | same cap and 429 | Requested range is over limit of 100; limit of 5 requests per minute; witness root does not match header root |
+| `mainnet.gateway.tenderly.co` | blocked, HTTP 403 | 0/3 | 0/3 | 0/3 | 0/3 | blocked | 0/3 | 0/3 | n/a | all ok incl. year-old and 10k logs (5.2 s); proof ok with padded key only | 403 Forbidden HTML page on every Tor call |
+| `eth.api.pocket.network` | blocked, HTTP 403 | 0/3 | 0/3 | 0/3 | 0/3 | blocked | 0/3 | 0/3 | n/a | all ok except proof (proof window) | 403 Request forbidden by administrative rules |
+| `rpc.mainnet.ethpandaops.io` | 403 both ways | 0/3 | 0/3 | 0/3 | 0/3 | blocked | 0/3 | 0/3 | n/a | 403 too | HTTP 403 HTML page |
+| `rpc.ankr.com/eth` | key required | 0/3 | 0/3 | 0/3 | 0/3 | refused | 0/3 | 0/3 | n/a | same | Unauthorized: You must authenticate your request with an API key |
+| `eth.api.onfinality.io/public` | rate limited, key asked | 0/3 | 0/3 | 0/3 | 0/3 | rate limited | 0/3 | 0/3 | n/a | same | HTTP 429 Too Many Requests, Please apply an OnFinality API key |
+| `eth.merkle.io` | rate limited | 0/3 | 0/3 | 0/3 | 0/3 | rate limited | 0/3 | 0/3 | n/a | same | HTTP 429 Rate limit exceeded; error code: 1015 |
+| `ethereum.blockpi.network/v1/rpc/public` | key required | 0/3 | 0/3 | 0/3 | 0/3 | refused | 0/3 | 0/3 | n/a | same | HTTP 503 Apikey not found |
+| `eth.llamarpc.com` | down in window | 0/3 | 0/3 | 0/3 | 0/3 | down | 0/3 | 0/3 | n/a | same | HTTP 525 error code: 525 |
+| `endpoints.omniatech.io/v1/eth/mainnet/public` | down in window | 0/3 | 0/3 | 0/3 | 0/3 | down | 0/3 | 0/3 | n/a | same | HTTP 522 error code: 522 |
+| `rpc.eth.gateway.fm` | discontinued | 0/3 | 0/3 | 0/3 | 0/3 | gone | 0/3 | 0/3 | n/a | same | HTTP 402 This endpoint is no longer available |
+| `eth1.lava.build` | discontinued | 0/3 | 0/3 | 0/3 | 0/3 | gone | 0/3 | 0/3 | n/a | same | HTTP 410 This endpoint has been discontinued |
+| `0xrpc.io/eth` | hostname does not resolve | 0/3 | not run | not run | not run | not run | not run | not run | n/a | does not resolve | curl 6 direct; SOCKS5 error 4 over Tor |
+| `rpc.payload.de` | hostname does not resolve | 0/3 | not run | not run | not run | not run | not run | not run | n/a | does not resolve | curl 6 direct; SOCKS5 error 4 over Tor |
+| `ethereum.rpc.subquery.network/public` | hostname does not resolve | 0/3 | not run | not run | not run | not run | not run | not run | n/a | does not resolve | curl 6 direct; SOCKS5 error 4 over Tor |
+| `rpc.therpc.io/ethereum` | hostname does not resolve | 0/3 | not run | not run | not run | not run | not run | not run | n/a | does not resolve | curl 6 direct; SOCKS5 error 4 over Tor |
+
+Counts are successes out of the Tor tries. All hosts are https. The proof column's first figure
+used the short key `0x3` in the main run and its second the 32-byte key the node sends, in a
+follow-up minutes later; an endpoint without a second figure was not retested. The four hostnames
+that did not resolve came from memory of public lists and may be stale, so those providers are
+unmeasured. Three rows were corrected by hand where the one-off script mislabelled a refusal (Ankr
+wants a key, it is not rate limited; merkle's log answer and one ZAN proof answer were rate limits).
+Not measured at all: `eth_sendRawTransaction`, and the two Sepolia endpoints in
+`network/sepolia/deployment.json`.
+
+**What it says.** Through Tor, one endpoint of 26 (`rpc.mevblocker.io`) served everything,
+including year-old logs and the 10,000 block page. `ethereum-rpc.publicnode.com` served recent
+reads only: logs older than about a day need a token. Tenderly and Pocket worked directly and
+answered HTTP 403 to every Tor exit tried. The rest want a key, refuse a method the client needs,
+cap a log page at 10 to 100 blocks (at 7,200 blocks a day that is 72 requests or more per day of
+history), or were down.
+
+**Cap texts and what the client does with them.** A refused log page is halved and retried only
+when two things hold. The range matcher has to know the text: `range_error` in
+`crates/shadenet-rln/src/replay.rs` and `isLogRangeError` in
+`packages/node/lib/root-provider.mjs`, both tested against `testdata/log-range-errors.json`. Five
+texts from this table were missing from the Rust matcher and four of them from the JS one until
+this measurement: dRPC `ranges over 100 blocks are not supported on free plan`, 1RPC
+`limited to 0 - 50 blocks range`, Tatum `Requested range is over limit of 100`, MEV Blocker
+`exceeds limit of 10000` and `query returned more than 10000 results`. And the answer has to be
+HTTP 2xx: the Rust client, the Rust node and the JS provider all drop the body of any other status
+and report only `HTTP 400`, so the caps that dRPC, Blast API and Flashbots send with HTTP 400 still
+fail the endpoint, whatever the matcher knows.
+Recognising a small cap is not free either: a 100 block cap halves a 10,000 block page down to 78
+blocks, and the Rust client replays from the deploy block on every refresh.
+
+**Measure again.** `scripts/rpc-endpoint-probe.mjs` is the maintained form of the one-off script
+behind this table. It asks the same questions, plus the 10,000 block page far back, sends only the
+32-byte slot key, and prints the same kind of table with each cap text and whether the client would
+act on it:
+
+```bash
+# directly (the endpoints see this machine's address)
+node scripts/rpc-endpoint-probe.mjs --expect-chain-id 1 https://rpc.mevblocker.io https://ethereum-rpc.publicnode.com
+
+# through Tor, three circuits per endpoint, counting the exits
+node scripts/rpc-endpoint-probe.mjs --socks 127.0.0.1:9050 --exit-ip-url https://check.torproject.org/api/ip \
+  --expect-chain-id 1 --endpoints endpoints.txt --out rows.jsonl
+
+# a deployed set: its address, and how far behind the head its deploy block is
+node scripts/rpc-endpoint-probe.mjs --address 0xYourSet --back 150000 --endpoints endpoints.txt
+```
+
+The header of the script lists every option. Give a keyed URL a label (`mine=https://...`) so that
+only the label is printed: without one the script hides only what looks like a key (a path segment
+of 20 or more characters, and the query string). "Recognised" in its table is the JS matcher's
+answer, and the Rust matcher is only known to agree on the texts in
+`testdata/log-range-errors.json`, so add a cap text that is not in that file yet, whichever way it
+is marked. The table above was produced by the one-off script, not by this one.
+
 ### Anchor the admission root to the sync committee (optional, T-DEV-9b)
 
 By default an on-chain gateway (`SHADE_TREE_GROUP_CONTRACT` set) trusts its RPC for the admission

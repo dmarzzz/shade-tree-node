@@ -7,7 +7,7 @@
 //   node packages/node/lib/root-provider.selftest.mjs
 
 import http from "node:http";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { reconstructRoot, reconstructGroup, parseContractList, configuredContracts, CompositeRootProvider, fetchMemberLogs, fromBlockFor, isLogRangeError, loadGroupFromContract, NodeRootProvider, LightClientRootProvider, _internals } from "./root-provider.mjs";
@@ -333,19 +333,35 @@ async function pagedLogs() {
     ok(err && isLogRangeError(err) && rpc2.seen.length <= 5, `halving stops at the floor (${_internals.LOGS_CHUNK_FLOOR}) and the range error surfaces (${rpc2.seen.length} tries)`);
     rpc2.close();
   }
-  // g. the matcher against the real provider strings (see the table in root-provider.mjs).
+  // g. the matcher against the real provider strings. The texts live in testdata/log-range-errors.json,
+  //    which the Rust twin's test (range_error, crates/shadenet-rln/src/replay.rs) reads too, so the
+  //    two lists cannot drift on a listed text. Each text is checked bare and the way it arrives
+  //    here: inside jsonRpcCall's "<method>: <message>" error.
   {
-    const yes = [
-      "eth_getLogs: exceed maximum block range: 50000",
-      "Log response size exceeded. You can make eth_getLogs requests with up to a 2K block range and no limit on the response size, or you can request any block range with a cap of 10K logs in the response.",
-      "query returned more than 10000 results. Try with this block range [0x1, 0x2710]",
-      "eth_getLogs and eth_newFilter are limited to a 10,000 blocks range",
-      "block range is too wide", "block range too large", "query exceeds max results 10000", "query timeout exceeded",
-      "the response size should not greater than 20000000 bytes", "Block range limit exceeded", "limit exceeded",
+    const vectors = JSON.parse(readFileSync(new URL("../../../testdata/log-range-errors.json", import.meta.url), "utf8"));
+    const texts = (list) => (Array.isArray(vectors[list]) ? vectors[list] : []).map((entry) => entry && entry.text);
+    const yes = texts("rangeCap"), broad = texts("broadByDesign"), no = texts("notRangeCap");
+    // An emptied or renamed list must fail here, not pass with nothing checked.
+    ok(yes.length >= 20 && broad.length >= 1 && no.length >= 25 && [...yes, ...broad, ...no].every((t) => typeof t === "string" && t.length > 0),
+      `the shared vector lists ${yes.length} cap texts, ${broad.length} broad-by-design, ${no.length} negatives, each with a text`);
+    const seen = (t) => [t, new Error(t), new Error(`eth_getLogs: ${t}`)];
+    const missed = [...yes, ...broad].filter((t) => !seen(t).every((e) => isLogRangeError(e)));
+    ok(missed.length === 0, `every listed range/size cap message matches${missed.length ? ` (missed: ${JSON.stringify(missed)})` : ""}`);
+    const taken = no.filter((t) => seen(t).some((e) => isLogRangeError(e)));
+    ok(taken.length === 0, `unrelated RPC errors and near misses do not match${taken.length ? ` (taken: ${JSON.stringify(taken)})` : ""}`);
+    // The five mainnet texts the list was extended for (2026-12-11), spelled out so that dropping
+    // one from the file is caught as well.
+    const mainnet = [
+      "ranges over 100 blocks are not supported on free plan",
+      "eth_getLogs is limited to 0 - 50 blocks range",
+      "Requested range is over limit of 100",
+      "range 49999 exceeds limit of 10000",
+      "query returned more than 10000 results",
     ];
-    const no = ["fetch failed", "invalid argument 0: json: cannot unmarshal", "execution reverted", "unknown block", "rate limited"];
-    ok(yes.every((m) => isLogRangeError(new Error(m))), "every known range/size cap message matches");
-    ok(no.every((m) => !isLogRangeError(new Error(m))), "unrelated RPC errors do not match");
+    ok(mainnet.every((t) => yes.includes(t) && isLogRangeError(new Error(t))), "the five mainnet cap texts measured 2026-12-11 are listed and match");
+    // A limit phrase counts only when the range is what is limited; nothing is not a cap.
+    ok(!isLogRangeError("exceeds limit of 5") && !isLogRangeError("is over limit of 5") && !isLogRangeError("range") && !isLogRangeError("") && !isLogRangeError(null) && !isLogRangeError(undefined),
+      "a bare limit phrase, the bare word range, and an empty or missing error are not caps");
   }
   // h. NodeRootProvider end to end over the capped RPC: same root as the oracle, then INCREMENTAL
   //    (finalized): an unchanged head is no eth_getLogs at all; a moved head fetches only the new
