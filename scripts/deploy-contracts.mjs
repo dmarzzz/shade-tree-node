@@ -42,7 +42,9 @@
 //                            the public endpoints written into the record. On Sepolia the
 //                            default is the deploy RPC; on any other chain a real deploy must pass
 //                            it. The deploy RPC may be your own node or carry a key; the record is
-//                            public and takes credential-free https URLs only.
+//                            public and takes credential-free https URLs only. Every endpoint
+//                            named is asked for its chain id before anything is sent, and the
+//                            deployed set is read back through each before the record is written.
 //   --record-template <file> the record to build on, for a network with no deployment.json yet
 //   --gateway-registry <0x>  GatewayRegistry to record (reused, never redeployed)
 //                            (default: the template's elder.gatewayRegistry). It must have code
@@ -75,6 +77,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { JsonRpcProvider, Wallet, getAddress } from "ethers";
 import { validateDeploymentRecord as validateClientRecord } from "../packages/node/lib/network-record.mjs";
+import { jsonRpcCall, rpcOrigin } from "../packages/node/lib/rpc-safety.mjs";
 import {
   forgeLibraryArgs, isRehearsalChain, libraryAddressProblems, libraryAddressesFor, manifestText, parseChainId,
   stakeProfileAllowsChain, stakeProfileChains, withLibraryAddresses,
@@ -387,6 +390,72 @@ export function draftRecordErrors(template, econ, { chainId, recordRpcUrls, gate
   return recordShapeErrors(withEconomicsFlags(buildRecord(template, { staked, gatewayRegistry, commit: "1".repeat(40), version: "0.0.0" }), econ));
 }
 
+// ---- the record's endpoints -----------------------------------------------------------------
+
+// How a record endpoint is named in a message: its place in the list and its origin, which is
+// how packages/node/lib/rpc-safety.mjs names an RPC in an error (rpcOrigin). A path or a query
+// can hold a provider key, so neither is printed, only that there was one (the same mark
+// packages/node/lib/log.mjs leaves). The record is meant to be public, but a refusal is exactly
+// the case where the wrong URL was passed.
+export function recordEndpointName(url, index) {
+  let rest = "";
+  try { const u = new URL(url); if (u.pathname !== "/" || u.search || u.hash) rest = "/[redacted]"; } catch { /* rpcOrigin names what does not parse */ }
+  return `record endpoint ${index + 1} (${rpcOrigin(url)}${rest})`;
+}
+// An error text that may quote the endpoint, with the endpoint's URL replaced by its name.
+function withoutEndpointUrl(text, url, name) {
+  const spellings = [url];
+  try { spellings.push(new URL(url).href); } catch { /* only the spelling that was passed */ }
+  return spellings.reduce((out, spelling) => out.split(spelling).join(name), String(text));
+}
+
+// Asked before anything is sent. The chain id check and the read-back used to go through the
+// deploy RPC only, and off Sepolia the record no longer carries that RPC: a typo or another
+// chain's URL in --record-rpc-url would have been written into the record every client reads.
+// Each endpoint must answer eth_chainId with the network's chain. One that does not answer is a
+// refusal too: the record would point every reader at it. Every endpoint is asked, so one run
+// lists every problem. jsonRpcCall bounds each request (SHADE_TREE_RPC_TIMEOUT_MS, 15 s).
+export async function recordEndpointProblems(recordRpcUrls, chainId, { rpcCall = jsonRpcCall } = {}) {
+  const problems = [];
+  for (const [index, url] of recordRpcUrls.entries()) {
+    const name = recordEndpointName(url, index);
+    let answer;
+    try { answer = await rpcCall(url, "eth_chainId", []); } catch (error) {
+      problems.push(`${name} did not answer eth_chainId: ${withoutEndpointUrl(error?.message || error, url, name).replace(/^eth_chainId: /, "")}`);
+      continue;
+    }
+    if (typeof answer !== "string" || !/^0x[0-9a-fA-F]+$/.test(answer)) problems.push(`${name} answered eth_chainId with something that is not a chain id`);
+    else if (BigInt(answer) !== BigInt(chainId)) problems.push(`${name} reports chain id ${BigInt(answer)}; this network is on chain ${chainId}`);
+  }
+  return problems;
+}
+
+// After the deploy and before the record is written: the deployed set read back through the
+// record's own endpoints, the way deploy/v4/preflight.mjs later reads every endpoint of a record.
+// The first carries the full history check; a fallback (ADR 0012) is checked for current state
+// only, since a pooled fallback may have pruned the deploy history. A second provider can be a
+// few seconds behind the deploy RPC on a creation that was just mined, so a failing read is
+// repeated a bounded number of times, and after that it is the answer. `alreadyReadThrough` is
+// the deploy RPC when the record carries it: that endpoint has just passed the same read.
+export const RECORD_READ_BACK = Object.freeze({ attempts: 6, delayMs: 3000 });
+export async function recordEndpointReadBack(record, recordRpcUrls, {
+  bytecodeManifest, alreadyReadThrough = null, validate = validatePublicStakeOnchain,
+  attempts = RECORD_READ_BACK.attempts, delayMs = RECORD_READ_BACK.delayMs, sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+} = {}) {
+  const problems = [];
+  for (const [index, url] of recordRpcUrls.entries()) {
+    if (url === alreadyReadThrough) continue;
+    const name = recordEndpointName(url, index);
+    let result = null;
+    for (let attempt = 0; attempt < attempts && !result?.ok; attempt++) {
+      if (attempt) await sleep(delayMs);
+      result = await validate(record, { rpcUrl: url, bytecodeManifest, history: index === 0 });
+    }
+    if (!result?.ok) problems.push(`${name}: ${withoutEndpointUrl((result?.errors || []).map((e) => `${e.field}: ${e.problem}`).join("; ") || "no read was made", url, name)}`);
+  }
+  return problems;
+}
+
 // ---- chain helpers --------------------------------------------------------------------------
 
 async function rpc(url, method, params = []) {
@@ -588,6 +657,12 @@ async function main() {
   const url = fork ? fork.url : rpcUrls[0];
   try {
     await requireChain(url, chainId);
+    // The endpoints the record will carry, asked now: nothing has been sent yet. On a fork they
+    // are asked as well (by default they are the fork's source), so a rehearsal refuses what
+    // the real run would refuse.
+    const endpointProblems = await recordEndpointProblems(recordRpcUrls, chainId);
+    if (endpointProblems.length) fail(`the record this deploy would write names an RPC endpoint that cannot serve it, so nothing was sent:\n  ${endpointProblems.join("\n  ")}\n  ${opts.recordRpcUrls ? "--record-rpc-url names the endpoints the record carries: every one must answer on this network's chain." : "The record carries the deploy RPC unless --record-rpc-url names the public endpoints."}`);
+    console.log(`  the record's ${recordRpcUrls.length === 1 ? "endpoint answers" : `${recordRpcUrls.length} endpoints answer`} with chain id ${chainId}`);
     // The registry is reused, never deployed here, and the record will point every Elder at it:
     // an address with no code on this chain (another chain's registry, a typo) is refused now.
     const registryCode = await rpc(url, "eth_getCode", [gatewayRegistry, "latest"]);
@@ -655,13 +730,19 @@ async function main() {
       if (onchain.ok || fork || attempt >= 5) break;
       await new Promise((resolve) => setTimeout(resolve, 6000));
     }
-    if (!onchain.ok) {
-      // run-latest.json is replaced by the next forge run (a --fork rehearsal included); name the stamped copy.
-      const stampedPath = join(dirname(broadcastFile), `run-${run.timestamp}.json`);
-      const stamped = !opts.fromBroadcast && existsSync(stampedPath) ? stampedPath : broadcastFile;
-      fail(`read-back failed: ${JSON.stringify(onchain.errors)}${fork ? "" : `\n  The creations are on chain and no record was written. Do not deploy again: rerun with --from-broadcast ${relative(ROOT, stamped)} in place of --broadcast.`}`);
-    }
+    // run-latest.json is replaced by the next forge run (a --fork rehearsal included); name the stamped copy.
+    const stampedPath = join(dirname(broadcastFile), `run-${run.timestamp}.json`);
+    const stamped = !opts.fromBroadcast && existsSync(stampedPath) ? stampedPath : broadcastFile;
+    const recover = (extra = "") => (fork ? "" : `\n  The creations are on chain and no record was written. Do not deploy again: rerun with --from-broadcast ${relative(ROOT, stamped)} in place of --broadcast${extra}.`);
+    if (!onchain.ok) fail(`read-back failed: ${JSON.stringify(onchain.errors)}${recover()}`);
     console.log(`  read back OK: ${staked.contract} (block ${staked.deployBlock}), bytecode matches the pinned manifest`);
+    // The same read through every endpoint the record names, before the record exists. A fork's
+    // creations are on the fork only and a fork writes no record, so there is nothing to ask.
+    if (!fork) {
+      const disagree = await recordEndpointReadBack(record, recordRpcUrls, { bytecodeManifest: manifest, alreadyReadThrough: url });
+      if (disagree.length) fail(`read-back through the record's own endpoints failed:\n  ${disagree.join("\n  ")}${recover(`, with --record-rpc-url naming endpoints that serve this deploy on chain ${chainId}`)}`);
+      console.log(`  read back OK through the record's ${recordRpcUrls.length === 1 ? "endpoint" : `${recordRpcUrls.length} endpoints`}`);
+    }
 
     const creations = run.transactions.filter((tx) => tx.transactionType === "CREATE");
     const audit = {

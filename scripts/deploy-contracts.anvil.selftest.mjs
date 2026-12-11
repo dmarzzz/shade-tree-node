@@ -15,12 +15,23 @@
 //   a pinned library address with other code, or none -> refused before anything is sent
 //   a GatewayRegistry address with no code     -> refused
 //   the deploy RPC as the record's RPC         -> refused before anything is sent
-//   --broadcast                                -> four contracts, read back, record written with
-//                                                 chainId 1, both validators and the on-chain
-//                                                 preflight pass
+//   a record endpoint on another chain, or one that does not answer
+//                                              -> refused before anything is sent, named without
+//                                                 its path
+//   --broadcast                                -> four contracts, read back through the deploy
+//                                                 RPC and the record's endpoint, record written
+//                                                 with chainId 1, both validators and the
+//                                                 on-chain preflight pass
 //   --from-broadcast                           -> the same record again from forge's chain-1 file
+//   a record endpoint on chain 1 that does not hold the deploy
+//                                              -> refused, the record is not rewritten
 // The build goes to the temp dir (FOUNDRY_OUT, FOUNDRY_CACHE_PATH, FOUNDRY_BROADCAST), so this
 // suite does not share out/ or broadcast/ with another forge run.
+//
+// The record takes public https endpoints only, and the script now asks each one, so the CLI
+// child is started with a preload (--import) that replaces fetch: a record endpoint's URL is
+// sent to the local chain the test routes it to, loopback goes through, and anything else fails
+// at once. Nothing leaves the machine, and the script itself has no test switch.
 //
 //   node scripts/deploy-contracts.anvil.selftest.mjs
 
@@ -29,7 +40,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, write
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Wallet } from "ethers";
 import { validateDeploymentRecord as validateClientRecord } from "../packages/node/lib/network-record.mjs";
 import { libraryAddressesFor } from "../packages/node/lib/stake-profiles.mjs";
@@ -43,6 +54,21 @@ const ANVIL_KEY_1 = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6
 const REGISTRY = "0x00000000000000000000000000000000000a11ce"; // given code below: stands in for a deployed GatewayRegistry
 const NO_CODE = "0x00000000000000000000000000000000000b0b00";
 const RECORD_RPC = "https://rpc.example.test";
+const SEPOLIA_RPC = "https://sepolia.example.test";                                  // routed to a chain 11155111 Anvil
+const KEY_IN_PATH = "SELFTESTKEY0123456789abcdef";
+const DEAD_RPC = `https://dead.example.test/v2/${KEY_IN_PATH}?apikey=${KEY_IN_PATH}`; // routed to a closed port
+const EMPTY_RPC = "https://empty.example.test";                                      // routed to a chain 1 Anvil with nothing on it
+// The preload for the CLI child (see the header). Routes come from the environment as JSON.
+const FETCH_ROUTES = `
+const routes = JSON.parse(process.env.SHADENET_SELFTEST_RPC_ROUTES || "{}");
+const direct = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  const target = String(input);
+  if (Object.hasOwn(routes, target)) return direct(routes[target], init);
+  if (new URL(target).hostname === "127.0.0.1") return direct(input, init);
+  return Promise.reject(new TypeError("this selftest has no route to " + new URL(target).host));
+};
+`;
 
 let failures = 0;
 const ok = (cond, msg) => { if (cond) console.log(`  ok   ${msg}`); else { console.log(`  FAIL ${msg}`); failures++; } };
@@ -89,18 +115,30 @@ async function main() {
   writeFileSync(templatePath, JSON.stringify(template("mainnet")));
   writeFileSync(join(networkRoot, "sepolia-copy/deployment.json"), JSON.stringify(template("sepolia-copy")));
 
-  const port = await freePort();
-  const url = `http://127.0.0.1:${port}`;
-  const anvil = spawn("anvil", ["--chain-id", "1", "--port", String(port), "--silent"], { stdio: "ignore" });
+  const chains = [];
+  const startChain = async (chainId) => {
+    const port = await freePort();
+    chains.push(spawn("anvil", ["--chain-id", String(chainId), "--port", String(port), "--silent"], { stdio: "ignore" }));
+    return `http://127.0.0.1:${port}`;
+  };
+  const url = await startChain(1);
+  // Two chains that only ever answer reads, for the record's endpoints: one on the other allowed
+  // chain, one on chain 1 that this deploy never reaches. And a port nothing listens on.
+  const sepoliaUrl = await startChain(11155111);
+  const emptyUrl = await startChain(1);
+  const deadUrl = `http://127.0.0.1:${await freePort()}`;
+  const preloadPath = join(work, "fetch-routes.mjs");
+  writeFileSync(preloadPath, FETCH_ROUTES);
   const env = {
     ...process.env,
     FOUNDRY_OUT: join(work, "out"), FOUNDRY_CACHE_PATH: join(work, "cache"), FOUNDRY_BROADCAST: join(work, "broadcast"),
     SHADE_TREE_DEPLOYER_KEY: ANVIL_KEY_0,
+    SHADENET_SELFTEST_RPC_ROUTES: JSON.stringify({ [RECORD_RPC]: url, [SEPOLIA_RPC]: sepoliaUrl, [EMPTY_RPC]: emptyUrl, [DEAD_RPC]: deadUrl }),
   };
   delete env.SHADE_TREE_RPC_URL;
   delete env.ETHERSCAN_API_KEY;
   const deploy = (args, extraEnv = {}) => {
-    const r = spawnSync(process.execPath, [join(ROOT, "scripts/deploy-contracts.mjs"), "--network-root", networkRoot, "--bytecode-manifest", manifestPath, ...args], { cwd: ROOT, encoding: "utf8", env: { ...env, ...extraEnv }, timeout: 900_000 });
+    const r = spawnSync(process.execPath, ["--import", pathToFileURL(preloadPath).href, join(ROOT, "scripts/deploy-contracts.mjs"), "--network-root", networkRoot, "--bytecode-manifest", manifestPath, ...args], { cwd: ROOT, encoding: "utf8", env: { ...env, ...extraEnv }, timeout: 900_000 });
     return { status: r.status, out: `${r.stdout || ""}${r.stderr || ""}` };
   };
   const block = async () => Number(BigInt(await rpc(url, "eth_blockNumber")));
@@ -108,13 +146,15 @@ async function main() {
     const before = await block();
     const r = deploy(args, extraEnv);
     ok(r.status === 1 && pattern.test(r.out) && (await block()) === before, `${name} (${r.out.trim().split("\n").pop().slice(0, 110)})`);
+    return r.out;
   };
 
   try {
     let up = false;
-    for (let i = 0; i < 150 && !up; i++) { try { await rpc(url, "eth_chainId"); up = true; } catch { await new Promise((r) => setTimeout(r, 100)); } }
+    for (let i = 0; i < 150 && !up; i++) { try { await rpc(url, "eth_chainId"); await rpc(sepoliaUrl, "eth_chainId"); await rpc(emptyUrl, "eth_chainId"); up = true; } catch { await new Promise((r) => setTimeout(r, 100)); } }
     if (!up) { ok(false, "anvil did not come up"); return; }
     ok(BigInt(await rpc(url, "eth_chainId")) === 1n, "the chain reports chain id 1");
+    ok(BigInt(await rpc(sepoliaUrl, "eth_chainId")) === 11155111n && BigInt(await rpc(emptyUrl, "eth_chainId")) === 1n, "the two stand-in record endpoints report 11155111 and 1");
     await rpc(url, "anvil_setCode", [REGISTRY, "0x00"]);
     const mainnet = ["--network", "mainnet", "--rpc-url", url];
     const full = [...mainnet, "--broadcast", "--record-template", templatePath, "--record-rpc-url", RECORD_RPC];
@@ -128,7 +168,7 @@ async function main() {
     writeFileSync(join(networkRoot, "mainnet/economics.json"), JSON.stringify({ ...JSON.parse(committedEconomics), status: "final", decisionRef: "selftest: final for a throwaway chain" }));
     await refused("no RPC named: chain id 1 has no public default", /has no default RPC/, ["--network", "mainnet", "--broadcast", "--record-template", templatePath, "--record-rpc-url", RECORD_RPC]);
     await refused("--chain-id that contradicts the economics file", /contradicts/, [...full, "--chain-id", "11155111"]);
-    await refused("a Sepolia network through this chain id 1 RPC", /reports chain id 1; this network is on chain 11155111/, ["--network", "sepolia-copy", "--rpc-url", url, "--broadcast", "--record-rpc-url", RECORD_RPC]);
+    await refused("a Sepolia network through this chain id 1 RPC", /the RPC reports chain id 1; this network is on chain 11155111/, ["--network", "sepolia-copy", "--rpc-url", url, "--broadcast", "--record-rpc-url", RECORD_RPC]);
     await refused("the four contracts while no Poseidon libraries are pinned for chain 1", /pins no Poseidon libraries for chain 1[\s\S]*--deploy-libraries/, full);
     const poor = new Wallet(ANVIL_KEY_1).address;
     // Enough for the four contracts at this chain's gas price with headroom, not for all six.
@@ -166,13 +206,22 @@ async function main() {
     await refused("a GatewayRegistry address with no code on this chain", /has no code on chain 1/, [...full, "--gateway-registry", NO_CODE]);
     await refused("no --record-rpc-url: the deploy RPC is not assumed to be public", /--record-rpc-url is required on chain 1/, [...mainnet, "--broadcast", "--record-template", templatePath]);
     await refused("the deploy RPC named as the record's RPC is caught before the broadcast", /nothing was sent[\s\S]*rpcUrl/, [...mainnet, "--broadcast", "--record-template", templatePath, "--record-rpc-url", url]);
+    // The record's endpoints are asked before the spend: until then only the deploy RPC was, and
+    // these two would have been written into the public record as they are.
+    const withRecordRpc = (list) => [...mainnet, "--broadcast", "--record-template", templatePath, "--record-rpc-url", list];
+    await refused("a record endpoint on another chain, as a fallback", /nothing was sent[\s\S]*record endpoint 2 \(https:\/\/sepolia\.example\.test\) reports chain id 11155111; this network is on chain 1/, withRecordRpc(`${RECORD_RPC},${SEPOLIA_RPC}`));
+    await refused("a record endpoint on another chain, alone", /nothing was sent[\s\S]*record endpoint 1 \(https:\/\/sepolia\.example\.test\) reports chain id 11155111/, withRecordRpc(SEPOLIA_RPC));
+    const dead = await refused("a record endpoint that does not answer", /nothing was sent[\s\S]*record endpoint 2 \(https:\/\/dead\.example\.test\/\[redacted\]\) did not answer eth_chainId/, withRecordRpc(`${RECORD_RPC},${DEAD_RPC}`));
+    ok(!dead.includes(KEY_IN_PATH) && !/apikey|\/v2\//.test(dead), "the refusal prints that endpoint's origin and neither its path nor its query");
+    await refused("a record endpoint this machine cannot reach at all", /nothing was sent[\s\S]*record endpoint 1 \(https:\/\/unrouted\.example\.test\) did not answer eth_chainId/, withRecordRpc("https://unrouted.example.test"));
     await refused("no record template: nothing is seeded from the Sepolia record", /has no record to build on/, [...mainnet, "--broadcast", "--record-rpc-url", RECORD_RPC]);
     await refused("a template written for another network", /network must be "mainnet"/, [...mainnet, "--broadcast", "--record-rpc-url", RECORD_RPC, "--record-template", join(networkRoot, "sepolia-copy/deployment.json")]);
 
     const sent = deploy(full);
     ok(sent.status === 0, `--broadcast succeeds${sent.status === 0 ? "" : `\n${sent.out}`}`);
     if (sent.status !== 0) return;
-    ok(/on chain 1\b/.test(sent.out) && /read back OK/.test(sent.out) && !/[Ss]epolia/.test(sent.out), "the run names chain 1, reads every value back, and never mentions Sepolia");
+    ok(/on chain 1\b/.test(sent.out) && /read back OK: 0x/.test(sent.out) && !/[Ss]epolia/.test(sent.out), "the run names chain 1, reads every value back, and never mentions Sepolia");
+    ok(/the record's endpoint answers with chain id 1/.test(sent.out) && /read back OK through the record's endpoint/.test(sent.out) && sent.out.indexOf("read back OK through the record's endpoint") < sent.out.indexOf("wrote "), "the record's own endpoint was asked for its chain and read through before the record was written");
     const record = JSON.parse(readFileSync(join(networkRoot, "mainnet/deployment.json"), "utf8"));
     const staked = record.admission.roots.staked;
     ok(record.network === "mainnet" && staked.chainId === 1 && staked.profile === "public-stake-v1" && staked.rpcUrl === RECORD_RPC && staked.rpcUrls.join() === RECORD_RPC, "the record is mainnet's: chain id 1 and the named public endpoint, not the deploy RPC");
@@ -196,13 +245,19 @@ async function main() {
     const recorded = deploy([...mainnet, "--from-broadcast", runFile, "--record-rpc-url", RECORD_RPC]);
     const again = recorded.status === 0 ? JSON.parse(readFileSync(join(networkRoot, "mainnet/deployment.json"), "utf8")) : null;
     ok(recorded.status === 0 && JSON.stringify(again.admission.roots.staked) === JSON.stringify(staked), `--from-broadcast rebuilds the same staked root from forge's chain 1 file${recorded.status === 0 ? "" : `\n${recorded.out}`}`);
+    // An endpoint on the right chain that does not hold this deploy (a provider that is not in
+    // sync, a URL for another network with the same chain id): the chain id check passes, the
+    // read-back does not, and the record on disk stays as it was.
+    const recordBytes = readFileSync(join(networkRoot, "mainnet/deployment.json"), "utf8");
+    const stale = await refused("a record endpoint on chain 1 that does not hold the deploy", /read-back through the record's own endpoints failed[\s\S]*record endpoint 2 \(https:\/\/empty\.example\.test\): [\s\S]*no record was written/, [...mainnet, "--from-broadcast", runFile, "--record-rpc-url", `${RECORD_RPC},${EMPTY_RPC}`]);
+    ok(readFileSync(join(networkRoot, "mainnet/deployment.json"), "utf8") === recordBytes && !/record endpoint 1/.test(stale) && !/wrote /.test(stale), "the record was not rewritten, and the endpoint that does hold the deploy is not blamed");
     cpSync(runFile, join(work, "run-sepolia.json"));
     writeFileSync(join(work, "run-sepolia.json"), JSON.stringify({ ...JSON.parse(readFileSync(runFile, "utf8")), chain: 11155111 }));
     await refused("a broadcast file from another chain", /is a chain 11155111 run; this network is on chain 1/, [...mainnet, "--from-broadcast", join(work, "run-sepolia.json"), "--record-rpc-url", RECORD_RPC]);
 
     ok(readFileSync(join(ROOT, "deploy/v4/public-stake-v1-bytecode.json"), "utf8") === committedManifest && spawnSync("git", ["status", "--porcelain", "network", "deploy"], { cwd: ROOT, encoding: "utf8" }).stdout === networkBefore, "nothing under network/ or deploy/ in the repository was written");
   } finally {
-    anvil.kill();
+    for (const chain of chains) chain.kill();
     rmSync(work, { recursive: true, force: true });
   }
 }

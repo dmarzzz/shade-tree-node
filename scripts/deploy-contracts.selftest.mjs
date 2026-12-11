@@ -1,17 +1,20 @@
 // scripts/deploy-contracts.mjs unit checks (fast lane, no chain): economics validation, the
 // network's chain id and RPC, the env handed to DeployRegistry.s.sol, argument parsing, the
-// production gate, the record template and the gas gates. The end-to-end run on a chain id 1
+// production gate, the record template, the questions asked of the record's own endpoints (against
+// stubs and a loopback HTTP server) and the gas gates. The end-to-end run on a chain id 1
 // Anvil is scripts/deploy-contracts.anvil.selftest.mjs; the `--fork` rehearsal needs an RPC of
 // the network's chain and runs by hand or in the staging workflow.
 //
 //   node scripts/deploy-contracts.selftest.mjs
 
 import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  DEPLOY_GAS, GAS_PRICE_HEADROOM, LIBRARY_GAS, buildRecord, deployEnv, deployRpcUrls, deployedFromBroadcast, draftRecordErrors, expectedChainId,
-  gasGate, libraryDeployGas, parseArgs, productionGate, recordRpcUrlsFor, sourcifyVerifyUrl, stakedRoot, templateProblems, validateEconomics,
+  DEPLOY_GAS, GAS_PRICE_HEADROOM, LIBRARY_GAS, RECORD_READ_BACK, buildRecord, deployEnv, deployRpcUrls, deployedFromBroadcast, draftRecordErrors, expectedChainId,
+  gasGate, libraryDeployGas, parseArgs, productionGate, recordEndpointName, recordEndpointProblems, recordEndpointReadBack, recordRpcUrlsFor, sourcifyVerifyUrl,
+  stakedRoot, templateProblems, validateEconomics,
 } from "./deploy-contracts.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -209,6 +212,94 @@ ok(draft(["https://rpc.example.test"], { ...copy(pending), security: { proofArti
 ok(recordRpcUrlsFor({ recordRpcUrls: null, broadcast: true }, SEPOLIA_ID, ["https://deploy.example"]).join() === "https://deploy.example", "on Sepolia the record keeps carrying the deploy RPC by default");
 ok(/--record-rpc-url is required/.test(message(() => recordRpcUrlsFor({ recordRpcUrls: null, broadcast: true }, MAINNET_ID, ["https://provider.example/v2/SECRETKEY"]))) && /--record-rpc-url is required/.test(message(() => recordRpcUrlsFor({ recordRpcUrls: null, fromBroadcast: "run.json" }, MAINNET_ID, ["http://127.0.0.1:8545"]))), "on any other chain a real deploy must name the record's endpoints: a keyed provider URL is never copied into the public record");
 ok(recordRpcUrlsFor({ recordRpcUrls: ["https://public.example"], broadcast: true }, MAINNET_ID, ["http://127.0.0.1:8545"]).join() === "https://public.example" && recordRpcUrlsFor({ recordRpcUrls: null, fork: true }, MAINNET_ID, ["https://fork-source.example"]).join() === "https://fork-source.example", "the named endpoints are used; a fork, which writes no record, drafts with its source");
+
+// ---- the record's endpoints are asked, not only written ----
+// Before this check the chain id and the read-back went through the deploy RPC alone, so a typo
+// or another chain's URL in --record-rpc-url was written into the public record unasked.
+console.log("the record's endpoints:");
+const A = "https://rpc.example.test";
+const B = "https://fallback.example.test";
+const KEYED = "https://provider.example.test/v2/SELFTESTKEY0123456789abcdef?apikey=SELFTESTQUERYSECRET";
+const asked = [];
+const answering = (table) => async (url, method, params) => {
+  asked.push([url, method, JSON.stringify(params)]);
+  const answer = table[url];
+  if (answer instanceof Error) throw answer;
+  return answer;
+};
+asked.length = 0;
+ok((await recordEndpointProblems([A, B], MAINNET_ID, { rpcCall: answering({ [A]: "0x1", [B]: "0x1" }) })).length === 0 && JSON.stringify(asked) === JSON.stringify([[A, "eth_chainId", "[]"], [B, "eth_chainId", "[]"]]), "every endpoint the record would carry is asked eth_chainId, once, and the network's chain passes");
+ok((await recordEndpointProblems([A], SEPOLIA_ID, { rpcCall: answering({ [A]: "0xaa36a7" }) })).length === 0 && (await recordEndpointProblems([A], SEPOLIA_ID, { rpcCall: answering({ [A]: "0xAA36A7" }) })).length === 0, "a Sepolia network's endpoint passes on 0xaa36a7, in either letter case");
+const wrongChain = await recordEndpointProblems([A, B], MAINNET_ID, { rpcCall: answering({ [A]: "0x1", [B]: "0xaa36a7" }) });
+ok(wrongChain.length === 1 && wrongChain[0] === "record endpoint 2 (https://fallback.example.test) reports chain id 11155111; this network is on chain 1", "an endpoint on the other allowed chain is refused and named, a fallback included");
+ok((await recordEndpointProblems([A], SEPOLIA_ID, { rpcCall: answering({ [A]: "0x1" }) })).some((p) => /endpoint 1 .*reports chain id 1; this network is on chain 11155111/.test(p)) && (await recordEndpointProblems([A], MAINNET_ID, { rpcCall: answering({ [A]: "0x7a69" }) })).some((p) => /reports chain id 31337/.test(p)), "the same in the other direction, and for a chain off the allowlist");
+const silent = await recordEndpointProblems([A, B], MAINNET_ID, { rpcCall: answering({ [A]: new Error("eth_chainId: RPC request timed out after 15000ms at https://rpc.example.test"), [B]: new Error("eth_chainId: RPC request failed at https://fallback.example.test: fetch failed") }) });
+ok(silent.length === 2 && /^record endpoint 1 \(https:\/\/rpc\.example\.test\) did not answer eth_chainId: .*timed out/.test(silent[0]) && /^record endpoint 2 \(https:\/\/fallback\.example\.test\) did not answer eth_chainId: .*fetch failed/.test(silent[1]), "an endpoint that does not answer is refused like one that answers wrongly, and every endpoint is reported in one run");
+for (const garbage of [null, undefined, "", "1", 1, "0x", "0xzz", {}, ["0x1"], true]) {
+  ok((await recordEndpointProblems([A], MAINNET_ID, { rpcCall: answering({ [A]: garbage }) })).some((p) => /not a chain id/.test(p)), `an endpoint that answers eth_chainId with ${JSON.stringify(garbage) ?? "undefined"} is refused`);
+}
+ok((await recordEndpointProblems([], MAINNET_ID, { rpcCall: answering({}) })).length === 0, "no endpoint, no question (the caller has already refused an empty list)");
+
+// A refusal names the endpoint without the part of the URL that can hold a key.
+ok(recordEndpointName(A, 0) === "record endpoint 1 (https://rpc.example.test)" && recordEndpointName(`${A}/`, 4) === "record endpoint 5 (https://rpc.example.test)" && recordEndpointName("https://rpc.example.test:8443", 0) === "record endpoint 1 (https://rpc.example.test:8443)", "an endpoint is named by its place in the list and its origin");
+ok(recordEndpointName(KEYED, 1) === "record endpoint 2 (https://provider.example.test/[redacted])" && recordEndpointName("https://rpc.example.test/eth", 0).endsWith("(https://rpc.example.test/[redacted])") && recordEndpointName("https://rpc.example.test?key=abc", 0).endsWith("(https://rpc.example.test/[redacted])") && recordEndpointName("https://rpc.example.test/#abc", 0).endsWith("(https://rpc.example.test/[redacted])"), "a path, a query or a fragment is never printed, only marked");
+ok(recordEndpointName("https://user:hunter2@rpc.example.test/x", 0) === "record endpoint 1 (https://rpc.example.test/[redacted])" && !/hunter2|not a url at all/.test(recordEndpointName("not a url at all", 0)), "credentials and an unparsable argument are not printed either");
+const quoting = [
+  await recordEndpointProblems([A, KEYED], MAINNET_ID, { rpcCall: answering({ [A]: "0x1", [KEYED]: new Error(`request to ${KEYED} failed, reason: connect ECONNREFUSED`) }) }),
+  await recordEndpointProblems([KEYED], MAINNET_ID, { rpcCall: answering({ [KEYED]: new Error(`request to ${new URL(KEYED).href} failed`) }) }),
+  await recordEndpointProblems([KEYED], MAINNET_ID, { rpcCall: answering({ [KEYED]: "0xaa36a7" }) }),
+  await recordEndpointProblems([KEYED], MAINNET_ID, { rpcCall: answering({ [KEYED]: "nonsense" }) }),
+  await recordEndpointReadBack({}, [KEYED], { validate: async () => ({ ok: false, errors: [{ field: "onchain.rpc", problem: `eth_chainId: could not reach ${KEYED}` }] }), attempts: 1 }),
+];
+ok(quoting.every((problems) => problems.length === 1 && problems[0].includes("(https://provider.example.test/[redacted])") && !/SELFTEST|apikey|\/v2/.test(problems[0])), "a keyed URL passed by mistake stays out of every refusal, even when the transport's own error quotes it");
+
+// The default transport, over the wire: a loopback HTTP server stands in for an endpoint.
+const servers = [];
+const serve = (handler) => new Promise((resolve) => {
+  const server = createServer((req, res) => { let body = ""; req.on("data", (chunk) => { body += chunk; }); req.on("end", () => handler(JSON.parse(body), res)); });
+  servers.push(server);
+  server.listen(0, "127.0.0.1", () => resolve(`http://127.0.0.1:${server.address().port}`));
+});
+const reply = (result) => (request, res) => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ jsonrpc: "2.0", id: request.id, result })); };
+const wire = [];
+const onMainnet = await serve((request, res) => { wire.push(request.method); reply("0x1")(request, res); });
+const onSepolia = await serve(reply("0xaa36a7"));
+const broken = await serve((request, res) => { res.statusCode = 500; res.end("no"); });
+const hanging = await serve(() => { /* never answers */ });
+const closed = await serve(reply("0x1"));
+await new Promise((resolve) => servers.pop().close(resolve));
+const timeoutBefore = process.env.SHADE_TREE_RPC_TIMEOUT_MS;
+process.env.SHADE_TREE_RPC_TIMEOUT_MS = "1500";
+try {
+  ok((await recordEndpointProblems([onMainnet], MAINNET_ID)).length === 0 && wire.join() === "eth_chainId", "with no stub, the endpoint itself is asked over HTTP");
+  const overWire = await recordEndpointProblems([onMainnet, onSepolia, broken, hanging, closed], MAINNET_ID);
+  ok(overWire.length === 4 && /^record endpoint 2 .* reports chain id 11155111; this network is on chain 1$/.test(overWire[0]) && /^record endpoint 3 .* did not answer eth_chainId: .*HTTP 500/.test(overWire[1]) && /^record endpoint 4 .* did not answer eth_chainId: .*timed out after 1500ms/.test(overWire[2]) && /^record endpoint 5 .* did not answer eth_chainId: /.test(overWire[3]), "over the wire: another chain, an HTTP error, an endpoint that never answers (bounded by the request deadline) and a closed port are each refused");
+} finally {
+  if (timeoutBefore === undefined) delete process.env.SHADE_TREE_RPC_TIMEOUT_MS; else process.env.SHADE_TREE_RPC_TIMEOUT_MS = timeoutBefore;
+  for (const server of servers) { server.closeAllConnections(); server.close(); }
+}
+
+// After the deploy: the set is read back through each endpoint before the record is written.
+const reads = [];
+const pauses = [];
+const reading = (outcome) => async (record, options) => { reads.push(options); return outcome(options, reads.filter((r) => r.rpcUrl === options.rpcUrl).length); };
+const good = { ok: true, errors: [] };
+const missing = { ok: false, errors: [{ field: "onchain.bytecode.staking", problem: "no deployed bytecode" }] };
+const readBack = (urls, outcome, extra = {}) => { reads.length = 0; pauses.length = 0; return recordEndpointReadBack({ marker: true }, urls, { bytecodeManifest: { marker: true }, validate: reading(outcome), sleep: async (ms) => { pauses.push(ms); }, ...extra }); };
+ok((await readBack([A, B], () => good)).length === 0 && reads.length === 2 && reads[0].rpcUrl === A && reads[0].history === true && reads[1].rpcUrl === B && reads[1].history === false && reads.every((r) => r.bytecodeManifest.marker) && pauses.length === 0, "each endpoint is read once: the first with the full history check, a fallback for current state, as the fleet preflight reads a record");
+ok((await readBack([A, B], () => good, { alreadyReadThrough: A })).length === 0 && reads.length === 1 && reads[0].rpcUrl === B && reads[0].history === false, "the deploy RPC, when the record carries it, is not read a second time");
+ok((await readBack([A, B], (options, nth) => (options.rpcUrl === B && nth < 3 ? missing : good))).length === 0 && reads.filter((r) => r.rpcUrl === B).length === 3 && pauses.join() === `${RECORD_READ_BACK.delayMs},${RECORD_READ_BACK.delayMs}`, "a provider that sees a fresh creation a few seconds late is asked again");
+const stale = await readBack([A, B], (options) => (options.rpcUrl === B ? missing : good));
+ok(stale.length === 1 && stale[0] === "record endpoint 2 (https://fallback.example.test): onchain.bytecode.staking: no deployed bytecode" && reads.filter((r) => r.rpcUrl === B).length === RECORD_READ_BACK.attempts && pauses.length === RECORD_READ_BACK.attempts - 1, "an endpoint that keeps disagreeing is refused after a fixed number of reads, and named");
+ok(Number.isInteger(RECORD_READ_BACK.attempts) && RECORD_READ_BACK.attempts >= 2 && RECORD_READ_BACK.attempts <= 10 && RECORD_READ_BACK.attempts * RECORD_READ_BACK.delayMs <= 30_000, "the wait for a lagging provider is bounded: at most 30 s of pauses per endpoint");
+ok((await readBack([A, B], () => missing)).length === 2, "every disagreeing endpoint is reported, not only the first");
+
+// The order in main(): the endpoints are asked before forge is started, and read through before
+// the record is written. Removing either call fails here as well as on the Anvil run.
+const mainSource = SOURCE.slice(SOURCE.indexOf("async function main()"));
+const position = (needle) => mainSource.indexOf(needle);
+ok(position("await recordEndpointProblems(recordRpcUrls, chainId)") > 0 && position("await recordEndpointProblems(recordRpcUrls, chainId)") < position('spawnSync("forge", ["script"') && position("fail(`the record this deploy would write names an RPC endpoint") < position('spawnSync("forge", ["script"'), "main asks the record's endpoints, and stops on a problem, before the forge script runs");
+ok(position("await recordEndpointReadBack(record, recordRpcUrls") > position('spawnSync("forge", ["script"') && position("await recordEndpointReadBack(record, recordRpcUrls") < position('writeFileSync(join(netDir, "deployment.json")') && position("fail(`read-back through the record's own endpoints failed") < position('writeFileSync(join(netDir, "deployment.json")') && position('writeFileSync(join(netDir, "deployment.json")') > 0, "main reads the deployed set back through the record's endpoints, and stops on a disagreement, before it writes the record");
 
 // The deploy of 2026-09-30: 0.007 ETH against a 2 gwei price stopped after three creations.
 const GWEI = 10n ** 9n;
