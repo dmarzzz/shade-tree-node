@@ -4,6 +4,20 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### Dependencies: GHSA-w7p6-25gg-jppr, GHSA-rx28-c24h-x234
+
+- `ws` override 8.23.1 -> 8.23.2, the override and its one lock entry only. Clears
+  GHSA-w7p6-25gg-jppr (high, a peer crashes the process with an uncaught `TypeError` by timing
+  frames against the parser) and GHSA-rx28-c24h-x234 (high, memory exhaustion through backing
+  buffers retained for each fragment of an unfinished message). Both were published in the `ws`
+  repository on 2026-12-09, list 8.0.0 up to but not including 8.23.2 as affected on the 8.x line,
+  and are fixed in 8.23.2.
+- `ws` arrives through `ethers` 6 (a direct dependency, and again under `rlnjs`), which pins 8.21.0,
+  so only the override moves it. No code in this repository opens a WebSocket.
+- On 2026-12-11 neither advisory was in the GitHub Advisory Database yet, so
+  `npm audit --omit=dev --audit-level=high` was clean on 8.23.1 too. The bump lands before they are
+  ingested, when the required supply-chain audit would otherwise turn red again.
+
 ### Dependencies: RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659, RUSTSEC-2026-0664
 
 - `serde_json` 1.0.154 -> 1.0.157, lock only. Clears RUSTSEC-2026-0649 (deserializing `RawValue`
