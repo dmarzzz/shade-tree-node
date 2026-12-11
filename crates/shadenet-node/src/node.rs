@@ -483,7 +483,7 @@ impl ShadeNode {
         if let Some(sessions) = &shared.sessions {
             background.spawn(Arc::clone(&sessions.books).sweep());
         }
-        background.spawn(async move { spent.flush_periodically().await });
+        background.spawn(spent.flush_periodically());
         if let Some(counter) = telemetry_counter {
             background.spawn(counter.flush_periodically());
         }
@@ -672,7 +672,7 @@ impl ShadeNode {
             while connections.join_next().await.is_some() {}
         })
         .await;
-        shared.spent.flush();
+        shared.spent.flush().await;
         if let Some(mut tor) = tor_child {
             if outcome.is_ok() {
                 tor.stop().await;

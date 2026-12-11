@@ -362,6 +362,29 @@ still logged without draining bonds) and fix the spent-set before re-enabling on
 member's own rate accounting matches what the gateway enforces. Run the slasher in dry-run
 (`SHADE_TREE_SLASH_KEY` unset) while validating a new deployment so a spent-set bug logs instead of slashes.
 
+### Recovering an unreadable spent snapshot
+
+Both the Rust node and the JS gateway log `cannot restore spent snapshot` with the affected path
+and stop before accepting traffic. The snapshot records which member slots this node has already
+admitted. A missing file starts an empty set.
+
+1. Stop the node and its socket unit if socket activation is enabled. Record the time it last
+   accepted traffic. Keep the rejected file private. It contains live proof shares.
+2. Check the configured path (`SHADE_TREE_SPENT_STATE_FILE`), mount, available disk space and
+   service account's access. If fixing the mount or permissions makes the current snapshot readable,
+   restart with that file and confirm the log reports `spent set restored`.
+3. If the snapshot cannot be recovered, keep the node offline for two full configured epochs
+   after its last admission. Use the time the node stopped if the last admission time is unknown.
+   At the default 120 seconds per epoch, this takes four minutes. An older backup can omit later
+   admissions and needs the same wait.
+4. After the wait, move the rejected file aside in its private state directory. Restart with
+   persistence enabled. Check that a new snapshot appears and that the log shows no snapshot
+   write errors before returning the node to service.
+
+A successful flush syncs the snapshot before replacement. On Unix it also syncs the directory
+after replacement. Admissions since the last successful flush exist only in memory. The node
+normally flushes every two seconds. Repeated write failures extend that window.
+
 ---
 
 ## 8. Provider abuse complaint / egress destination block

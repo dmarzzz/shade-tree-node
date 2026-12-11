@@ -63,6 +63,13 @@ No contract source and no deployed bytecode changes.
   keyless endpoints, one 13 minute window with 3 Tor exits per endpoint. Through Tor one endpoint
   served everything a client reads.
 
+### Durable spent-state snapshots (#502)
+
+Both node runtimes sync the snapshot file before replacement and sync the parent directory
+afterward on Unix. The Rust node writes on a blocking worker and releases the admission lock
+before disk I/O. Operators can follow the [recovery procedure](docs/INCIDENT.md#recovering-an-unreadable-spent-snapshot)
+when the node rejects a snapshot at startup.
+
 ### Dependencies: GHSA-w7p6-25gg-jppr, GHSA-rx28-c24h-x234
 
 - `ws` override 8.23.1 -> 8.23.2, the override and its one lock entry only. Clears

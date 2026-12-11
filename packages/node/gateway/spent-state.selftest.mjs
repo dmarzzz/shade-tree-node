@@ -6,7 +6,7 @@
 //     refuses a corrupt snapshot, and SHADE_TREE_SPENT_STATE_FILE=off disables it.
 //   node packages/node/gateway/spent-state.selftest.mjs
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, statSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import fs, { mkdtempSync, rmSync, statSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { makeSpentSet, makeSpentStatePersister, spentStatePath } from "./gateway.mjs";
@@ -67,6 +67,53 @@ try {
   assert.equal(p.flush(), false, "unchanged snapshot is not rewritten");
   assert.equal(statSync(path).mode & 0o777, 0o600, "snapshot is 0600");
 
+  // A file sync error preserves the previous snapshot. A directory sync error happens
+  // after replacement. In either case the same state must be retried on the next flush.
+  const stages = process.platform === "win32" ? ["file"] : ["file", "directory"];
+  for (const stage of stages) {
+    const testPath = join(dir, `sync-${stage}.json`);
+    const empty = mk();
+    let current = empty;
+    const calls = [];
+    let fail = false;
+    const persister = makeSpentStatePersister({ exportState: () => current.exportState() }, { path: testPath, fs: {
+      ...fs,
+      fsyncSync(fd) {
+        const kind = fs.fstatSync(fd).isDirectory() ? "directory" : "file";
+        calls.push(kind);
+        if (fail && kind === stage) throw new Error("simulated sync failure");
+        fs.fsyncSync(fd);
+      },
+      renameSync(src, dest) {
+        calls.push("rename");
+        fs.renameSync(src, dest);
+      },
+    } });
+    assert.equal(persister.flush(), true);
+    const previous = readFileSync(testPath, "utf8");
+    calls.length = 0;
+    current = a;
+    fail = true;
+    assert.equal(persister.flush(), false);
+    if (stage === "file") {
+      assert.deepEqual(calls, ["file"]);
+      assert.equal(readFileSync(testPath, "utf8"), previous);
+    } else {
+      assert.deepEqual(calls, ["file", "rename", "directory"]);
+      assert.equal(JSON.parse(readFileSync(testPath, "utf8")).entries.length, 2);
+      // The target now contains the new data. Returning to the last successful state
+      // still requires a write because the directory sync failed after replacement.
+      current = empty;
+    }
+    assert.ok(fs.readdirSync(dir).every((name) => !name.endsWith(".tmp")));
+    fail = false;
+    calls.length = 0;
+    assert.equal(persister.flush(), true, "retry after a failed sync");
+    assert.deepEqual(calls, process.platform === "win32" ? ["file", "rename"] : ["file", "rename", "directory"]);
+    assert.equal(JSON.parse(readFileSync(testPath, "utf8")).entries.length, stage === "file" ? 2 : 0);
+    assert.equal(persister.flush(), false, "skip only after a successful flush");
+  }
+
   // Restart: a fresh set restores both nullifiers.
   clock += 30_000;
   const b = mk();
@@ -94,7 +141,7 @@ try {
   assert.equal(spentStatePath({ SHADE_TREE_SPENT_STATE_FILE: path }), path);
   const disabled = makeSpentStatePersister(mk(), { path: null });
   assert.equal(disabled.flush(), false);
-  assert.equal(existsSync(join(dir, "spent-set.json.tmp")), false, "no temp file left behind");
+  assert.ok(fs.readdirSync(dir).every((name) => !name.startsWith(".spent-")), "no snapshot temp file left behind");
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
