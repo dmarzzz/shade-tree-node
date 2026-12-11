@@ -122,6 +122,10 @@ pub(crate) enum ProviderConfig {
 
 /// Everything an on-chain root source needs (`SHADE_TREE_ADMIT` names `staked` or `paid`).
 pub(crate) struct ChainConfig {
+    /// `SHADE_TREE_CHAIN_ID`: the chain the RPC endpoints must report. A node started from a
+    /// deployment record takes the record's chain instead (`Config::bound_chain`); this is how a
+    /// node run from the advanced layer alone names one.
+    pub(crate) chain_id: Option<u64>,
     pub(crate) provider: ProviderConfig,
     pub(crate) contracts: Vec<Contract>,
     pub(crate) rpc_urls: Vec<String>,
@@ -471,6 +475,16 @@ impl Config {
                 .unwrap_or(DEFAULT_HEARTBEAT_TOR_PORT),
         };
         let freshness_raw = env_str("ROOT_FRESHNESS_SECONDS")?.filter(|s| !s.trim().is_empty());
+        let named_chain =
+            match non_empty_text(env_str("CHAIN_ID")?) {
+                Some(raw) => Some(raw.parse::<u64>().ok().filter(|id| *id > 0).ok_or_else(
+                    || Error::Setting {
+                        name: "SHADE_TREE_CHAIN_ID",
+                        message: format!("{raw:?} is not a positive chain id"),
+                    },
+                )?),
+                None => None,
+            };
         let chain = if contracts.is_empty() {
             None
         } else {
@@ -487,6 +501,7 @@ impl Config {
                 seconds => seconds,
             };
             Some(ChainConfig {
+                chain_id: named_chain,
                 provider,
                 contracts,
                 rpc_urls: if rpc_urls.is_empty() {
@@ -833,6 +848,15 @@ impl Config {
 
     pub(crate) fn chain(&self) -> Option<&ChainConfig> {
         self.chain.as_ref()
+    }
+
+    /// The chain every RPC endpoint must report before it serves anything: the deployment
+    /// record's when the node was started from one, else `SHADE_TREE_CHAIN_ID`. `None` leaves
+    /// the endpoints unbound.
+    pub(crate) fn bound_chain(&self) -> Option<u64> {
+        self.operator()
+            .and_then(|op| op.record.chain_id)
+            .or_else(|| self.chain.as_ref().and_then(|chain| chain.chain_id))
     }
 
     pub(crate) fn slash_key(&self) -> Option<&str> {
@@ -1500,6 +1524,49 @@ mod tests {
             text(base("light", &[("SHADE_TREE_HELIOS_CHAIN_ID", "zero")]))
                 .contains("not a positive chain id")
         );
+    }
+
+    #[test]
+    fn the_advanced_layer_names_its_chain_with_shade_tree_chain_id() {
+        let members = concat!(env!("CARGO_MANIFEST_DIR"), "/../../group/members.json");
+        let staked = |extra: &[(&str, &str)]| {
+            let mut vars = BTreeMap::new();
+            vars.insert("SHADE_TREE_MEMBERS_FILE".to_string(), members.to_string());
+            vars.insert("SHADE_TREE_ADMIT".to_string(), "invited,staked".to_string());
+            vars.insert(
+                "SHADE_TREE_GROUP_CONTRACT".to_string(),
+                format!("0x{}", "ab".repeat(20)),
+            );
+            for (k, v) in extra {
+                vars.insert((*k).to_string(), (*v).to_string());
+            }
+            Config::resolve(&Vars::Derived(vars))
+        };
+        // no record and no variable: unbound, as before
+        assert_eq!(staked(&[]).ok().and_then(|c| c.bound_chain()), None);
+        // the variable binds a node that has no record: mainnet, or Sepolia, or any other chain
+        for (raw, id) in [("1", 1_u64), (" 11155111 ", 11_155_111), ("31337", 31_337)] {
+            assert_eq!(
+                staked(&[("SHADE_TREE_CHAIN_ID", raw)])
+                    .ok()
+                    .and_then(|c| c.bound_chain()),
+                Some(id)
+            );
+        }
+        assert_eq!(
+            staked(&[("SHADE_TREE_CHAIN_ID", "  ")])
+                .ok()
+                .and_then(|c| c.bound_chain()),
+            None
+        );
+        let text = |r: Result<Config, Error>| r.err().map(|e| e.to_string()).unwrap_or_default();
+        for bad in ["0", "mainnet", "0x1", "-1", "1.5"] {
+            let error = text(staked(&[("SHADE_TREE_CHAIN_ID", bad)]));
+            assert!(
+                error.contains("SHADE_TREE_CHAIN_ID") && error.contains("not a positive chain id"),
+                "{bad}: {error}"
+            );
+        }
     }
 
     #[test]

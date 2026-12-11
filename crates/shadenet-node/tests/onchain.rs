@@ -231,6 +231,9 @@ impl Node {
             .env("SHADE_TREE_ADMIT", "staked")
             .env("SHADE_TREE_GROUP_CONTRACT", set)
             .env("SHADE_TREE_RPC_URL", url)
+            // no record here: the variable names the chain, so the reader and the slasher are
+            // bound to Anvil's own chain id for the whole test
+            .env("SHADE_TREE_CHAIN_ID", "31337")
             .env("SHADE_TREE_FROM_BLOCK", "0")
             // Anvil never advances `finalized`; read one block behind the head instead.
             .env("SHADE_TREE_CONFIRMATIONS", "1")

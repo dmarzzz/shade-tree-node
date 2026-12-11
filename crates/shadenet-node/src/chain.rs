@@ -276,7 +276,7 @@ impl ChainSource {
         let Some(chain) = self.rpc.bound_chain() else {
             tracing::warn!(
                 endpoints,
-                "RPC endpoints are not bound to a chain: no deployment record names one, so the roots are read from whichever chain the endpoints serve"
+                "RPC endpoints are not bound to a chain: no deployment record names one and SHADE_TREE_CHAIN_ID is unset, so the roots are read from whichever chain the endpoints serve"
             );
             return;
         };
