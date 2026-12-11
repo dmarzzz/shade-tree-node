@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use shadenet_rln::tree::{fr_to_dec, parse_fr};
 
 const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_IMPORTED: usize = 1_000_000;
@@ -65,6 +66,10 @@ pub(crate) struct SpentSet {
     path: Option<PathBuf>,
 }
 
+fn legacy_field(value: &str) -> Option<String> {
+    parse_fr(value).ok().map(|n| fr_to_dec(&n))
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -72,7 +77,11 @@ fn now_ms() -> u64 {
 }
 
 impl SpentSet {
-    pub(crate) fn new(epoch_seconds: u64, replay_window: Duration, path: Option<PathBuf>) -> Self {
+    pub(crate) fn new(
+        epoch_seconds: u64,
+        replay_window: Duration,
+        path: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let set = Self {
             inner: Mutex::new(Inner {
                 seen: HashMap::new(),
@@ -83,8 +92,17 @@ impl SpentSet {
             replay_window,
             path,
         };
-        set.load();
-        set
+        set.load().map_err(|e| {
+            let file = set
+                .path
+                .as_ref()
+                .map_or_else(String::new, |p| format!(" {}", p.display()));
+            format!(
+                "cannot restore spent snapshot{file}: {e} (do not delete it; move it aside only \
+                 if you accept reopening budgets for up to two epochs)"
+            )
+        })?;
+        Ok(set)
     }
 
     /// Has this node seen the nullifier already (its first share is held here)?
@@ -146,56 +164,85 @@ impl SpentSet {
         now_ms().saturating_sub(u64::try_from(self.ttl.as_millis()).unwrap_or(u64::MAX))
     }
 
-    fn load(&self) {
+    fn load(&self) -> Result<(), String> {
         let Some(path) = &self.path else {
-            return;
+            return Ok(());
         };
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            Err(e) => {
-                tracing::warn!("spent set snapshot unreadable; starting empty: {e}");
-                return;
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.to_string()),
         };
-        let snapshot: Snapshot = match serde_json::from_slice(&bytes) {
-            Ok(snapshot) => snapshot,
-            Err(e) => {
-                tracing::warn!("spent set snapshot unreadable; starting empty: {e}");
-                return;
-            }
-        };
-        if snapshot.version != 1 {
-            tracing::warn!(
-                "spent set snapshot version {} not understood; starting empty",
-                snapshot.version
-            );
-            return;
+        let snapshot: Snapshot = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if snapshot.version != 1
+            || snapshot.entries.len() > MAX_IMPORTED
+            || snapshot.envs.len() > MAX_IMPORTED
+        {
+            return Err("unsupported or oversized snapshot".into());
         }
         let cutoff = self.cutoff();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut restored = 0;
         for entry in snapshot.entries.into_iter().take(MAX_IMPORTED) {
-            if entry.at < cutoff || inner.seen.contains_key(&entry.n) {
+            if entry.at < cutoff {
                 continue;
             }
-            inner.seen.insert(
-                entry.n,
-                Seen {
-                    xs: entry.xs.into_iter().collect(),
-                    first: entry.first,
-                    slashed: entry.slashed,
-                    at: entry.at,
-                },
-            );
-            restored += 1;
+            let (Some(n), Some(x), Some(y)) = (
+                legacy_field(&entry.n),
+                legacy_field(&entry.first.x),
+                legacy_field(&entry.first.y),
+            ) else {
+                return Err("invalid live entry".into());
+            };
+            let first = Share { x, y };
+            let mut xs: HashSet<_> = entry
+                .xs
+                .iter()
+                .map(|s| legacy_field(s))
+                .collect::<Option<_>>()
+                .ok_or("invalid live share")?;
+            xs.insert(first.x.clone());
+            let slashed = entry.slashed || xs.len() > 1;
+            if let Some(previous) = inner.seen.get_mut(&n) {
+                previous.slashed |=
+                    slashed || previous.first.x != first.x || previous.first.y != first.y;
+                previous.xs.extend(xs);
+                previous.at = previous.at.max(entry.at);
+            } else {
+                inner.seen.insert(
+                    n,
+                    Seen {
+                        xs,
+                        first,
+                        slashed,
+                        at: entry.at,
+                    },
+                );
+                restored += 1;
+            }
         }
         for (key, at) in snapshot.envs.into_iter().take(MAX_IMPORTED) {
-            if at >= cutoff {
-                inner.seen_envelopes.entry(key).or_insert(at);
+            if at < cutoff {
+                continue;
+            }
+            let mut parts = key.splitn(3, '|');
+            let (Some(n), Some(x), Some(nonce)) = (
+                parts.next().and_then(legacy_field),
+                parts.next().and_then(legacy_field),
+                parts.next(),
+            ) else {
+                return Err("invalid live fingerprint".into());
+            };
+            if inner.seen.get(&n).is_some_and(|seen| seen.xs.contains(&x)) {
+                inner
+                    .seen_envelopes
+                    .entry(format!("{n}|{x}|{nonce}"))
+                    .and_modify(|t| *t = (*t).min(at))
+                    .or_insert(at);
             }
         }
         tracing::info!("spent set restored: {restored} nullifiers");
+        Ok(())
     }
 
     /// Sweep expired entries and write the snapshot when it changed.
@@ -270,6 +317,10 @@ fn write_private(path: &PathBuf, body: &[u8]) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    fn set_for_test(epoch: u64, window: Duration, path: Option<PathBuf>) -> SpentSet {
+        SpentSet::new(epoch, window, path).unwrap()
+    }
+
     fn share(x: &str) -> Share {
         Share {
             x: x.into(),
@@ -279,7 +330,7 @@ mod tests {
 
     #[test]
     fn first_then_replay_then_over_spend() {
-        let set = SpentSet::new(120, Duration::from_secs(5), None);
+        let set = set_for_test(120, Duration::from_secs(5), None);
         assert!(matches!(
             set.admit("n1", share("1"), Some("a")),
             Admission::First
@@ -311,7 +362,7 @@ mod tests {
 
     #[test]
     fn a_replay_outside_the_window_is_refused() {
-        let set = SpentSet::new(120, Duration::ZERO, None);
+        let set = set_for_test(120, Duration::ZERO, None);
         assert!(matches!(set.admit("n", share("1"), None), Admission::First));
         std::thread::sleep(Duration::from_millis(2));
         assert!(matches!(
@@ -321,30 +372,72 @@ mod tests {
     }
 
     #[test]
+    fn shared_v1_admission() {
+        let path = std::env::temp_dir().join(format!("spent-v1-{}.json", std::process::id()));
+        let mut snapshot: Snapshot =
+            serde_json::from_str(include_str!("../../../testdata/spent-v1.json")).unwrap();
+        let now = now_ms();
+        for e in &mut snapshot.entries {
+            e.at = now - e.at;
+        }
+        for (_, at) in &mut snapshot.envs {
+            *at = now - *at;
+        }
+        std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        let set = set_for_test(120, Duration::from_secs(5), Some(path.clone()));
+        assert!(matches!(
+            set.admit("11", share("1"), Some("a|b")),
+            Admission::Replay
+        ));
+        // The fixture holds each retry twice, in both orders, so only the earliest time wins.
+        for nonce in ["late|retry", "early|retry"] {
+            assert!(matches!(
+                set.admit("11", share("1"), Some(nonce)),
+                Admission::Refused("replayed-envelope")
+            ));
+        }
+        for n in ["12", "13"] {
+            assert!(matches!(
+                set.admit(n, share("3"), None),
+                Admission::Refused("rate-slashed")
+            ));
+        }
+        snapshot.entries[3].n = "invalid".into();
+        std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        let error = SpentSet::new(120, Duration::from_secs(5), Some(path.clone()))
+            .err()
+            .unwrap();
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(error.contains("do not delete"), "{error}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn the_snapshot_round_trips_live_entries_only() {
         let dir = std::env::temp_dir().join(format!("shadenet-node-spent-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("spent-set.json");
-        let set = SpentSet::new(120, Duration::from_secs(5), Some(path.clone()));
+        let set = set_for_test(120, Duration::from_secs(5), Some(path.clone()));
         assert!(matches!(
-            set.admit("n1", share("1"), Some("a")),
+            set.admit("11", share("1"), Some("a")),
             Admission::First
         ));
         set.flush();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.starts_with("{\"version\":1,\"entries\":[{\"n\":\"n1\",\"xs\":[\"1\"],\"first\":{\"x\":\"1\",\"y\":\"9\"},\"slashed\":false,\"at\":"));
-        assert!(text.contains("\"envs\":[[\"n1|1|a\","));
+        assert!(text.starts_with("{\"version\":1,\"entries\":[{\"n\":\"11\",\"xs\":[\"1\"],\"first\":{\"x\":\"1\",\"y\":\"9\"},\"slashed\":false,\"at\":"));
+        assert!(text.contains("\"envs\":[[\"11|1|a\","));
 
-        let restored = SpentSet::new(120, Duration::from_secs(5), Some(path.clone()));
+        std::fs::write(&path, text.replace("\"11", "\"0x0b")).unwrap();
+        let restored = set_for_test(120, Duration::from_secs(5), Some(path.clone()));
         assert!(matches!(
-            restored.admit("n1", share("1"), Some("a")),
+            restored.admit("11", share("1"), Some("a")),
             Admission::Replay
         ));
 
         std::thread::sleep(Duration::from_millis(2));
-        let expired = SpentSet::new(0, Duration::from_secs(5), Some(path));
+        let expired = set_for_test(0, Duration::from_secs(5), Some(path));
         assert!(matches!(
-            expired.admit("n1", share("1"), Some("a")),
+            expired.admit("11", share("1"), Some("a")),
             Admission::First
         ));
         std::fs::remove_dir_all(&dir).unwrap();

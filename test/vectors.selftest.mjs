@@ -17,7 +17,8 @@ import { dirname, join } from "node:path";
 import { createPublicKey } from "node:crypto";
 import { ed25519Sign, ed25519PrivateKey, pubkeyToOnion, onionToPubkey, canonicalDirectoryBytes, signDirectory, signDirectoryThreshold, verifyDirectory, CAPS_DOMAIN, canonicalCaps, canonicalCapsBytes, signCaps, verifyCapsSig, ADMIT_PATHS, PAY_PROTOCOLS, MAX_CAPS_PAY_TIERS } from "../packages/node/lib/directory.mjs";
 import { canonicalAnnounceBytes, operatorAuthMessage, verifyOperatorSig, buildAnnounce, verifyAnnounce, verifyListedEntry, MAX_ENTRY_AGE, FUTURE_SKEW, MAX_ENTRY_WEIGHT } from "../packages/node/bootnode/announce.mjs";
-import { calculateSignalHash, requestSignal } from "../packages/node/lib/rln.mjs";
+import { isWireField } from "../packages/node/lib/rln-field.mjs";
+import { builtinArtifactId, calculateSignalHash, currentEpoch, externalNullifierFor, requestSignal, verifyEnvelope, verifySessionEnvelope } from "../packages/node/lib/rln.mjs";
 import { canonicalReceiptBytes, buildReceipt, RECEIPT_DOMAIN } from "../packages/node/lib/receipt.mjs";
 import { acceptEnvelopeVersion } from "../packages/node/gateway/gateway.mjs";
 import { selectProtoVersion } from "../packages/node/client/shade-tree-client.mjs";
@@ -32,6 +33,20 @@ const ok = (cond, msg) => { if (cond) console.log(`  ok   ${msg}`); else { conso
 const pubFromSeed = (s) => { const d = createPublicKey(ed25519PrivateKey(s)).export({ format: "der", type: "spki" }); return Buffer.from(d.subarray(d.length - 32)).toString("hex"); };
 
 async function main() {
+  const fields = JSON.parse(readFileSync(join(HERE, "..", "testdata", "wire-fields.json"), "utf8"));
+  ok(fields.accept.every(isWireField) && fields.reject.every(v => !isWireField(v)), "canonical proof scalar grammar matches Rust");
+  // No proof bytes: both entry points must refuse the scalar before pairing.
+  const now = Date.now(), epoch = currentEpoch(now), book = V.sessionTickets;
+  const target = "example.com:443", nonce = "test";
+  for (const session of [false, true]) {
+    const x = session ? book.signalHashDecimal : String(calculateSignalHash(requestSignal(target, nonce)));
+    const ps = { x, y: "1", root: "1", nullifier: "01", externalNullifier: String(externalNullifierFor(epoch)) };
+    const env = { artifact: builtinArtifactId(), target, nonce, proof: { epoch: String(epoch), snarkProof: { publicSignals: ps } } };
+    env.session = { v: 1, gateway: book.onion, class: book.classId, nonce: book.sessionNonce, ticketBookDigest: book.ticketBookDigest, ticketCommitments: book.commitments };
+    const verify = session ? verifySessionEnvelope : verifyEnvelope;
+    const result = await verify(env, ["1"], now, { gatewayOnion: book.onion });
+    ok(!result.ok && result.reason === "invalid-proof", `scalar check precedes pairing (session=${session}): ${result.reason}`);
+  }
   console.log("key derivation:");
   ok(pubFromSeed(V.signerSeed) === V.signerPub, "signer pubkey re-derives from its seed");
   ok(pubFromSeed(V.onionSeed) === V.onionPub, "onion pubkey re-derives from its seed");
