@@ -13,6 +13,8 @@ import {
   CONTRACT,
   DEFAULT_LIMIT,
   EXPLORER_URL,
+  FAUCETS,
+  NATIVE_LABEL,
   RATE,
   SESSION_CLASS,
   SESSION_TICKETS,
@@ -111,7 +113,7 @@ function tierChoice() {
   if (oneTier) return "";
   const options = TIERS.map((tier) => {
     const n = Number(tier.limit);
-    return `<label><input type="radio" name="tier" value="${n}" data-tier data-bond-text="${formatEth(tier.bondWei)} ${CHAIN_NAME} ETH" data-buys-text="${esc(slot.unit(n))}"${tier.limit === DEFAULT_LIMIT ? " checked" : ""}> tier ${n}</label>`;
+    return `<label><input type="radio" name="tier" value="${n}" data-tier data-bond-text="${esc(`${formatEth(tier.bondWei)} ${NATIVE_LABEL}`)}" data-buys-text="${esc(slot.unit(n))}"${tier.limit === DEFAULT_LIMIT ? " checked" : ""}> tier ${n}</label>`;
   }).join("\n                    ");
   return `
               <div data-tier-row>
@@ -132,11 +134,34 @@ function setupNotes(initPrintsCommitment, release) {
             <p class="caution" data-leaf-caution><code>shadenet ${esc(release)}</code> prints a leaf, which is a different number. A bond staked on a leaf is lost. Until a release prints the identity commitment, stake from the terminal (step 2).</p>`;
 }
 
+// Where test ether is free there are faucets to point at; where ether costs money the chain's row
+// lists none, and the page has no funding section at all rather than one with nothing in it.
+function faucetSection() {
+  if (!FAUCETS.length) return "";
+  const links = FAUCETS.map((faucet) => `<li><a href="${esc(faucet.url)}" rel="noreferrer">${esc(faucet.label)}</a>, ${esc(faucet.note)}.</li>`).join("\n                ");
+  return `
+            <details name="access-details">
+              <summary>No ${esc(NATIVE_LABEL)}</summary>
+              <p>Faucet drips are often smaller than the bond, so funding can take a few tries. Someone else can also stake for you: copy the link in step 2 and send it to them. They never see the secret.</p>
+              <ul>
+                ${links}
+              </ul>
+            </details>`;
+}
+
+// The page has no RPC of its own (the site's CSP allows connections to its own origin only), so
+// every chain read it makes goes through the wallet: the balance of the connected address, and
+// the status of this identity's leaf (site-src/stake.mjs readBalance, readMember). The wallet's
+// RPC provider therefore sees the visitor's IP address, the wallet address and the leaf in one
+// place, as soon as the wallet connects and before any stake is sent. The row is short because
+// this section has to fit a phone screen whole.
+const WALLET_RPC_LEARNS = "Your IP address, your address, the identity commitment, the bond and the time. This page looks up the identity's leaf through that RPC.";
+
 const detailsLink = `<a class="more-link" href="#details" data-go="details">Leave and details</a>`;
 
 export function renderStakePage({ clientRelease = CLIENT_RELEASE } = {}) {
   const initPrintsCommitment = releaseAtLeast(clientRelease, COMMITMENT_PRINTED_FROM);
-  const baseBond = `${formatEth(baseTier.bondWei)} ${CHAIN_NAME} ETH`;
+  const baseBond = `${formatEth(baseTier.bondWei)} ${NATIVE_LABEL}`;
   const description = `Get proof-gated Tor egress for an AI agent: set up the shadenet CLI, stake ${baseBond} for its public identity commitment, and start.`;
   const buys = slot.unit(Number(baseTier.limit));
   return `<!doctype html>
@@ -256,7 +281,7 @@ ${siteNav("stake", { indent: "  " })}
             </div>
             <p class="status" data-status role="status" aria-live="polite"></p>
             <p class="alert" data-alert role="alert"></p>
-            <p class="status" data-receipt hidden>Transaction <a data-receipt-link href="${EXPLORER_URL || "#"}" target="_blank" rel="noreferrer">view</a></p>
+            <p class="status" data-receipt hidden>Transaction ${EXPLORER_URL ? `<a data-receipt-link href="${EXPLORER_URL}" target="_blank" rel="noreferrer">view</a>` : `<span data-receipt-link></span>`}</p>
             <div class="finality" data-finality-panel hidden>
               <div class="finality-bar" aria-hidden="true"><i data-finality-bar></i></div>
               <p data-finality role="status" aria-live="polite"></p>
@@ -338,21 +363,12 @@ ${siteNav("stake", { indent: "  " })}
               <summary>What each party learns</summary>
               <dl class="ledger">
                 <div><dt>This page</dt> <dd>The identity commitment you paste, which it hands only to your wallet.</dd></div>
-                <div><dt>Your wallet and its RPC</dt> <dd>Your address, the identity commitment, the bond and the time.</dd></div>
+                <div><dt>Your wallet and its RPC</dt> <dd>${esc(WALLET_RPC_LEARNS)}</dd></div>
                 <div><dt>Shade Tree nodes</dt> <dd>A valid proof, the destination host, timing and byte counts. They cannot tell which member sent it.</dd></div>
                 <div><dt>The destination</dt> <dd>A Shade Tree node's address, never yours.</dd></div>
               </dl>
               <p data-live-set>A proof hides you among the staked members, so your privacy is only as large as that set.</p>
-            </details>
-            <details name="access-details">
-              <summary>No ${CHAIN_NAME} ETH</summary>
-              <p>Faucet drips are often smaller than the bond, so funding can take a few tries. Someone else can also stake for you: copy the link in step 2 and send it to them. They never see the secret.</p>
-              <ul>
-                <li><a href="https://sepolia-faucet.pk910.de/" rel="noreferrer">pk910 proof-of-work faucet</a>, no account.</li>
-                <li><a href="https://cloud.google.com/application/web3/faucet/ethereum/sepolia" rel="noreferrer">Google Cloud Web3 faucet</a>, needs a Google account.</li>
-                <li><a href="https://www.alchemy.com/faucets/ethereum-sepolia" rel="noreferrer">Alchemy faucet</a>, may ask for a small mainnet balance.</li>
-              </ul>
-            </details>
+            </details>${faucetSection()}
             <details name="access-details">
               <summary>The name</summary>
               <p>ShadeNet is not affiliated with Shade Network, Shade Protocol or any other project with Shade in its name.</p>

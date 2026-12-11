@@ -4,7 +4,11 @@
 // desktop and on a phone (both Playwright projects run every test here). The wallet is a scripted
 // EIP-1193 provider; nothing is sent to a chain.
 
-import { existsSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 import { expect, test } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
 import { identityCommitmentOf, leafFromIdentityCommitment } from "../../packages/node/lib/identity-core.mjs";
@@ -20,7 +24,17 @@ const atTier = TIERS.length > 1 ? ` at tier ${DEFAULT.limit}` : "";
 const tierNote = TIERS.length > 1 ? `: a tier ${DEFAULT.limit} identity` : "";
 const BONDS = Object.fromEntries(TIERS.map((t) => [t.limit, t.bondWei]));
 const eth = (wei) => { const v = BigInt(wei); const whole = v / 10n ** 18n; const frac = (v % 10n ** 18n).toString().padStart(18, "0").replace(/0+$/, ""); return frac ? `${whole}.${frac}` : `${whole}`; };
-const stakeName = (tier) => new RegExp(`^Stake ${eth(tier.bondWei).replace(".", "\\.")} Sepolia ETH$`);
+// What the page says about the record's chain (its name, currency label, explorer and faucets)
+// comes from the site's one chain table, so the assertions below read the same row.
+const { chainFor } = await import("../../site-src/chains.mjs");
+const CHAIN = chainFor(STAKED.chainId);
+const MAINNET = chainFor(1);
+const hexChain = (id) => `0x${BigInt(id).toString(16)}`;
+const CHAIN_HEX = hexChain(STAKED.chainId);
+// A chain the wallet can be on that is not the record's.
+const WRONG_CHAIN_HEX = CHAIN.id === 1n ? "0xaa36a7" : "0x1";
+const literal = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const stakeName = (tier, chain = CHAIN) => new RegExp(`^Stake ${literal(eth(tier.bondWei))} ${literal(chain.nativeLabel)}$`);
 
 // The shared Rust and Semaphore-v3 vector: a secret, its public identity commitment, its leaves.
 const SECRET = "619880168657502627082950702222527535803368023538932999730878823680368560389";
@@ -32,13 +46,13 @@ const TX_HASH = `0x${"ab".repeat(32)}`;
 // A scripted wallet. `overrides` swaps single methods; `member` is what the contract says about
 // the commitment; window.__member, __reject and __answer change it while a test runs.
 async function mockWallet(page, { overrides = {}, member = {} } = {}) {
-  await page.addInitScript(({ account, hash, overrides, bonds, member }) => {
+  await page.addInitScript(({ account, hash, overrides, bonds, member, chain }) => {
     const calls = (window.__walletCalls = []);
     window.__member = member;
     const fixed = {
       eth_requestAccounts: [account],
       wallet_switchEthereumChain: null,
-      eth_chainId: "0xaa36a7",
+      eth_chainId: chain,
       eth_getCode: "0x60006000",
       eth_getBalance: "0x1bc16d674ec80000",
       eth_estimateGas: "0x100000",
@@ -70,7 +84,7 @@ async function mockWallet(page, { overrides = {}, member = {} } = {}) {
         throw new Error(`unexpected wallet method ${method}`);
       },
     };
-  }, { account: ACCOUNT, hash: TX_HASH, overrides, bonds: BONDS, member });
+  }, { account: ACCOUNT, hash: TX_HASH, overrides, bonds: BONDS, member, chain: CHAIN_HEX });
 }
 
 const panel = (page, name) => page.locator(`[data-panel="${name}"]`);
@@ -96,10 +110,10 @@ async function toStake(page) {
   await expect(panel(page, "stake")).toBeVisible();
 }
 
-async function connect(page) {
+async function connect(page, chain = CHAIN) {
   await toStake(page);
   await primary(page).click();
-  await expect(primary(page)).toHaveText(stakeName(DEFAULT));
+  await expect(primary(page)).toHaveText(stakeName(DEFAULT, chain));
 }
 
 // The whole document is inside the viewport: nothing to scroll, down or sideways.
@@ -343,7 +357,7 @@ test("Get access stakes the pinned transaction for the pasted commitment and fol
   await expect(page.locator("[data-privacy-note]").getByRole("link", { name: "agent-boost" })).toHaveAttribute("href", "https://github.com/dmarzzz/agent-boost");
   await primary(page).click();
   // The wallet's balance is judged before any stake: the mock holds 2 ETH.
-  await expect(page.locator("[data-balance]")).toHaveText("2 Sepolia ETH, enough for the bond and gas.");
+  await expect(page.locator("[data-balance]")).toHaveText(`2 ${CHAIN.nativeLabel}, enough for the bond and gas.`);
   await expect(page.locator("[data-preview-statement]")).toContainText("ShadeNet is a research preview on Sepolia.");
   await expect(primary(page)).toHaveText(stakeName(DEFAULT));
 
@@ -351,11 +365,11 @@ test("Get access stakes the pinned transaction for the pasted commitment and fol
   await page.evaluate(() => { window.__answer = { eth_getBlockByNumber: { number: "0xe0" } }; });
   await primary(page).click();
   await expect(page.locator("[data-status]")).toHaveText("Stake confirmed.");
-  await expect(page.locator("[data-finality]")).toHaveText(/Waiting for Sepolia finality, about \d+ min left\. You can go on to step 3 meanwhile\./);
+  await expect(page.locator("[data-finality]")).toHaveText(new RegExp(`Waiting for ${literal(CHAIN.name)} finality, about \\d+ min left\\. You can go on to step 3 meanwhile\\.`));
   await expect(page.locator("[data-member-state]")).toBeHidden();
   await expect(primary(page)).toBeHidden();
   await expect(page.locator("[data-before-stake]")).toBeHidden();
-  await expect(page.locator("[data-receipt-link]")).toHaveAttribute("href", `https://sepolia.etherscan.io/tx/${TX_HASH}`);
+  await expect(page.locator("[data-receipt-link]")).toHaveAttribute("href", `${CHAIN.explorerUrl}/tx/${TX_HASH}`);
   await expect(page.locator('[data-step-link="stake"]')).toHaveAttribute("aria-current", "step");
   await expect(page.locator("[data-next-start]")).toHaveClass(/solid-action/);
   await expectFits(page, "step 2, waiting for finality");
@@ -405,7 +419,7 @@ test("with several tiers the chosen tier is staked at its own bond", async ({ pa
   await open(page);
   await toStake(page);
   await page.getByRole("radio", { name: `tier ${other.limit}` }).check();
-  await expect(page.locator("[data-bond]")).toHaveText(`${eth(other.bondWei)} Sepolia ETH`);
+  await expect(page.locator("[data-bond]")).toHaveText(`${eth(other.bondWei)} ${CHAIN.nativeLabel}`);
   await primary(page).click();
   await expect(primary(page)).toHaveText(stakeName(other));
   await primary(page).click();
@@ -422,24 +436,25 @@ test("with one tier there is no tier choice at all", async ({ page }) => {
 });
 
 test("stake step errors are announced as alerts, fit the screen and send nothing", async ({ page }) => {
-  await mockWallet(page, { overrides: { eth_chainId: "0x1" } });
+  await mockWallet(page, { overrides: { eth_chainId: WRONG_CHAIN_HEX } });
   await open(page);
   await toStake(page);
   await primary(page).click();
-  await expect(page.getByRole("alert")).toHaveText("The wallet is not on Sepolia. Switch its network to Sepolia and connect again.");
+  await expect(page.getByRole("alert")).toHaveText(`The wallet is not on ${CHAIN.name}. Switch its network to ${CHAIN.name} and connect again.`);
   await expect(primary(page)).toHaveText("Connect wallet");
   await expectFits(page, "step 2, wrong network");
 
-  // Back on Sepolia with an empty wallet: told how much it is short before anything is sent.
-  await page.evaluate(() => { window.__answer = { eth_chainId: "0xaa36a7", eth_getBalance: "0x1" }; });
+  // Back on the record's chain with an empty wallet: told how much it is short before anything is sent.
+  await page.evaluate((chain) => { window.__answer = { eth_chainId: chain, eth_getBalance: "0x1" }; }, CHAIN_HEX);
   await primary(page).click();
-  await expect(page.locator("[data-balance]")).toHaveText(/^under 0\.000001 Sepolia ETH\. The bond and gas come to about [\d.]+ ETH, so this wallet needs about [\d.]+ ETH more\.$/);
+  await expect(page.locator("[data-balance]")).toHaveText(new RegExp(`^under 0\\.000001 ${literal(CHAIN.nativeLabel)}\\. The bond and gas come to about [\\d.]+ ETH, so this wallet needs about [\\d.]+ ETH more\\.$`));
   await primary(page).click();
-  await expect(page.getByRole("alert")).toHaveText("Not enough Sepolia ETH in this wallet. Faucets are under Leave and details. Someone else can stake for you: copy the link and send it to them.");
+  // The faucet pointer is there only when the chain has faucets (and so a faucet section).
+  await expect(page.getByRole("alert")).toHaveText(`Not enough ${CHAIN.nativeLabel} in this wallet. ${CHAIN.faucets.length ? "Faucets are under Leave and details. " : ""}Someone else can stake for you: copy the link and send it to them.`);
   await expectFits(page, "step 2, not enough ETH");
 
   // Funded, then the visitor cancels in the wallet.
-  await page.evaluate(() => { window.__answer = { eth_chainId: "0xaa36a7" }; window.__reject = { eth_sendTransaction: { code: 4001, message: "User rejected the request." } }; });
+  await page.evaluate((chain) => { window.__answer = { eth_chainId: chain }; window.__reject = { eth_sendTransaction: { code: 4001, message: "User rejected the request." } }; }, CHAIN_HEX);
   await page.getByRole("button", { name: "change" }).click();
   await expect(page.locator("[data-balance]")).toHaveText(/enough for the bond and gas/);
   await primary(page).click();
@@ -448,12 +463,143 @@ test("stake step errors are announced as alerts, fit the screen and send nothing
   expect(await page.evaluate(() => window.__walletCalls.some((call) => call.method === "eth_sendTransaction" && !window.__reject))).toBe(false);
 
   // A reverted transaction is reported and never shown as a stake.
-  await page.evaluate((hash) => { window.__reject = null; window.__answer = { eth_chainId: "0xaa36a7", eth_getTransactionReceipt: { status: "0x0", transactionHash: hash, blockNumber: "0x100" } }; }, TX_HASH);
+  await page.evaluate(({ hash, chain }) => { window.__reject = null; window.__answer = { eth_chainId: chain, eth_getTransactionReceipt: { status: "0x0", transactionHash: hash, blockNumber: "0x100" } }; }, { hash: TX_HASH, chain: CHAIN_HEX });
   await primary(page).click();
-  await expect(page.getByRole("alert")).toHaveText(/^Sepolia rejected the transaction/);
+  await expect(page.getByRole("alert")).toHaveText(new RegExp(`^${literal(CHAIN.name)} rejected the transaction`));
   await expect(page.locator("[data-finality-panel]")).toBeHidden();
   await expect(page.locator("[data-member-state]")).toBeHidden();
   await expect(primary(page)).toHaveText(stakeName(DEFAULT));
+});
+
+test("the faucet section is on the page only when the record's chain has faucets, and the ledger says reads go through the wallet's RPC", async ({ page }) => {
+  await open(page);
+  await enterFlow(page);
+  await panel(page, "setup").getByRole("link", { name: "Leave and details" }).click();
+  await expect(page.locator("#details details")).toHaveCount(4 + (CHAIN.faucets.length ? 1 : 0));
+  await expect(page.locator("#details summary").filter({ hasText: `No ${CHAIN.nativeLabel}` })).toHaveCount(CHAIN.faucets.length ? 1 : 0);
+  for (const faucet of CHAIN.faucets) await expect(page.locator(`#details a[href="${faucet.url}"]`)).toHaveText(faucet.label);
+  await expect(page.locator(`#details a[href="${CHAIN.explorerUrl}/address/${STAKED.contract}"]`)).toHaveCount(1);
+  await page.locator("#details summary").filter({ hasText: "What each party learns" }).click();
+  await expect(page.locator(".ledger > div").filter({ hasText: "Your wallet and its RPC" }).locator("dd"))
+    .toHaveText("Your IP address, your address, the identity commitment, the bond and the time. This page looks up the identity's leaf through that RPC.");
+  await expectFits(page, "details: what each party learns");
+});
+
+// The same sources built from a chain-1 fixture record: the committed record with its chain id and
+// RPC endpoint swapped, built into a scratch tree and served in place of /stake/ and its script.
+// Everything else (styles, fonts, the live counter) still comes from the site under test.
+test.describe("built from a chain-1 record", () => {
+  const ROOT = fileURLToPath(new URL("../../", import.meta.url));
+  const MAINNET_RPC = "https://ethereum-rpc.example.test";
+  let scratch = null;
+  let built = null;
+
+  test.beforeAll(() => {
+    scratch = mkdtempSync(join(tmpdir(), "shadenet-stake-mainnet-"));
+    const record = structuredClone(RECORD);
+    Object.assign(record.admission.roots.staked, { chainId: 1, rpcUrl: MAINNET_RPC, rpcUrls: [MAINNET_RPC] });
+    mkdirSync(join(scratch, "record"), { recursive: true });
+    writeFileSync(join(scratch, "record", "deployment.json"), JSON.stringify(record));
+    const made = spawnSync(process.execPath, [join(ROOT, "scripts/build-stake-site.mjs")], {
+      encoding: "utf8",
+      env: { ...process.env, SHADENET_SITE_NETWORK: relative(join(ROOT, "network"), join(scratch, "record")), SHADENET_SITE_OUT: join(scratch, "site") },
+    });
+    expect(made.status, made.stderr).toBe(0);
+    built = join(scratch, "site", "docs", "post", "stake");
+  });
+  test.afterAll(() => {
+    if (scratch) rmSync(scratch, { recursive: true, force: true });
+  });
+  test.beforeEach(async ({ page }) => {
+    await page.route(/\/stake\/(index\.html)?$/, (route) => route.fulfill({ path: join(built, "index.html"), contentType: "text/html; charset=utf-8" }));
+    await page.route(/\/stake\/stake\.js$/, (route) => route.fulfill({ path: join(built, "stake.js"), contentType: "text/javascript; charset=utf-8" }));
+  });
+
+  test("the page stakes in plain ETH on chain 1, links to the mainnet explorer and has no faucets", async ({ page }) => {
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await mockWallet(page, { overrides: { eth_chainId: "0x1" } });
+    await open(page);
+    await toStake(page);
+    await expect(page.locator("[data-bond]")).toHaveText(`${eth(DEFAULT.bondWei)} ETH`);
+    await primary(page).click();
+    await expect(page.locator("[data-balance]")).toHaveText("2 ETH, enough for the bond and gas.");
+    await expect(primary(page)).toHaveText(stakeName(DEFAULT, MAINNET));
+    // The wallet is asked for chain 1, the record's chain, and for nothing else.
+    const switches = await page.evaluate(() => window.__walletCalls.filter((call) => call.method === "wallet_switchEthereumChain").map((call) => call.params[0].chainId));
+    expect([...new Set(switches)]).toEqual(["0x1"]);
+    await expectFits(page, "chain 1, step 2, connected");
+
+    await page.evaluate(() => { window.__answer = { eth_getBlockByNumber: { number: "0xe0" } }; });
+    await primary(page).click();
+    await expect(page.locator("[data-status]")).toHaveText("Stake confirmed.");
+    await expect(page.locator("[data-finality]")).toHaveText(/Waiting for Ethereum mainnet finality, about \d+ min left\. You can go on to step 3 meanwhile\./);
+    await expect(page.locator("[data-receipt-link]")).toHaveAttribute("href", `https://etherscan.io/tx/${TX_HASH}`);
+    const sent = await page.evaluate(() => window.__walletCalls.find((call) => call.method === "eth_sendTransaction"));
+    expect(sent.params[0].to.toLowerCase()).toBe(STAKED.contract.toLowerCase());
+    expect(BigInt(sent.params[0].value)).toBe(BigInt(DEFAULT.bondWei));
+    await expectFits(page, "chain 1, step 2, waiting for finality");
+
+    // Leave and details: the contract link is the mainnet explorer's, and there is no faucet section.
+    await panel(page, "stake").getByRole("link", { name: "Leave and details" }).click();
+    await expect(page.locator("#details details")).toHaveCount(4);
+    await expect(page.locator("#details summary").filter({ hasText: "ETH" })).toHaveCount(0);
+    await expect(page.locator("#details").getByText(/faucet/i)).toHaveCount(0);
+    await expect(page.locator('#details a[href*="faucet"]')).toHaveCount(0);
+    await expect(page.locator(`#details a[href="https://etherscan.io/address/${STAKED.contract}"]`)).toHaveCount(1);
+    await expect(page.locator('a[href*="sepolia.etherscan.io"]')).toHaveCount(0);
+    for (const summary of await page.locator("#details summary").all()) {
+      await summary.click();
+      await expectFits(page, `chain 1, details: ${(await summary.textContent()).trim()}`);
+    }
+    expect(errors).toEqual([]);
+  });
+
+  test("its errors name Ethereum mainnet and ETH, point at no faucet, and a wallet without the chain is offered the mainnet row", async ({ page }) => {
+    // A wallet on Sepolia that does not know chain 1: the page offers it the chain from the table and the record.
+    await mockWallet(page, { overrides: { eth_chainId: "0xaa36a7", wallet_addEthereumChain: null } });
+    await open(page);
+    // The wallet's add-chain prompt stays open until the test answers it.
+    await page.evaluate(() => {
+      window.__reject = { wallet_switchEthereumChain: { code: 4902, message: "Unrecognized chain ID" } };
+      const answer = window.ethereum.request.bind(window.ethereum);
+      window.ethereum.request = (call) => (call.method === "wallet_addEthereumChain"
+        ? new Promise((resolve, reject) => { window.__answerAdd = () => answer(call).then(resolve, reject); })
+        : answer(call));
+    });
+    await toStake(page);
+    await primary(page).click();
+    // Before the wallet takes the record's RPC endpoint, the page says which endpoint that is.
+    await expect(page.locator("[data-status]")).toHaveText(`The wallet does not have Ethereum mainnet. It will ask to add it with the network record's RPC endpoint, ${new URL(MAINNET_RPC).host}.`);
+    await expectFits(page, "chain 1, step 2, adding the chain");
+    await page.evaluate(() => window.__answerAdd());
+    await expect(page.getByRole("alert")).toHaveText("The wallet is not on Ethereum mainnet. Switch its network to Ethereum mainnet and connect again.");
+    const added = await page.evaluate(() => window.__walletCalls.find((call) => call.method === "wallet_addEthereumChain"));
+    expect(added.params[0]).toEqual({
+      chainId: "0x1",
+      chainName: "Ethereum mainnet",
+      nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+      rpcUrls: [MAINNET_RPC],
+      blockExplorerUrls: ["https://etherscan.io"],
+    });
+    await expectFits(page, "chain 1, step 2, wrong network");
+
+    // On chain 1 with an empty wallet: short by the bond and gas, in ETH, with no faucet to point at.
+    await page.evaluate(() => { window.__reject = null; window.__answer = { eth_chainId: "0x1", eth_getBalance: "0x1" }; });
+    await primary(page).click();
+    await expect(page.locator("[data-balance]")).toHaveText(/^under 0\.000001 ETH\. The bond and gas come to about [\d.]+ ETH, so this wallet needs about [\d.]+ ETH more\.$/);
+    await primary(page).click();
+    await expect(page.getByRole("alert")).toHaveText("Not enough ETH in this wallet. Someone else can stake for you: copy the link and send it to them.");
+    await expectFits(page, "chain 1, step 2, not enough ETH");
+
+    // A reverted transaction is the chain's, by its own name.
+    await page.evaluate((hash) => { window.__answer = { eth_chainId: "0x1", eth_getTransactionReceipt: { status: "0x0", transactionHash: hash, blockNumber: "0x100" } }; }, TX_HASH);
+    await page.getByRole("button", { name: "change" }).click();
+    await expect(page.locator("[data-balance]")).toHaveText(/enough for the bond and gas/);
+    await primary(page).click();
+    await expect(page.getByRole("alert")).toHaveText(/^Ethereum mainnet rejected the transaction/);
+    expect(await page.evaluate(() => window.__walletCalls.some((call) => call.method === "wallet_addEthereumChain" && call.params[0].chainId !== "0x1"))).toBe(false);
+  });
 });
 
 test("without a browser wallet the step says so and offers the terminal command", async ({ page }) => {
