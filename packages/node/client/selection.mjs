@@ -582,17 +582,24 @@ const ELDER_DEADLINE_MS = 3000;
 let _elderDeadlineMs = ELDER_DEADLINE_MS;
 export function _setElderDeadlineMs(ms) { _elderDeadlineMs = Number.isFinite(ms) && ms >= 0 ? ms : ELDER_DEADLINE_MS; }
 
-// true when at least one entry of a verified canopy passes the WIRE-SPEC 4.5 entry check at `now`
-// (unix seconds). an entry without an announce passes: the pinned signer vouches for it.
-async function hasLiveEntry(doc, now) {
-  for (const g of doc.gateways || []) {
-    if ((await verifyListedEntry(g, { now })).ok) return true;
-  }
-  return false;
+// Wall clock in ms for the canopy freshness checks. A test seam, so a selftest can move the clock
+// between dispatch and arrival without sleeping.
+let _canopyClock = () => Date.now();
+export function _setCanopyClock(fn) { _canopyClock = typeof fn === "function" ? fn : () => Date.now(); }
+
+// Check every entry of a verified canopy (WIRE-SPEC 4.5) at `now` (unix seconds, or null to skip
+// the freshness rows). The same checked result decides whether the canopy starts the straggler
+// deadline and what it contributes to the union, so the two can never disagree (#411).
+async function checkCanopy(doc, now) {
+  const checked = await Promise.all((doc.gateways || []).map((g) => verifyListedEntry(g, { now })));
+  return { issued: Number(doc.issued) || 0, checked, live: checked.some((r) => r.ok) };
 }
 
+// Each answer is checked once, at its own arrival time: the clock is read after the fetch, so an
+// announce that expired in transit neither starts the deadline nor joins the union, and one that
+// came inside the future-skew allowance in transit does both. Returns the raw signed documents
+// (for the last-known-good cache) and their checked results (for the merge).
 async function fetchCanopiesFromElders(path) {
-  const now = Date.now();
   const of = BOOTNODE_ONIONS.length;
   const accepted = [];
   const pending = new Set(BOOTNODE_ONIONS.keys());
@@ -607,6 +614,7 @@ async function fetchCanopiesFromElders(path) {
     try {
       const doc = await _fetchCanopy(elder, path, { torHost: TOR_HOST, torPort: TOR_PORT });
       if (closed) return;
+      const now = _canopyClock();
       const v = verifyDirectory(doc, PINNED_SIGNER);
       if (!v.ok) throw new Error(v.reason);
       const issued = Number(doc.issued) || 0;
@@ -617,10 +625,10 @@ async function fetchCanopiesFromElders(path) {
       // only a canopy with an entry that survives its announce check starts the deadline (#411).
       // a just-restarted elder answers first with an empty or all-expired canopy; it still joins
       // the union, but it must not cut off the slower elders that hold the live fleet.
-      const live = await hasLiveEntry(doc, Math.floor(now / 1000));
+      const result = await checkCanopy(doc, Math.floor(now / 1000));
       if (closed) return;
-      accepted.push({ i, doc });
-      if (live) firstAccepted();
+      accepted.push({ i, doc, result });
+      if (result.live) firstAccepted();
     } catch (e) {
       if (closed) return;
       lastErr = e;
@@ -641,19 +649,16 @@ async function fetchCanopiesFromElders(path) {
   }
   if (!accepted.length) throw lastErr || new Error("no Elder Tree configured");
   for (const { i, doc } of accepted) elderFloors.set(i, Number(doc.issued) || 0);
-  return accepted.map(({ doc }) => doc);
+  return { docs: accepted.map(({ doc }) => doc), results: accepted.map(({ result }) => result) };
 }
 
-// WIRE-SPEC 4.5: rebuild every entry that carries an announce from it, drop the ones that fail, and
-// union the verified canopies. A node listed more than once keeps its newest announce; an entry
-// without one loses to one with, and otherwise the more recently issued canopy wins. `now` is unix
-// seconds, or null to skip the freshness rows (the last-known-good copy outlives its announces).
-async function mergeVerifiedCanopies(docs, { now }) {
-  const sorted = [...docs].sort((a, b) => (Number(b.issued) || 0) - (Number(a.issued) || 0));
+// WIRE-SPEC 4.5: union checked canopies. A node listed more than once keeps its newest announce; an
+// entry without one loses to one with, and otherwise the more recently issued canopy wins.
+function mergeCheckedCanopies(results) {
+  const sorted = [...results].sort((a, b) => b.issued - a.issued);
   const byOnion = new Map();
   const dropped = [];
-  for (const doc of sorted) {
-    const checked = await Promise.all((doc.gateways || []).map((g) => verifyListedEntry(g, { now })));
+  for (const { checked } of sorted) {
     for (const r of checked) {
       if (!r.ok) { dropped.push(r.reason); continue; }
       const held = byOnion.get(r.entry.onion);
@@ -661,7 +666,13 @@ async function mergeVerifiedCanopies(docs, { now }) {
     }
   }
   if (dropped.length) clientLog.warn("Canopy entries failed their announce check", { dropped: dropped.length, reason: dropped[0].split(":", 1)[0] });
-  return { version: 1, issued: Number(sorted[0]?.issued) || 0, gateways: [...byOnion.values()].map((r) => r.entry) };
+  return { version: 1, issued: sorted[0]?.issued || 0, gateways: [...byOnion.values()].map((r) => r.entry) };
+}
+
+// Check and union verified canopies at `now` (unix seconds, or null to skip the freshness rows: the
+// last-known-good copy outlives its announces).
+async function mergeVerifiedCanopies(docs, { now }) {
+  return mergeCheckedCanopies(await Promise.all(docs.map((doc) => checkCanopy(doc, now))));
 }
 
 export function _elderCount() { return BOOTNODE_ONIONS.length; }
@@ -669,11 +680,11 @@ export function _elderCount() { return BOOTNODE_ONIONS.length; }
 async function loadFromBootnode(onEvent) {
   emitCanopy(onEvent, "query");
   try {
-    const fresh = await fetchCanopiesFromElders("/directory");
+    const { docs, results } = await fetchCanopiesFromElders("/directory");
     if (CACHE_PATH) {
-      try { await mkdir(dirname(CACHE_PATH), { recursive: true }); await writeFile(CACHE_PATH, JSON.stringify({ canopies: fresh }, null, 2) + "\n"); } catch {}
+      try { await mkdir(dirname(CACHE_PATH), { recursive: true }); await writeFile(CACHE_PATH, JSON.stringify({ canopies: docs }, null, 2) + "\n"); } catch {}
     }
-    return { dir: await mergeVerifiedCanopies(fresh, { now: Math.floor(Date.now() / 1000) }), source: "bootnode" };
+    return { dir: mergeCheckedCanopies(results), source: "bootnode" };
   } catch (freshErr) {
     if (CACHE_PATH) {
       try {

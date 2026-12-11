@@ -321,6 +321,19 @@ Elder lists the smallest announces first and serves the rest as legacy entries, 
 announces lose their copy before ordinary ones do. Without the total, about 500 announces
 padded to the per-announce cap pass the same 2 MiB limit.
 
+The 2 MiB is the client's cap on the whole HTTP response, status line and headers included
+(`MAX_DIRECTORY_RESPONSE_BYTES`; `packages/node/bootnode/fetch.mjs` `MAX_RESP`, Rust
+`dircache::MAX_HTTP_RESP`). An Elder budgets the body against that cap less
+`DIRECTORY_FRAMING_RESERVE`, which covers its `/directory` status line and headers (about 250
+bytes today). The announce copies get the smaller of `MAX_LISTED_ANNOUNCES_TOTAL_BYTES` and
+the room the entries without copies leave under that body budget. When the entries alone
+already pass it, the Elder serves them with no copy and clients refuse the response as
+oversized; the copy rule cannot shrink a directory below its entries, so the Elder's
+`maxEntries` (`SHADE_TREE_BOOTNODE_MAX_ENTRIES`) is what keeps it under the cap. At the default
+of 10000 a plain entry is about 260 bytes, about 2.6 MB in all, so an Elder expected to hold
+more than about 8000 live nodes needs a lower cap (or a client cap raised to match). Both
+Elders (`packages/node/bootnode/server.mjs` and `crates/shadenet-elder`) apply this rule.
+
 **Constants.**
 
 | Name | Value | Meaning |
@@ -330,6 +343,8 @@ padded to the per-announce cap pass the same 2 MiB limit.
 | `MAX_ENTRY_WEIGHT` | `1000` | the weight clamp the Elder already applies (`packages/node/bootnode/server.mjs` `MAX_WEIGHT`) |
 | `MAX_LISTED_ANNOUNCE_BYTES` | `4096` | the largest announce an Elder copies into an entry |
 | `MAX_LISTED_ANNOUNCES_TOTAL_BYTES` | `1048576` | the most announce bytes an Elder copies into one directory |
+| `MAX_DIRECTORY_RESPONSE_BYTES` | `2097152` | the client's cap on a whole `/directory` response, headers included |
+| `DIRECTORY_FRAMING_RESERVE` | `1024` | the part of that cap an Elder leaves to its status line and headers |
 
 `MAX_ENTRY_AGE` is a protocol constant, not the Elder's `--ttl`: an Elder configured with a
 longer TTL lists entries that clients drop once they pass `MAX_ENTRY_AGE`.

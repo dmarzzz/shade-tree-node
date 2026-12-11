@@ -551,6 +551,24 @@ fn read_verified_cache(cache_path: Option<&Path>, signer: &str) -> Option<Direct
 /// Best-effort write-through of an accepted fresh directory to the LKG cache.
 fn write_cache(cache_path: Option<&Path>, raw: &str) {
     let Some(path) = cache_path else { return };
+    write_cache_file(path, raw);
+}
+
+/// Commit a fresh directory that [`resolve_directory_deferred`] accepted to the LKG cache, once
+/// the caller has decided to use it. The floor is read again here, so a commit never moves the
+/// cache backward past a write made since the directory was resolved. Returns whether it wrote.
+pub fn commit_cache(cache_path: &Path, signer: &str, issued: u64, raw: &str) -> bool {
+    let floor = read_verified_cache(Some(cache_path), signer)
+        .map(|d| d.dir.issued)
+        .unwrap_or(0);
+    if issued < floor {
+        return false;
+    }
+    write_cache_file(cache_path, raw);
+    true
+}
+
+fn write_cache_file(path: &Path, raw: &str) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -577,6 +595,26 @@ pub fn resolve_directory(
     max_age: MaxAge,
     now_ms: u64,
 ) -> Result<LoadOutcome, String> {
+    let (outcome, accepted) =
+        resolve_directory_deferred(fresh, cache_path, signer, max_age, now_ms)?;
+    if let Some(raw) = accepted {
+        write_cache(cache_path, &raw);
+    }
+    Ok(outcome)
+}
+
+/// [`resolve_directory`] without its side effect: the LKG cache is read, never written. When the
+/// fresh directory is accepted its raw text comes back with the outcome, for the caller to pass
+/// to [`commit_cache`] once it keeps the result. A caller that may still drop the result (the
+/// straggler deadline of a multi-Elder refresh) uses this, so a dropped answer never becomes the
+/// next refresh's rollback floor.
+pub fn resolve_directory_deferred(
+    fresh: Result<String, String>,
+    cache_path: Option<&Path>,
+    signer: &str,
+    max_age: MaxAge,
+    now_ms: u64,
+) -> Result<(LoadOutcome, Option<String>), String> {
     // The LKG cache doubles as the monotonic `issued` floor for the rollback guard.
     let cached = read_verified_cache(cache_path, signer);
     let floor = cached.as_ref().map(|d| d.dir.issued).unwrap_or(0);
@@ -602,10 +640,9 @@ pub fn resolve_directory(
                         (max + max_age.skew_ms) / 1000
                     )
                 } else {
-                    // Accept: overwrite the LKG cache (raising the floor).
-                    write_cache(cache_path, &raw);
+                    // Accept: the caller overwrites the LKG cache (raising the floor).
                     let checked = document.check_listed(Some(now_ms / 1000));
-                    return Ok(LoadOutcome::new(checked, Source::Fresh, None));
+                    return Ok((LoadOutcome::new(checked, Source::Fresh, None), Some(raw)));
                 }
             }
             Err(e) => e,
@@ -617,10 +654,13 @@ pub fn resolve_directory(
     match cached {
         // The last-known-good copy outlives its announces when every source is down, so only
         // the signature rows apply to it (WIRE-SPEC 4.5).
-        Some(document) => Ok(LoadOutcome::new(
-            document.check_listed(None),
-            Source::Cache,
-            Some(fresh_reject),
+        Some(document) => Ok((
+            LoadOutcome::new(
+                document.check_listed(None),
+                Source::Cache,
+                Some(fresh_reject),
+            ),
+            None,
         )),
         None => Err(format!(
             "no verifiable directory (fresh: {fresh_reject}; no valid cache)"

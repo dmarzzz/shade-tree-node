@@ -19,8 +19,13 @@ use crate::registry::{listed_within, Entry, Registry, MAX_LISTED_ANNOUNCES_TOTAL
 use crate::signer::Signer;
 
 const DIRECTORY_VERSION: u64 = 1;
-/// Client HTTP response cap for `/directory` (matches `shadenet::dircache::MAX_HTTP_RESP`).
-const MAX_DIRECTORY_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// Client HTTP response cap for `/directory` (matches `shadenet::dircache::MAX_HTTP_RESP`). Both
+/// clients count the status line and the headers against it, not only the body.
+pub(crate) const MAX_DIRECTORY_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// Bytes of the response cap left to the HTTP framing of `/directory` (status line, content
+/// type and length, ETag, the canopy headers and the date hyper adds, about 250 bytes today).
+/// The body is budgeted against the cap minus this reserve (WIRE-SPEC 4.5).
+pub(crate) const DIRECTORY_FRAMING_RESERVE: usize = 1024;
 
 /// A served directory: its bytes, its ETag and what the delta protocol needs to remember.
 pub(crate) struct Served {
@@ -135,9 +140,21 @@ impl Canopy {
                 .len()
                 .saturating_add(base_gateways_len)
                 .saturating_add(suffix_len);
-            let remaining = MAX_DIRECTORY_RESPONSE_BYTES.saturating_sub(base_total);
+            let body_cap = MAX_DIRECTORY_RESPONSE_BYTES - DIRECTORY_FRAMING_RESERVE;
+            let remaining = body_cap.saturating_sub(base_total);
             let budget = MAX_LISTED_ANNOUNCES_TOTAL_BYTES.min(remaining);
             if budget == 0 {
+                // The entries alone fill the response cap: the directory is served without any
+                // announce copy and clients refuse it as oversized. Only `max_entries` bounds
+                // this; an operator keeps it low enough for the fleet (WIRE-SPEC 4.5).
+                if base_total > body_cap {
+                    tracing::warn!(
+                        bytes = base_total,
+                        cap = body_cap,
+                        entries = base.len(),
+                        "the directory is past the client response cap even without announces"
+                    );
+                }
                 return (base, signed);
             }
             let listed = listed_within(live, budget);

@@ -20,6 +20,19 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
   (`MAX_LISTED_ANNOUNCES_TOTAL_BYTES`, WIRE-SPEC 4.5), smallest first. About 500 announces padded
   to the 4096-byte per-announce cap used to push `/directory` past the 2 MiB a client reads.
   Entries over the budget are served without their announce, as legacy entries.
+- Both Elders, Node and Rust, now apply the same budget, and both budget the body against the
+  client's 2 MiB cap less a 1 KiB reserve for the status line and headers. Both clients count
+  the headers against the cap, so a directory whose body fit exactly was still refused. When the
+  entries alone pass the cap, the directory is served without copies and logged; `maxEntries`
+  bounds that case (WIRE-SPEC 4.5).
+- The JS client checks each Elder's canopy once, at its arrival time, and uses that one result
+  for the deadline and for the union. It read the clock before the fetch, so an announce that
+  expired in transit could start the deadline and then leave the union empty.
+- The Rust client no longer writes a canopy to the last-known-good cache from inside the
+  verification task. A verification still running when the deadline fired could still write its
+  canopy and set the next refresh's rollback floor. Only answers the refresh keeps are written.
+- Both Elders check the registry count cap again just before the insert. A burst of new onions
+  whose stake checks overlapped could each pass the early check and exceed `maxEntries`.
 - A Rust conformance test pins `FUTURE_SKEW` to the `selfVerifyingEntry` vector and checks both
   sides of the boundary. The vector's `nowFuture` is 601 s out, so the suite passed at 120 s too.
 

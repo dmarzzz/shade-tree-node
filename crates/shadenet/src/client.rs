@@ -117,8 +117,17 @@ struct CanopySnapshot {
 /// Elder would otherwise hold every refresh for the whole `tor_timeout`.
 const ELDER_DEADLINE: Duration = Duration::from_secs(3);
 
-/// One source's answer: its signer set and the resolved canopy.
-type SourceResult = (String, Result<dircache::LoadOutcome, String>);
+/// One source's answer: its signer set, the resolved canopy and, when the fresh canopy was
+/// accepted, the cache write still to commit (its path and raw text).
+type SourceResult = (
+    String,
+    Result<dircache::LoadOutcome, String>,
+    Option<(PathBuf, String)>,
+);
+
+/// A test hook run inside the blocking verification of each source, with its signer set.
+#[cfg(test)]
+type VerifyHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Add one Elder's active incidents to the union, once per incident id.
 fn merge_incidents(
@@ -375,6 +384,8 @@ pub struct Client {
     canopy: Mutex<Option<CanopySnapshot>>,
     /// Highest `issued` accepted per canopy source (keyed by its signer set).
     canopy_floors: StdMutex<std::collections::HashMap<String, u64>>,
+    #[cfg(test)]
+    verify_hook: StdMutex<Option<VerifyHook>>,
     members: Mutex<BTreeMap<MemberKey, MemberSnapshot>>,
     health: StdMutex<(HealthCache, HashSet<String>)>,
     rotation: StdMutex<SmoothWeightedState>,
@@ -501,6 +512,8 @@ impl Client {
             transport,
             canopy: Mutex::new(None),
             canopy_floors: StdMutex::new(std::collections::HashMap::new()),
+            #[cfg(test)]
+            verify_hook: StdMutex::new(None),
             members: Mutex::new(BTreeMap::new()),
             health: StdMutex::new((cache, HashSet::new())),
             rotation: StdMutex::new(SmoothWeightedState::default()),
@@ -789,19 +802,40 @@ impl Client {
                 let cache_path = self.canopy_cache_path(source, only);
                 let signers = source.signers().to_string();
                 let max_age = self.config.max_age;
-                let outcome = tokio::task::spawn_blocking(move || {
-                    dircache::resolve_directory(
+                #[cfg(test)]
+                let hook = self
+                    .verify_hook
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                // Verification has no side effect: the deadline below can drop this future, but
+                // not a blocking task already running, so the cache write is committed only for
+                // a result the refresh keeps (#411).
+                let resolved = tokio::task::spawn_blocking(move || {
+                    #[cfg(test)]
+                    if let Some(hook) = hook {
+                        hook(&signers);
+                    }
+                    dircache::resolve_directory_deferred(
                         fresh,
                         cache_path.as_deref(),
                         &signers,
                         max_age,
                         now_ms(),
                     )
+                    .map(|(outcome, accepted)| {
+                        let commit = cache_path.zip(accepted);
+                        (outcome, commit)
+                    })
                 })
                 .await
                 .map_err(|e| e.to_string())
                 .and_then(|result| result);
-                (index, source.signers().to_string(), outcome)
+                let (outcome, commit) = match resolved {
+                    Ok((outcome, commit)) => (Ok(outcome), commit),
+                    Err(error) => (Err(error), None),
+                };
+                (index, source.signers().to_string(), outcome, commit)
             });
         // The same rule as the JS client (`fetchCanopiesFromElders`): every source is asked at
         // once, and once one of them serves a live canopy the rest get `ELDER_DEADLINE` to
@@ -815,7 +849,7 @@ impl Client {
             tokio::select! {
                 biased;
                 next = pending.next() => {
-                    let Some((index, signers, outcome)) = next else { break };
+                    let Some((index, signers, outcome, commit)) = next else { break };
                     if deadline.is_none() && self.starts_deadline(&signers, &outcome) {
                         deadline = Some(Box::pin(tokio::time::sleep(ELDER_DEADLINE)));
                     }
@@ -824,7 +858,7 @@ impl Client {
                     if let (Ok(_), CanopySource::Elder { onion, signers }) = (&outcome, &sources[index]) {
                         feeds.push(self.incident_feed(onion, signers));
                     }
-                    results[index] = Some((signers, outcome));
+                    results[index] = Some((signers, outcome, commit));
                 }
                 Some(feed) = feeds.next(), if !feeds.is_empty() => merge_incidents(&mut incidents, feed),
                 () = async { deadline.as_mut().expect("armed").await }, if deadline.is_some() => break,
@@ -846,11 +880,12 @@ impl Client {
 
         let mut accepted = Vec::new();
         let mut errors = Vec::new();
+        let mut commits = Vec::new();
         {
             let mut floors = self.canopy_floors.lock().unwrap_or_else(|p| p.into_inner());
             for (source, result) in sources.iter().zip(results) {
                 let label = source.label();
-                let Some((signers, outcome)) = result else {
+                let Some((signers, outcome, commit)) = result else {
                     errors.push(format!(
                         "{label}: no answer within {}s of the first live canopy",
                         ELDER_DEADLINE.as_secs()
@@ -868,7 +903,10 @@ impl Client {
                             ));
                             continue;
                         }
-                        floors.insert(signers, outcome.dir.issued);
+                        floors.insert(signers.clone(), outcome.dir.issued);
+                        if let Some((path, raw)) = commit {
+                            commits.push((path, signers, outcome.dir.issued, raw));
+                        }
                         if !outcome.dropped.is_empty() {
                             tracing::warn!(
                                 source = %label,
@@ -891,6 +929,15 @@ impl Client {
                     Err(error) => errors.push(format!("{label}: {error}")),
                 }
             }
+        }
+        if !commits.is_empty() {
+            // Only retained answers that passed the in-memory floor reach the LKG cache.
+            let _ = tokio::task::spawn_blocking(move || {
+                for (path, signers, issued, raw) in commits {
+                    dircache::commit_cache(&path, &signers, issued, &raw);
+                }
+            })
+            .await;
         }
         if accepted.is_empty() {
             self.counters
@@ -3988,6 +4035,14 @@ mod tests {
     /// A client of a two-Elder network (signer seeds 1 and 2), each Elder answering with
     /// its canopy after its delay.
     fn two_elders(first: (Duration, String), second: (Duration, String)) -> Client {
+        two_elders_cached(first, second, None)
+    }
+
+    fn two_elders_cached(
+        first: (Duration, String),
+        second: (Duration, String),
+        cache_dir: Option<PathBuf>,
+    ) -> Client {
         let mut record: serde_json::Value =
             serde_json::from_str(crate::profile::SEPOLIA_DEPLOYMENT).unwrap();
         let mut served = HashMap::new();
@@ -4004,7 +4059,7 @@ mod tests {
         record["elder"] = elders[0].clone();
         record["elders"] = elders.into();
         let config = Config::builder()
-            .cache_dir(None)
+            .cache_dir(cache_dir)
             .network(crate::Network::from_json("two-elders", &record.to_string()).unwrap())
             .members(Members::File(PathBuf::from("members.json")))
             .detect_own_nodes(false)
@@ -4055,6 +4110,67 @@ mod tests {
         );
         client.refresh_canopy().await.unwrap();
         assert_eq!(listed_nodes(&client).await.len(), 2);
+    }
+
+    /// #411 (review round 2): the deadline can fire while a source's canopy is still being
+    /// verified on the blocking pool. Dropping the waiting future does not stop that task, so
+    /// it must not write the last-known-good cache; only the answers the refresh keeps do.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_canopy_dropped_at_the_deadline_during_verification_never_reaches_the_cache() {
+        let dir =
+            std::env::temp_dir().join(format!("shadenet-deadline-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let client = two_elders_cached(
+            (NOW, signed_canopy(1, &[10], false)),
+            (NOW, signed_canopy(2, &[20], false)),
+            Some(dir.clone()),
+        );
+        let slow_signers = hex::encode(shadenet_proto::ed25519_public_key(&[2; 32]));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (finished, done) = std::sync::mpsc::channel::<()>();
+        let held = Arc::new(StdMutex::new(held));
+        let finished = Arc::new(StdMutex::new(finished));
+        let hook: VerifyHook = Arc::new(move |signers: &str| {
+            if signers == slow_signers {
+                let _ = held.lock().unwrap().recv();
+                let _ = finished.lock().unwrap().send(());
+            }
+        });
+        *client.verify_hook.lock().unwrap() = Some(hook);
+
+        let started = std::time::Instant::now();
+        client.refresh_canopy().await.unwrap();
+        assert!(started.elapsed() >= ELDER_DEADLINE);
+        assert_eq!(listed_nodes(&client).await, vec![onion_of_seed(10)]);
+        let problem = client
+            .canopy
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .fresh_error
+            .clone();
+        assert!(problem.unwrap().contains("no answer within 3s"));
+
+        // The dropped verification now runs to completion on the blocking pool.
+        release.send(()).unwrap();
+        done.recv_timeout(Duration::from_secs(10)).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let cache_of = |seed: u8| {
+            let source = CanopySource::Elder {
+                onion: onion_of_seed(seed),
+                signers: hex::encode(shadenet_proto::ed25519_public_key(&[seed; 32])),
+            };
+            client.canopy_cache_path(&source, false).unwrap()
+        };
+        assert!(cache_of(1).exists(), "the kept answer is cached");
+        assert!(
+            !cache_of(2).exists(),
+            "the answer dropped at the deadline left no rollback floor behind"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #411: a just-restarted Elder answers first with an empty or all-expired canopy. It

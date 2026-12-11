@@ -145,6 +145,10 @@ pub(crate) struct Registry {
     max_entries: usize,
     min_reannounce_secs: u64,
     store: Option<PathBuf>,
+    /// Test hook: every admission waits here after verification, before it takes the insert
+    /// lock, so a test can line up concurrent admissions at the one point that matters.
+    #[cfg(test)]
+    before_insert: Mutex<Option<Arc<tokio::sync::Barrier>>>,
 }
 
 /// An announce parsed leniently, with the reason the JavaScript verifier would give for a
@@ -277,6 +281,8 @@ impl Registry {
             max_entries: settings.max_entries,
             min_reannounce_secs: settings.min_reannounce_secs,
             store: settings.store,
+            #[cfg(test)]
+            before_insert: Mutex::new(None),
         }
     }
 
@@ -405,8 +411,28 @@ impl Registry {
             last_at: now,
         };
         let onion = announce.onion.clone();
+        #[cfg(test)]
+        {
+            let barrier = self
+                .before_insert
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(barrier) = barrier {
+                barrier.wait().await;
+            }
+        }
         {
             let mut inner = self.lock();
+            // The early capacity check ran before the signature and stake checks, which await;
+            // other admissions may have filled the registry since. Check again under the insert
+            // lock so `max_entries` holds across concurrent verifications.
+            if !inner.live.contains_key(&onion) && inner.live.len() >= self.max_entries {
+                self.sweep_inner(&mut inner, now);
+                if inner.live.len() >= self.max_entries {
+                    return reject("registry-full".into());
+                }
+            }
             if !matches!(source, Source::Gossip { .. }) {
                 inner.nonces.insert(replay_key, now);
             }
@@ -1001,6 +1027,38 @@ pub(crate) mod tests {
             ),
             "accepted",
             "a listed onion still refreshes when full"
+        );
+    }
+
+    /// The count cap holds across admissions that pass the early check together and finish
+    /// their (awaiting) stake verification in any order: the insert rechecks it under the lock.
+    #[tokio::test]
+    async fn the_count_cap_holds_across_concurrent_verifications() {
+        let now = 7_000_000;
+        let registry = make(mock(None), false, 900, 1, 0, now);
+        *registry.before_insert.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(2)));
+        let (a, b) = (Node::new(31), Node::new(32));
+        let (ra, rb) = (
+            raw(&a.announce(100, now, "c1", None, None)),
+            raw(&b.announce(100, now, "c2", None, None)),
+        );
+        let (first, second) =
+            tokio::join!(registry.announce(&ra, now), registry.announce(&rb, now));
+        let mut outcomes = vec![reason(first), reason(second)];
+        outcomes.sort();
+        assert_eq!(outcomes, vec!["accepted", "registry-full"]);
+        assert_eq!(registry.size(), 1, "max_entries is a hard cap");
+
+        // An onion already listed still refreshes through the same final check.
+        *registry.before_insert.lock().unwrap() = None;
+        let listed = if registry.has(&a.onion) { &a } else { &b };
+        assert_eq!(
+            reason(
+                registry
+                    .announce(&raw(&listed.announce(100, now, "c3", None, None)), now)
+                    .await
+            ),
+            "accepted"
         );
     }
 
