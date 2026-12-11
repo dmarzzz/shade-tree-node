@@ -201,6 +201,64 @@ fail-closed preflight and process-scoped proxy variables:
 shade-tree run --proxy http://127.0.0.1:8118 -- your-agent
 ```
 
+### Tor bridges, for a network that blocks Tor
+
+Embedded Tor dials the public Tor relays directly. On a network that blocks them, bootstrap times
+out. Bridge support is an opt-in cargo feature, so only the people who need it compile it in; the
+released binaries and the client image are built with `--features live` only and have none:
+
+```bash
+cargo build --release -p shadenet-cli --features bridges
+
+export SHADENET_BRIDGES='obfs4 192.0.2.8:9001 <fingerprint> cert=<cert> iat-mode=0'
+./target/release/shadenet doctor
+```
+
+Bridge lines come from [bridges.torproject.org](https://bridges.torproject.org/) or from whoever
+runs a bridge for you. Give them with `SHADENET_BRIDGES` (comma-separated), a repeated
+`--bridge '<line>'`, or `bridges = ["...", "..."]` in `config.toml`. obfs4 and WebTunnel lines
+run through a helper program (`obfs4proxy`, `webtunnel-client` or `lyrebird`), found on PATH or
+named by `SHADENET_BRIDGE_HELPER` / `--bridge-helper` / `bridge_helper`; a plain line with no
+transport name needs none. A helper that serves several transports (`lyrebird`) runs once, as one
+managed transport per distinct program. A nonempty `SHADENET_BRIDGES` that names no line (for
+example `,`) is an error, not "no bridges", so it never cancels the `config.toml` list.
+
+When bridges are configured, the client's own embedded Tor is built with them and with bridges
+explicitly enabled, so it does not bootstrap directly. One-shot commands (`fetch`, `status`,
+`plan`) then do not use an already-running `shadenet proxy`: the proxy cannot report which
+bridges its Tor started with, so the command starts its own bridged client instead, and an
+unusable bridge setting (a malformed line, a helper with no line, a missing helper) is an error
+before the proxy is contacted. `shadenet run` only ever hands its child a running proxy, so with
+any bridge setting in `SHADENET_BRIDGES`, `SHADENET_BRIDGE_HELPER` or `config.toml` (or one that
+cannot be read) it exits with status 2 before it checks the proxy or starts the command; start
+`shadenet proxy` with your bridges yourself and point the agent's `HTTPS_PROXY` at it. A bridge
+variable whose value is not valid UTF-8 is an error that names the variable, never read as
+unset. Empty bridge declarations (an empty environment value or `bridges = []`) also stop
+`run` and count as a selection for `init`. An empty environment list never erases file lines.
+An empty or whitespace-only helper is invalid, not absent. A build without the feature refuses bridge
+lines with a `config` error that names
+`--features bridges`, rather than ignoring them.
+
+`init`'s network check runs under the bridge policy of the config you selected (`--config`,
+`SHADENET_CONFIG`). The selection includes environment overrides. If it declares neither field, the
+destination supplies its own policy. Otherwise `bridges` and `bridge_helper` form a pair: a destination
+`config.toml` that sets neither takes them, one that sets the same pair is checked as is, and
+one that sets any other pair (including `bridges = []`) skips the check with a message instead
+of checking with no bridges or with other ones. A destination that cannot be read also skips
+the check. `init` never rewrites an existing `config.toml`.
+
+Error messages and `doctor` do not repeat bridge lines. A `config.toml` parse error names the
+file, the line and column, and a fixed description (unknown key, wrong type, key set twice, not
+valid TOML); it does not quote the file's text. The helper
+program, its directory and PATH are trusted local inputs: whoever can write them decides what
+runs with your bridge lines, so keep them owner- or root-owned. `bridge_helper` must be an
+absolute path (`~/` is expanded); a relative one is refused.
+
+In code: `Config::builder().bridges(vec![...]).bridge_helper(Some(path))`, then `Client::new`.
+`Client::with_transport` uses the transport you pass as is and does not apply `config.bridges`
+to it; build that transport with `transport::Client::with_tor_settings(.., config.bridge_settings()?)`
+if it must use bridges (the plain `transport::Client::new` dials Tor directly).
+
 ## Option D: in-process Rust client (the `shadenet` SDK)
 
 Rust services that own their networking can use the `shadenet` crate, the same

@@ -33,6 +33,9 @@ path = "src/bin/shade-tree.rs"
 # artifacts land only in the `live` build — the default deterministic binary never pulls
 # shadenet-rln at all, so it stays small.
 live = ["dep:shadenet-rln", "shadenet-rln/embedded-artifacts", "shadenet/live", "dep:tokio", "dep:reqwest", "dep:num-bigint", "dep:getrandom"]
+# Tor bridges (#421): `cargo build --release -p shadenet-cli --features bridges` for a network that
+# blocks Tor. Off in the released binaries, which are built with `live` only.
+bridges = ["live", "shadenet/bridges"]
 # Session tickets (#103) stay off until the economics pass decides on them.
 session-tickets = ["shadenet/session-tickets"]
 

@@ -126,6 +126,73 @@ echo '<onion>' >> ~/.config/shadenet/avoid-nodes   # on the laptop
 `SHADENET_AVOID_NODES` does the same for one session. Selection fails closed with
 `only-own-nodes` rather than exit through a listed node.
 
+## If your network blocks Tor
+
+Some ISPs, campuses and countries block connections to the public Tor relays. The node then
+stops at `tor did not bootstrap within the timeout`. Give it bridge lines, which you get from
+[bridges.torproject.org](https://bridges.torproject.org/) or from someone who runs a bridge for
+you:
+
+```bash
+-e SHADENET_BRIDGES='obfs4 192.0.2.8:9001 <fingerprint> cert=<cert> iat-mode=0,obfs4 192.0.2.9:443 <fingerprint> cert=<cert> iat-mode=0'
+```
+
+or `bridges = ["obfs4 ...", "obfs4 ..."]` in `node.toml`. Lines are separated by commas, with or
+without the leading `Bridge` word. Each one needs a numeric `address:port` and the bridge's
+40-character fingerprint; anything else (port 0, `#`, `\`, a control character, or a value
+such as `,` that names no line) is refused at start. The node writes `UseBridges 1`, one `Bridge`
+line each and one `ClientTransportPlugin` line per distinct helper program (a `lyrebird` that
+serves obfs4 and WebTunnel is one line) into its Tor configuration, `<state>/torrc`, which it
+replaces atomically through a fresh temporary file and never writes through a symlink. On Unix
+the file is created owner-only (0600); on other platforms it takes the directory's default
+permissions. `check --probe` starts its temporary Tor with the settings `check` already
+verified, never looked up a second time. `shadenet-node check` reports the line count and the
+helper program it found, not the lines.
+
+While bridges are configured, the node does not relay Tor's own log text, which can quote a
+bridge line in forms a filter cannot be sure to catch. Its log shows only Tor's bootstrap
+progress as a percentage (`bootstrapped 50%`), and for
+each Tor warning or error a fixed label (`warning (bridge)`, `warning (pluggable transport)`,
+`warning (network)`, `warning (other)`). A failed `check` reports the number of Tor warning
+lines and their labels. Tor's full text stays in `<state>/tor.log`, which does contain bridge
+details; read it there, and treat it like the bridge lines themselves.
+
+Bridges apply only to the Tor the node starts itself, with `SHADENET_RECORD` set. A node on the
+advanced layer (no record, a Tor you run yourself) refuses to start when any bridge setting is
+present (`SHADENET_BRIDGES`, `SHADENET_BRIDGE_HELPER`, their `SHADE_TREE_*` names, or
+`bridges`/`bridge_helper` in `node.toml`), because it cannot put them into your Tor or confirm
+that your Tor uses them; configure `UseBridges`, `Bridge` and `ClientTransportPlugin` in that
+Tor's own torrc instead. A bridge variable whose value is not valid UTF-8 is an error that names
+the variable, never read as unset. Empty declarations count, including an empty environment
+value or `bridges = []`. In both node modes the legacy bridge names are errors: use
+`SHADENET_BRIDGES` and `SHADENET_BRIDGE_HELPER` instead. On managed nodes an empty list in the
+environment inherits file lines; an empty or whitespace-only helper is invalid.
+
+The helper program is run by Tor with your bridge lines. Its path, given or found on PATH, must
+be one plain token (no spaces, `#`, `\`, `"` or control characters), and it, its directory and
+PATH are trusted inputs: keep them root- or owner-owned.
+
+Which kind of bridge suits a node:
+
+- **obfs4** is the default choice. The traffic looks like random bytes, the bridges are
+  long-lived servers with capacity to spare, and the image ships the helper (`obfs4proxy`).
+- **WebTunnel** makes the traffic look like HTTPS to an ordinary website and gets through where
+  obfs4 is fingerprinted. The image does not ship its helper: install `webtunnel-client` (or
+  `lyrebird`, which speaks both) in a derived image and it is found on PATH, or point
+  `SHADENET_BRIDGE_HELPER` at its absolute path.
+- **A private bridge** (one you or a friend run, never published) is the most reliable: nobody
+  else is on it, and it is on no blocklist. A plain line with no transport name works when the
+  network blocks only the published relay addresses, and needs no helper.
+- **Snowflake is not for a node.** Its proxies are volunteers' browser tabs that come and go
+  within minutes and offer little bandwidth each. A person browsing rides that out; a node is a
+  long-running onion service that carries other people's tunnels, so every proxy that leaves
+  cuts them, and the node would hold capacity that volunteers give for people who have no other
+  way out. The image has no Snowflake helper and the node names none.
+
+A bridge sees your IP address and that you speak Tor to it, as a guard relay would. A bridge line
+is close to a secret: anyone who has it can use the bridge and can get it blocked, so keep it out
+of shared logs and screenshots.
+
 ## Pausing and stopping
 
 - **Pause** without losing the onion: create the drain flag. The node announces `draining`,

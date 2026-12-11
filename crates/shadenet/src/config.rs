@@ -125,6 +125,13 @@ pub struct Config {
     pub canopy_max_stale: Duration,
     /// Arti state and cache directories. `None` uses ShadeNet's own defaults.
     pub tor_directories: Option<(PathBuf, PathBuf)>,
+    /// Tor bridge lines (#421) for a network that blocks Tor, as BridgeDB or a bridge operator
+    /// hands them out. Needs a build with the `bridges` cargo feature; without it a non-empty
+    /// list is a configuration error. Empty (the default) dials the Tor network directly.
+    pub bridges: Vec<String>,
+    /// The pluggable-transport helper program (`obfs4proxy`, `lyrebird`, `webtunnel-client`) the
+    /// bridge lines' transports run through, as an absolute path. `None` looks on PATH.
+    pub bridge_helper: Option<PathBuf>,
     /// Fixed per-request nonce (reproducible runs). `None` draws a random one per tunnel.
     pub nonce: Option<String>,
     /// Session tickets (#103): off until the economics pass turns them on.
@@ -180,6 +187,18 @@ impl Config {
         self.discovery == Discovery::Network
             && self.members == Members::Auto
             && self.leaf_source.is_none()
+    }
+
+    /// The bridge lines paired with the helper program each transport runs through (looked up
+    /// on PATH unless `bridge_helper` names it). Empty when no bridge is configured; an error
+    /// when a line is malformed, a helper is missing, or this build has no `bridges` feature.
+    pub fn bridge_settings(&self) -> Result<crate::bridges::Settings, Error> {
+        let lines = crate::bridges::check_lines(&self.bridges).map_err(Error::Config)?;
+        if lines.is_empty() {
+            return Ok(crate::bridges::Settings::default());
+        }
+        crate::bridges::Settings::resolve(lines, self.bridge_helper.as_deref())
+            .map_err(Error::Config)
     }
 
     /// True when `Members::Auto` means the record's own staking set: the record's canopy, or a
@@ -316,6 +335,8 @@ impl Default for ConfigBuilder {
                 member_refresh: Duration::from_secs(30),
                 canopy_max_stale: Duration::from_secs(3600),
                 tor_directories: default_tor_directories(),
+                bridges: Vec::new(),
+                bridge_helper: None,
                 nonce: None,
                 session_tickets: false,
                 circuit_per_tunnel: false,
@@ -384,6 +405,14 @@ impl ConfigBuilder {
     setter!(member_refresh: Duration);
     setter!(canopy_max_stale: Duration);
     setter!(tor_directories: Option<(PathBuf, PathBuf)>);
+    setter!(
+        /// Tor bridge lines; needs a build with the `bridges` cargo feature.
+        bridges: Vec<String>
+    );
+    setter!(
+        /// The pluggable-transport helper program, as an absolute path (default: looked up on PATH).
+        bridge_helper: Option<PathBuf>
+    );
     setter!(nonce: Option<String>);
     setter!(
         /// Passphrase for an encrypted identity file.
@@ -460,6 +489,9 @@ impl ConfigBuilder {
                 "avoid_nodes entry {bad:?} is not a v3 onion"
             )));
         }
+        // the same rule the CLI applies before it would use a running proxy (#421)
+        crate::bridges::check_policy(&config.bridges, config.bridge_helper.as_deref())
+            .map_err(Error::Config)?;
         if let Some(nonce) = &config.nonce {
             if nonce.len() != 32 || hex::decode(nonce).is_err() {
                 return Err(Error::Config("nonce must be 32 hex characters".into()));
@@ -515,6 +547,85 @@ mod tests {
             .build()
             .unwrap();
         assert!(rpc_only.uses_public_profile());
+    }
+
+    const BRIDGE: &str = "192.0.2.7:443 0123456789ABCDEF0123456789ABCDEF01234567";
+
+    #[test]
+    fn bridge_lines_are_validated_when_the_config_is_built() {
+        let none = Config::builder().build().unwrap();
+        assert!(none.bridges.is_empty() && none.bridge_helper.is_none());
+        assert!(none.bridge_settings().unwrap().is_empty());
+        // a malformed line is refused in every build, and the error does not repeat it
+        for bad in [
+            "bridge.example.com:443 0123456789ABCDEF0123456789ABCDEF01234567".to_string(),
+            format!("{BRIDGE}\nSocksPort 0.0.0.0:9050"),
+        ] {
+            let Err(error) = Config::builder().bridges(vec![BRIDGE.into(), bad]).build() else {
+                panic!("a malformed bridge line builds")
+            };
+            assert_eq!(error.code(), "config");
+            assert!(error.to_string().contains("bridge line 2 "), "{error}");
+            assert!(!error.to_string().contains("SocksPort"), "{error}");
+        }
+        let Err(helper_alone) = Config::builder()
+            .bridge_helper(Some("/usr/bin/obfs4proxy".into()))
+            .build()
+        else {
+            panic!("a helper with no bridge builds")
+        };
+        assert!(helper_alone.to_string().contains("no bridge lines"));
+    }
+
+    #[cfg(not(feature = "bridges"))]
+    #[test]
+    fn bridge_lines_on_a_build_without_the_feature_name_the_feature() {
+        let Err(error) = Config::builder().bridges(vec![BRIDGE.into()]).build() else {
+            panic!("bridge lines build without the bridges feature")
+        };
+        assert_eq!(error.code(), "config");
+        assert_eq!(error.exit_code(), 2);
+        let text = error.to_string();
+        assert!(text.contains("1 bridge line(s) are configured"), "{text}");
+        assert!(text.contains("--features bridges"), "{text}");
+        assert!(
+            !text.contains("192.0.2.7"),
+            "the error repeats the line: {text}"
+        );
+        assert!(error.explain().fix.contains("--features bridges"));
+        // the fields are public: a config that skipped `build` is still refused
+        let mut config = Config::builder().build().unwrap();
+        config.bridges = vec![BRIDGE.into()];
+        let error = config.bridge_settings().unwrap_err();
+        assert!(error.to_string().contains("--features bridges"), "{error}");
+    }
+
+    #[cfg(feature = "bridges")]
+    #[test]
+    fn bridge_lines_build_and_resolve_with_the_feature() {
+        let config = Config::builder()
+            .bridges(vec![format!("Bridge {BRIDGE}")])
+            .build()
+            .unwrap();
+        let settings = config.bridge_settings().unwrap();
+        assert_eq!(settings.lines.len(), 1);
+        assert_eq!(settings.lines[0].as_str(), BRIDGE);
+        assert!(
+            settings.helpers.is_empty(),
+            "a plain bridge needs no helper"
+        );
+        // a transport whose helper is not an executable file is a configuration error
+        let config = Config::builder()
+            .bridges(vec![format!("obfs4 {BRIDGE} cert=x iat-mode=0")])
+            .bridge_helper(Some("/nonexistent/shadenet-test/obfs4proxy".into()))
+            .build()
+            .unwrap();
+        let error = config.bridge_settings().unwrap_err();
+        assert_eq!(error.code(), "config");
+        assert!(
+            error.to_string().contains("is not an executable file"),
+            "{error}"
+        );
     }
 
     fn onion() -> Discovery {

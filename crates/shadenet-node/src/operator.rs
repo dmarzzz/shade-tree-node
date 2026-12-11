@@ -66,10 +66,6 @@ impl Findings {
     }
 }
 
-fn process_env(name: &str) -> Option<String> {
-    std::env::var(name).ok()
-}
-
 fn log(message: &str) {
     eprintln!("[shadenet-node] {message}");
 }
@@ -206,7 +202,20 @@ fn short(text: &str) -> String {
 /// Returns whether the node is ready to run.
 fn check(probe: bool, as_json: bool) -> Result<bool, Error> {
     let mut findings = Findings(Vec::new());
-    let resolved = knobs::load(&process_env).map_err(Error::Operator)?;
+    let resolved = match knobs::load_process() {
+        Ok(resolved) => resolved,
+        Err(message) => {
+            if as_json {
+                println!(
+                    "{}",
+                    json!({"ok": false, "findings": [{"level": "fail", "what": message}], "knobs": {}, "env": {}})
+                );
+            } else {
+                println!(" FAIL  config: {message}");
+            }
+            return Ok(false);
+        }
+    };
     for error in &resolved.errors {
         findings.fail(format!("config: {error}"));
     }
@@ -298,6 +307,8 @@ fn check(probe: bool, as_json: bool) -> Result<bool, Error> {
         env = record::derive_env(knobs, record, &explicit_vars(), &hs_dir);
     }
     let tor_info = tor::info();
+    // the bridge settings resolved once, here; `--probe` starts Tor with exactly these
+    let mut resolved_bridges: Option<shadenet::bridges::Settings> = None;
     match &tor_info {
         None => findings
             .fail("tor: not on PATH (the container image bundles it; on a host, apt install tor)"),
@@ -314,11 +325,42 @@ fn check(probe: bool, as_json: bool) -> Result<bool, Error> {
             if knobs.pow && !info.pow {
                 findings.fail("pow: enabled but this Tor has no pow module; set SHADENET_POW=0 or use a Tor built with it");
             }
+            let bridges = match knobs.bridge_settings() {
+                Ok(bridges) => {
+                    if !bridges.is_empty() {
+                        let helpers: Vec<String> = bridges
+                            .helpers
+                            .iter()
+                            .map(|(transport, path)| format!("{transport} via {}", path.display()))
+                            .collect();
+                        findings.ok(format!(
+                            "bridges: {} line(s){}",
+                            bridges.lines.len(),
+                            if helpers.is_empty() {
+                                ", no pluggable transport".to_string()
+                            } else {
+                                format!(", {}", helpers.join(", "))
+                            }
+                        ));
+                    }
+                    bridges
+                }
+                Err(e) => {
+                    // a malformed line is already a knob error above; say the rest here
+                    if !resolved.errors.iter().any(|known| known.contains(&e)) {
+                        findings.fail(format!("bridges: {e}"));
+                    }
+                    shadenet::bridges::Settings::default()
+                }
+            };
+            if !findings.failed() {
+                resolved_bridges = Some(bridges.clone());
+            }
             let torrc = knobs.state.join("torrc.check");
             let written = onion::make_private_dir(&knobs.state.join("tor")).and_then(|()| {
-                std::fs::write(
+                tor::write_private_torrc(
                     &torrc,
-                    tor::render_torrc(&tor::TorrcSettings {
+                    &tor::render_torrc(&tor::TorrcSettings {
                         state_dir: &knobs.state,
                         hs_dir: &hs_dir,
                         gateway_port: GATEWAY_PORT,
@@ -326,11 +368,11 @@ fn check(probe: bool, as_json: bool) -> Result<bool, Error> {
                         pow: knobs.pow && info.pow,
                         fleet_tally_port: None,
                         log_level: "notice",
-                    }),
+                        bridges: &bridges,
+                    })?,
                 )
-                .map_err(|e| format!("write {}: {e}", torrc.display()))
             });
-            match written.and_then(|()| tor::verify_config(&torrc)) {
+            match written.and_then(|()| tor::verify_config(&torrc, &bridges)) {
                 Ok(()) => findings.ok("torrc verifies"),
                 Err(e) => findings.fail(format!("torrc does not verify: {e}")),
             }
@@ -385,7 +427,10 @@ fn check(probe: bool, as_json: bool) -> Result<bool, Error> {
     if probe && !findings.failed() {
         if let (Some(record), Some(info)) = (&record, &tor_info) {
             log("probe: bootstrapping a temporary Tor to reach each Elder Tree (up to 3 minutes)…");
-            probe_elders(knobs, &hs_dir, info, record, &mut findings);
+            match &resolved_bridges {
+                Some(bridges) => probe_elders(knobs, &hs_dir, info, record, bridges, &mut findings),
+                None => findings.fail("probe: bridge settings were not resolved; not probing"),
+            }
         }
     }
     let failed = findings.failed();
@@ -446,9 +491,15 @@ fn check(probe: bool, as_json: bool) -> Result<bool, Error> {
 
 fn explicit_vars() -> BTreeMap<String, String> {
     let knob_names: Vec<&str> = knobs::KNOBS.iter().map(|k| k.env).collect();
-    std::env::vars()
+    // never `std::env::vars`, which panics on a value that is not UTF-8 (#421); such a value is
+    // a knob error from `load_process` already
+    knobs::protected_vars()
+        .into_iter()
         .filter(|(key, value)| {
             !value.trim().is_empty()
+                // the client alias SHADE_TREE_BRIDGES carries bridge lines; the node never
+                // reads it, and it must not reach the printed env (#421)
+                && !key.to_ascii_uppercase().contains("BRIDGE")
                 && (key.starts_with("SHADE_TREE_")
                     || (key.starts_with("SHADENET_") && !knob_names.contains(&key.as_str())))
         })
@@ -461,6 +512,7 @@ fn probe_elders(
     hs_dir: &Path,
     info: &tor::Info,
     record: &Record,
+    bridges: &shadenet::bridges::Settings,
     findings: &mut Findings,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -473,6 +525,8 @@ fn probe_elders(
             return;
         }
     };
+    // the settings `check` resolved and verified: never looked up again, so a helper that
+    // changes between the two can never turn the probe into an unbridged Tor start
     runtime.block_on(async {
         let settings = tor::TorrcSettings {
             state_dir: &knobs.state,
@@ -482,6 +536,7 @@ fn probe_elders(
             pow: knobs.pow && info.pow,
             fleet_tally_port: None,
             log_level: "notice",
+            bridges,
         };
         let mut tor = match tor::start(&settings, PROBE_TIMEOUT).await {
             Ok(tor) => tor,
@@ -523,7 +578,7 @@ fn probe_elders(
 
 /// `identity`: mint (or show) the onion identity without starting.
 fn identity() -> Result<(), Error> {
-    let resolved = knobs::load(&process_env).map_err(Error::Operator)?;
+    let resolved = knobs::load_offline().map_err(Error::Operator)?;
     let hs_dir = resolved.knobs.hs_dir();
     let signer = ensure_identity(&hs_dir).map_err(Error::Operator)?;
     let out = json!({
@@ -571,7 +626,7 @@ fn fetch_local(port: u64, path: &str) -> Option<(bool, String)> {
 
 /// `status [--quiet]`: what a running node is doing. Returns whether it is running.
 fn status(quiet: bool) -> Result<bool, Error> {
-    let resolved = knobs::load(&process_env).map_err(Error::Operator)?;
+    let resolved = knobs::load_offline().map_err(Error::Operator)?;
     let state = &resolved.knobs.state;
     let Some(saved) = status::read(state) else {
         if !quiet {
@@ -633,7 +688,7 @@ fn status(quiet: bool) -> Result<bool, Error> {
 
 /// `retire`: stop announcing; the node leaves every Elder's directory within the TTL.
 fn retire() -> Result<(), Error> {
-    let resolved = knobs::load(&process_env).map_err(Error::Operator)?;
+    let resolved = knobs::load_offline().map_err(Error::Operator)?;
     let state = &resolved.knobs.state;
     let saved = status::read(state);
     let heartbeat_pid = saved

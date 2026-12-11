@@ -9,6 +9,7 @@ use clap::Args;
 use crate::config_file::ConfigFile;
 
 /// Global state every command can read.
+#[derive(Clone)]
 pub struct Context {
     pub network: Option<String>,
     pub file: ConfigFile,
@@ -112,6 +113,14 @@ pub struct NetArgs {
     /// adds to SHADENET_AVOID_NODES, `avoid_nodes` in config.toml and the avoid-nodes file)
     #[arg(long, value_name = "ONION,...", help_heading = "Discovery")]
     pub avoid_nodes: Option<String>,
+    /// Reach Tor through this bridge line (repeatable); needs a build with --features bridges
+    /// [env: SHADENET_BRIDGES, comma-separated] [config.toml: bridges]
+    #[arg(long, value_name = "LINE", help_heading = "Discovery")]
+    pub bridge: Vec<String>,
+    /// Pluggable-transport program for obfs4 or webtunnel bridges (default: found on PATH)
+    /// [env: SHADENET_BRIDGE_HELPER]
+    #[arg(long, value_name = "PATH", help_heading = "Discovery")]
+    pub bridge_helper: Option<PathBuf>,
     /// Require nodes that egress to this port
     #[arg(long, help_heading = "Discovery")]
     pub port: Option<u64>,
@@ -191,7 +200,66 @@ impl Context {
     }
 }
 
+/// Keep an explicit empty list distinct from an absent list until the caller chooses a route.
+pub(crate) struct BridgePolicy {
+    pub lines: Option<Vec<String>>,
+    pub helper: Option<PathBuf>,
+}
+
+impl BridgePolicy {
+    pub fn declared(&self) -> bool {
+        self.lines.is_some() || self.helper.is_some()
+    }
+}
+
 impl NetArgs {
+    /// The bridge lines and helper this command uses (#421): `--bridge`, else
+    /// `SHADENET_BRIDGES`, else `bridges` in config.toml; `--bridge-helper`, else
+    /// `SHADENET_BRIDGE_HELPER`, else `bridge_helper`. A nonempty `SHADENET_BRIDGES` that names no
+    /// line is an error rather than "no bridges", so it never erases the config file's policy.
+    ///
+    /// A bridge variable whose value is not valid UTF-8 is an error (it names the variable, not
+    /// the bytes), never read as unset.
+    pub(crate) fn bridge_policy(&self, ctx: &Context) -> Result<BridgePolicy, String> {
+        let bridges = if !self.bridge.is_empty() {
+            Some(self.bridge.clone())
+        } else {
+            match shadenet::env::var("BRIDGES")? {
+                Some(list) if !list.is_empty() => Some(shadenet::bridges::split_list(&list)?),
+                Some(_) => Some(ctx.file.bridges.clone().unwrap_or_default()),
+                None => ctx.file.bridges.clone(),
+            }
+        };
+        let bridge_helper = match &self.bridge_helper {
+            Some(path) => Some(path.clone()),
+            None => shadenet::env::var("BRIDGE_HELPER")?
+                .map(PathBuf::from)
+                .or_else(|| ctx.file.bridge_helper.clone()),
+        };
+        Ok(BridgePolicy {
+            lines: bridges,
+            helper: bridge_helper,
+        })
+    }
+
+    /// True when this command must reach Tor through bridges. An unusable policy (malformed
+    /// line, missing helper, a helper with no line, a build without the feature, a bridge
+    /// variable that is not valid UTF-8) is an error, never "no bridges". The policy check is
+    /// the one the SDK config builder applies ([`shadenet::bridges::check_policy`]).
+    pub fn requires_bridges(&self, ctx: &Context) -> Result<bool, String> {
+        let policy = self.bridge_policy(ctx)?;
+        let helper = policy.helper;
+        let lines = shadenet::bridges::check_policy(
+            policy.lines.as_deref().unwrap_or_default(),
+            helper.as_deref(),
+        )?;
+        if lines.is_empty() {
+            return Ok(false);
+        }
+        shadenet::bridges::Settings::resolve(lines, helper.as_deref())?;
+        Ok(true)
+    }
+
     /// Build the SDK configuration. `need_identity` makes a missing identity an error.
     pub fn to_config(
         &self,
@@ -417,6 +485,13 @@ impl NetArgs {
                     region: self.region.clone(),
                 });
 
+        // Tor bridges (#421): the flags, then SHADENET_BRIDGES / SHADENET_BRIDGE_HELPER, then
+        // config.toml. The SDK refuses them on a build without the `bridges` feature.
+        let policy = self.bridge_policy(ctx)?;
+        builder = builder
+            .bridges(policy.lines.unwrap_or_default())
+            .bridge_helper(policy.helper);
+
         // Timeouts and pool size.
         if let Some(secs) = shadenet::env::parse::<u64>("TOR_TIMEOUT_SECS").filter(|s| *s > 0) {
             builder = builder.tor_timeout(std::time::Duration::from_secs(secs));
@@ -444,6 +519,71 @@ mod tests {
             network: None,
             file: ConfigFile::default(),
         }
+    }
+
+    const BRIDGE: &str = "192.0.2.7:443 0123456789ABCDEF0123456789ABCDEF01234567";
+
+    #[test]
+    fn a_malformed_bridge_line_is_refused_from_the_flag_and_the_config_file() {
+        let args = NetArgs {
+            bridge: vec![format!("{BRIDGE}\nSocksPort 0.0.0.0:9050")],
+            ..NetArgs::default()
+        };
+        let error = args.to_config(&ctx(), false).unwrap_err();
+        assert!(
+            error.contains("bridge line 1 contains a control character"),
+            "{error}"
+        );
+        let mut context = ctx();
+        context.file.bridges = Some(vec![BRIDGE.into(), "nonsense".into()]);
+        let error = NetArgs::default().to_config(&context, false).unwrap_err();
+        assert!(error.contains("bridge line 2 "), "{error}");
+        assert!(NetArgs::default()
+            .to_config(&ctx(), false)
+            .unwrap()
+            .bridges
+            .is_empty());
+    }
+
+    #[cfg(not(feature = "bridges"))]
+    #[test]
+    fn bridge_lines_on_a_build_without_bridges_name_the_feature() {
+        let args = NetArgs {
+            bridge: vec![BRIDGE.into()],
+            ..NetArgs::default()
+        };
+        let error = args.to_config(&ctx(), false).unwrap_err();
+        assert!(error.contains("--features bridges"), "{error}");
+        let mut context = ctx();
+        context.file.bridges = Some(vec![BRIDGE.into()]);
+        let error = NetArgs::default().to_config(&context, false).unwrap_err();
+        assert!(error.contains("--features bridges"), "{error}");
+    }
+
+    #[cfg(feature = "bridges")]
+    #[test]
+    fn bridge_flags_win_over_the_config_file_and_reach_the_sdk_config() {
+        let mut context = ctx();
+        context.file.bridges = Some(vec![BRIDGE.into()]);
+        context.file.bridge_helper = Some("/usr/bin/obfs4proxy".into());
+        let config = NetArgs::default().to_config(&context, false).unwrap();
+        assert_eq!(config.bridges, vec![BRIDGE.to_string()]);
+        assert_eq!(
+            config.bridge_helper.as_deref(),
+            Some(std::path::Path::new("/usr/bin/obfs4proxy"))
+        );
+        let flag = "192.0.2.9:443 89ABCDEF0123456789ABCDEF0123456789ABCDEF";
+        let args = NetArgs {
+            bridge: vec![flag.into()],
+            bridge_helper: Some("/opt/pt/lyrebird".into()),
+            ..NetArgs::default()
+        };
+        let config = args.to_config(&context, false).unwrap();
+        assert_eq!(config.bridges, vec![flag.to_string()]);
+        assert_eq!(
+            config.bridge_helper.as_deref(),
+            Some(std::path::Path::new("/opt/pt/lyrebird"))
+        );
     }
 
     #[test]

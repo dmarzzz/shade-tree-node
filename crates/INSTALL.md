@@ -286,6 +286,16 @@ cargo build --release -p shadenet-cli
 cargo build --release -p shadenet-cli --features live
 ```
 
+On a network that blocks Tor, build with bridge support instead (the released binaries have
+none) and set `SHADENET_BRIDGES` to your bridge lines. On Windows the helper (`lyrebird.exe`,
+`obfs4proxy.exe`) is found on PATH by its `PATHEXT` extension, or named with an absolute
+`SHADENET_BRIDGE_HELPER`; see
+[CLIENTS.md](../docs/CLIENTS.md#tor-bridges-for-a-network-that-blocks-tor):
+
+```sh
+cargo build --release -p shadenet-cli --features bridges
+```
+
 The result is `target/release/shadenet` and `target/release/shade-tree` (`.exe` on Windows).
 Node.js remains part of the operator stack and some cross-language repository
 tests; it is not required by the installed agent binary.

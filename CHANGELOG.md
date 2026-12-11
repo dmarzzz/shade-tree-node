@@ -4,6 +4,52 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### Tor bridges in the client and the node (#421)
+
+- **Client:** a new opt-in cargo feature, `bridges`, compiles Arti's bridge client and
+  pluggable-transport manager (`cargo build --release -p shadenet-cli --features bridges`). With
+  it, `SHADENET_BRIDGES` (comma-separated), a repeated `--bridge '<line>'`, `bridges = [...]` in
+  `config.toml` or `ConfigBuilder::bridges` make embedded Tor reach the network through those
+  bridges only. obfs4 and WebTunnel lines run through `obfs4proxy`, `webtunnel-client` or
+  `lyrebird` from PATH (by `PATHEXT` extension on Windows), or the program named by
+  `SHADENET_BRIDGE_HELPER` / `--bridge-helper` / `bridge_helper` (absolute). One managed
+  transport runs per distinct helper program.
+- With bridges configured, `fetch`, `status` and `plan` do not reuse a running `shadenet proxy`
+  (it cannot report its Tor settings) and start their own bridged client; a helper with no line
+  is an error before any proxy is contacted, as it is in the SDK config builder. `shadenet run`,
+  which only hands its child a running proxy, exits 2 before the proxy check or the child start
+  when any bridge setting is present or cannot be read. `init`'s network check runs under the
+  selected config's `bridges` + `bridge_helper` as a unit and is skipped, not run unbridged or
+  with other bridges, when an existing destination sets a different pair (`bridges = []`
+  included). A `SHADENET_*` or `SHADE_TREE_*` value that is not valid UTF-8 is now an error
+  naming the variable, not "unset", and no longer panics the environment scan.
+  `Client::with_transport` does not apply `config.bridges` to an injected transport.
+- A build without the feature refuses bridge lines with a `config` error that names
+  `--features bridges`; it never ignores them and dials Tor directly. The released binaries and
+  the client image are built with `--features live` and have no bridge support yet.
+- The Tor bootstrap hint (`transport` error) now says how to use a bridge instead of
+  "a corporate network may need a bridge".
+- **Node:** `SHADENET_BRIDGES` / `bridges` in `node.toml` writes `UseBridges 1`, the `Bridge`
+  lines and one `ClientTransportPlugin` line per distinct helper program into the generated Tor
+  configuration, written atomically through a fresh exclusive temporary file, never through a
+  symlink and created owner-only (0600) on Unix, as is `check`'s `torrc.check`;
+  `SHADENET_BRIDGE_HELPER` / `bridge_helper` names the helper program. `shadenet-node check`
+  reports the line count and the helper found, and fails when a transport has none or its path,
+  given or found on PATH, is not one plain token Tor can execute. `check --probe` reuses the
+  settings `check` verified. The node image now installs `obfs4proxy`.
+- Both sides accept the same lines: a numeric `address:port` (not port 0) and the 40-hex
+  fingerprint are required, and a line with a control character, `#` or `\` is refused, so a
+  value cannot add a directive to the Tor configuration or be cut short by it. A nonempty
+  `SHADENET_BRIDGES` that names no line is an error, not "no bridges". Errors, `check` (text and
+  JSON, including the `SHADE_TREE_BRIDGES` alias), `doctor` and config-file parse errors do not
+  repeat bridge lines: a parse error is the file, line, column and a fixed description. With
+  bridges, the node relays no Tor text, only bootstrap percentages and fixed
+  warning labels. The node's advanced layer (no record, an operator-run Tor) refuses bridge
+  settings even when explicitly empty. Either node mode rejects legacy bridge aliases and names
+  their canonical replacements. A dangling default config symlink fails closed in both binaries.
+- `docs/HOME-NODE.md` says which bridges suit a node (obfs4, WebTunnel, a private bridge) and why
+  Snowflake does not.
+
 ### `shadenet init --dir <relative path>` writes a config that loads (#436)
 
 - `init` wrote the `--dir` value into `config.toml` as given, while the loader resolves relative

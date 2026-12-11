@@ -409,20 +409,28 @@ pub struct LeavesArgs {
 /// refuse to start when the two disagree. Runs before any thread exists.
 fn normalize_environment() -> Result<(), String> {
     use shadenet::env::{LEGACY_PREFIX, PREFIX};
-    let vars: Vec<(String, String)> = std::env::vars().collect();
+    // Validate both prefixes before alias normalization or command dispatch.
+    let vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
     for (key, value) in &vars {
-        let Some(name) = key.strip_prefix(PREFIX) else {
+        if let Some(key) = key.to_str().filter(|key| shadenet::env::is_protected(key)) {
+            if value.to_str().is_none() {
+                return Err(format!("{key}: set but not valid UTF-8 (value not shown)"));
+            }
+        }
+    }
+    for (key, value) in &vars {
+        let Some(name) = key.to_str().and_then(|key| key.strip_prefix(PREFIX)) else {
             continue;
         };
         let legacy = format!("{LEGACY_PREFIX}{name}");
-        match std::env::var(&legacy) {
-            Ok(existing) if existing != *value => {
+        match std::env::var_os(&legacy) {
+            Some(existing) if existing != *value => {
                 return Err(format!(
-                    "{key} and {legacy} are both set to different values; unset one"
+                    "{PREFIX}{name} and {legacy} are both set to different values; unset one"
                 ));
             }
-            Ok(_) => {}
-            Err(_) => std::env::set_var(&legacy, value),
+            Some(_) => {}
+            None => std::env::set_var(&legacy, value),
         }
     }
     Ok(())
@@ -499,7 +507,10 @@ pub fn main() -> ExitCode {
         // explicit path is not an error there, it is the destination.
         Err(_)
             if matches!(cli.command, Command::Init(_))
-                && cli.config.as_deref().is_some_and(|p| !p.exists()) =>
+                && cli.config.as_deref().is_some_and(|p| {
+                    std::fs::symlink_metadata(p)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                }) =>
         {
             config_file::ConfigFile {
                 path: cli.config.clone(),
@@ -516,6 +527,22 @@ pub fn main() -> ExitCode {
         file,
     };
     dispatch(cli.command, &ctx)
+}
+
+/// Why `run` must not start (#421): it hands the child a running proxy, and a running proxy
+/// cannot show which bridges, if any, its Tor bootstrapped with. So any configured bridge
+/// setting (lines or helper, flag-free sources: `SHADENET_BRIDGES`, `SHADENET_BRIDGE_HELPER`,
+/// `config.toml`) refuses, and so does one that cannot be read. Never names a bridge line.
+fn run_bridge_refusal(ctx: &net::Context) -> Option<String> {
+    match net::NetArgs::default().bridge_policy(ctx) {
+        Err(message) => Some(format!(
+            "the Tor bridge settings cannot be read ({message}); command not started"
+        )),
+        Ok(policy) if policy.declared() => Some(
+            "Tor bridges are configured (SHADENET_BRIDGES, SHADENET_BRIDGE_HELPER or config.toml), and a running proxy cannot show which bridges its Tor uses, so the command is not started and the proxy is not contacted. Point the agent's HTTPS_PROXY at a `shadenet proxy` you started with these bridges yourself (docs/CLIENTS.md)".into(),
+        ),
+        Ok(_) => None,
+    }
 }
 
 #[cfg(not(feature = "live"))]
@@ -539,6 +566,7 @@ fn dispatch(command: Command, ctx: &net::Context) -> ExitCode {
             &run::RunDefaults {
                 listen: ctx.file.listen.clone(),
                 proxy_token_file: ctx.file.proxy_token_file.clone(),
+                bridge_refusal: run_bridge_refusal(ctx),
             },
         ),
         #[cfg(feature = "live")]

@@ -148,6 +148,8 @@ pub(crate) struct Operator {
     pub(crate) pow: bool,
     pub(crate) tor_log_level: String,
     pub(crate) register_own_node: bool,
+    /// `SHADENET_BRIDGES` with each transport's helper program found.
+    pub(crate) bridges: shadenet::bridges::Settings,
 }
 
 /// What the operator banner and the ready line say.
@@ -225,12 +227,15 @@ impl Config {
     /// record is named. Unset or unparsable numeric values take their default; an explicit
     /// `0` disables a limit. Port 0 asks the kernel for a free port.
     pub fn from_env() -> Result<Self, Error> {
-        let process = |name: &str| std::env::var(name).ok();
-        let resolved = knobs::load(&process).map_err(|message| Error::Setting {
-            name: "SHADENET_STATE",
-            message,
-        })?;
+        let process = knobs::process_env;
+        let resolved = knobs::load_process().map_err(Error::Environment)?;
         if resolved.knobs.record.is_none() {
+            // the advanced layer runs against a Tor this process does not start or configure,
+            // so it cannot put bridges into it; a bridge setting here (even one that cannot be
+            // read) is refused rather than ignored (#421)
+            if knobs::bridge_inputs(&resolved, &|name| std::env::var_os(name)) {
+                return Err(advanced_bridges_refused());
+            }
             // the advanced layer: every variable is checked first, so a conflict or a bad
             // value is named; only a node with nothing configured at all is sent to the record
             return match Self::resolve(&Vars::Process) {
@@ -261,8 +266,13 @@ impl Config {
             })?;
             derived.insert("SHADE_TREE_GW_OPERATOR_KEY".into(), key);
         }
+        let bridges = knobs.bridge_settings().map_err(|message| Error::Setting {
+            name: "SHADENET_BRIDGES",
+            message,
+        })?;
         let mut config = Self::resolve(&Vars::Derived(derived))?;
         config.operator = Some(Operator {
+            bridges,
             state_dir: knobs.state.clone(),
             hs_dir,
             record_source,
@@ -278,7 +288,7 @@ impl Config {
     /// anything is logged. `None` without a record (the advanced layer uses
     /// `SHADE_TREE_LOG_FORMAT` and `SHADE_TREE_LOG_LEVEL` directly).
     pub fn log_hint() -> Option<(String, String)> {
-        let resolved = knobs::load(&|name| std::env::var(name).ok()).ok()?;
+        let resolved = knobs::load(&knobs::process_env).ok()?;
         resolved.knobs.record.as_ref()?;
         Some(resolved.knobs.log_parts())
     }
@@ -937,7 +947,8 @@ fn advanced_layer_configured() -> bool {
 /// which override whatever the knobs and the record would have set.
 fn explicit_overrides() -> BTreeMap<String, String> {
     let knob_names: Vec<&str> = KNOBS.iter().map(|k| k.env).collect();
-    std::env::vars()
+    knobs::protected_vars()
+        .into_iter()
         .filter(|(key, value)| {
             !value.trim().is_empty()
                 && (key.starts_with("SHADE_TREE_")
@@ -947,6 +958,15 @@ fn explicit_overrides() -> BTreeMap<String, String> {
                         && key != "SHADENET_REGISTER_OWN_NODE"))
         })
         .collect()
+}
+
+/// The advanced layer (no `SHADENET_RECORD`) does not start Tor, so ShadeNet cannot apply
+/// bridges there or confirm that the operator's own Tor uses them. Names no value.
+pub(crate) fn advanced_bridges_refused() -> Error {
+    Error::Setting {
+        name: "SHADENET_BRIDGES",
+        message: "bridge settings (SHADENET_BRIDGES, SHADENET_BRIDGE_HELPER, SHADE_TREE_BRIDGES, SHADE_TREE_BRIDGE_HELPER or bridges/bridge_helper in node.toml) only apply to the Tor this node starts itself, with SHADENET_RECORD set. Without a record the node uses a Tor you run and configure: put UseBridges, Bridge and ClientTransportPlugin lines in that Tor's torrc and unset the bridge settings here".into(),
+    }
 }
 
 /// `SHADE_TREE_BOOTNODE_ONION` first, then every `SHADE_TREE_BOOTNODE_ONIONS` entry, deduped.

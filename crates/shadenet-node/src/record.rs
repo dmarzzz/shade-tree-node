@@ -612,6 +612,10 @@ pub(crate) fn redact(env: &BTreeMap<String, String>) -> BTreeMap<String, String>
             let secret = ["_KEY", "_SIG", "_TOKEN", "_SECRET"]
                 .iter()
                 .any(|suffix| k.ends_with(suffix));
+            // bridge lines (#421) are shown not even in part
+            if k.to_ascii_uppercase().contains("BRIDGE") && !v.is_empty() {
+                return (k.clone(), "(not shown)".to_string());
+            }
             let shown = if secret && !v.is_empty() {
                 format!("{}…", v.chars().take(6).collect::<String>())
             } else {
