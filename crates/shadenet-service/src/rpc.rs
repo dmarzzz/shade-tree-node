@@ -11,6 +11,8 @@ use serde_json::{json, Value};
 
 use crate::metrics::Registry;
 
+mod chain;
+
 pub const MAX_URLS: usize = 5;
 pub const DEFAULT_TIMEOUT_MS: u64 = 15_000;
 pub const DEFAULT_RETRIES: u64 = 6;
@@ -57,6 +59,8 @@ pub struct Rpc {
     sticky: AtomicUsize,
     next_id: AtomicU64,
     registry: Option<Arc<Registry>>,
+    /// Set by `bind_chain`: the chain every endpoint must report before it is sent anything else.
+    chain: Option<chain::Binding>,
 }
 
 /// The origin of an RPC URL for logs; paths often hold API keys.
@@ -128,6 +132,7 @@ impl Rpc {
             sticky: AtomicUsize::new(0),
             next_id: AtomicU64::new(1),
             registry,
+            chain: None,
         })
     }
 
@@ -142,11 +147,19 @@ impl Rpc {
         let mut last = String::new();
         for step in 0..count {
             let index = (start + step) % count;
-            let retries = if step + 1 == count { self.retries } else { 0 };
-            match self
-                .call_one(&self.urls[index], method, params.clone(), retries)
-                .await
-            {
+            // a throttle is waited out only where there is nowhere left to fail over to, and an
+            // endpoint refused for its chain (rpc/chain.rs) is not somewhere to fail over to
+            let none_left = (step + 1..count).all(|later| self.refused((start + later) % count));
+            let retries = if none_left { self.retries } else { 0 };
+            // a bound client sends an endpoint nothing until it has shown the chain (rpc/chain.rs)
+            let attempt = match self.admit(index, retries).await {
+                Ok(()) => {
+                    self.call_one(&self.urls[index], method, params.clone(), retries)
+                        .await
+                }
+                Err(refused) => Err(refused),
+            };
+            match attempt {
                 Ok(result) => {
                     self.sticky.store(index, Ordering::Relaxed);
                     return Ok(result);

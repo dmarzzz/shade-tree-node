@@ -4,6 +4,79 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### Contract assurance prep for the mainnet review: Slither, behaviour pins, gas snapshot, audit scope (#478 MN3)
+
+No contract source and no deployed bytecode changes.
+
+- Slither now runs in CI in its own workflow (`contract assurance`, not a required check), pinned to
+  slither-analyzer 0.11.4 and crytic-compile 0.3.11. `slither.config.json` also filters the generated
+  `WithdrawGroth16Verifier.sol` and compiles the deploy scripts' imports (`foundry_compile_all`), without
+  which Slither stopped with "Contract Cheats not found". The first run reported 31 findings (2 High,
+  1 Medium, 12 Low, 15 Informational, 1 Optimization); every one is classified in
+  `docs/CONTRACTS-AUDIT.md` section 6, which used to say Slither had never been run. Two are true
+  issues, neither fixed here: `GatewayRegistry.transferOwnership` accepts `address(0)` (Low) and a
+  storage array length read in a loop in `PaidAccessSet.slash` (gas only).
+- `scripts/slither-gate.mjs` fails that workflow on a High or Medium finding that is not listed in
+  `docs/audit/slither-triage.json`, and on nothing else. Source comments (`slither-disable`) are not
+  used because a comment changes the metadata hash of the pinned bytecode.
+- `test/MainnetPins.t.sol` pins two behaviours that had only been read from the source. Registration
+  number 2^20 + 1 does not revert: it takes the bond and replaces the root with the root of a tree
+  holding only the new leaf (index 2^20 is reached with `vm.store` on `nextIndex`). And a slash is
+  authorized by the secret alone, so the calldata of a slash on one deployment slashes the same
+  identity on another deployment or chain. Both tests assert today's behaviour and name the roadmap
+  decision that would change them.
+- `scripts/gas-snapshot.mjs` measures every step with real transactions on anvil (chain id 1, hard fork
+  Osaka, real Groth16 proofs) and compares with `docs/audit/gas-snapshot.json`: libraries 2,323,240
+  and 3,612,854, the four contracts 3,733,485, first registration 1,317,674, exit 1,105,193, withdraw
+  305,147, slash 954,193. `docs/ECONOMICS.md` carries the table, dated 2026-12-11, in place of the
+  lines that said the withdraw had only run on a fork and that left the libraries out. Sepolia has run
+  newer gas rules since 2026-10-06, so these are mainnet's figures and no longer Sepolia's.
+- `docs/audit/SCOPE-mainnet.md` is the skeleton of the audit scope: files and line counts, generated
+  code and why it is left out, the two upstream circuit reviews and the 4-line delta to the ceremony
+  commit, known issues, and open questions including the BN254 warning of 2026-12-06.
+
+### Mainnet range-cap texts and an RPC endpoint probe (#478, MN2)
+
+- The `eth_getLogs` range-error matchers recognise the cap texts measured on public mainnet
+  endpoints on 2026-12-11: dRPC `ranges over 100 blocks are not supported on free plan`, 1RPC
+  `limited to 0 - 50 blocks range`, Tatum `Requested range is over limit of 100`, MEV Blocker
+  `range 49999 exceeds limit of 10000` and `query returned more than 10000 results`. The Rust
+  matcher (`range_error`, `crates/shadenet-rln/src/replay.rs`) missed all five, and also two texts
+  the JS list already had (QuickNode's `limited to a 10,000 blocks range` and
+  `query exceeds max results`); the JS matcher (`isLogRangeError`) missed four. On an unrecognised text the client
+  failed the endpoint in place of halving the page.
+- A limit phrase counts only when the range is what is limited: `gas exceeds limit of 30000000`, a
+  request quota, pruned history and a missing key are not taken for a cap.
+- `testdata/log-range-errors.json` holds every cap text and every near miss. The Rust test and the
+  JS selftest both read it, so the two lists cannot drift on a listed text. Outside the file they
+  still differ, in both directions: JS takes any `exceeds max...` and `too many blocks`, Rust takes
+  any `max results` and any `over limit` in a message that has the word range in it.
+- Not changed: an endpoint that sends its cap with a non-2xx status (dRPC, Blast API and Flashbots
+  use HTTP 400) still fails, because the Rust client, the Rust node and the JS provider read no
+  body from such an answer.
+- New `scripts/rpc-endpoint-probe.mjs`: asks a list of endpoints, directly or through a SOCKS proxy
+  with new credentials per pass (a new Tor circuit), for what a client reads (chain id, finalized
+  block, 1,000 and 10,000 block log pages near the head and far back, `eth_getProof` at finalized
+  with the 32-byte slot key, `eth_call`) and prints a table with each cap text and whether the
+  client would act on it. Its selftest runs against local stub servers; CI probes no live chain.
+- `docs/OPERATOR.md` gains "Public mainnet endpoints, measured 2026-12-11": the result table for 26
+  keyless endpoints, one 13 minute window with 3 Tor exits per endpoint. Through Tor one endpoint
+  served everything a client reads.
+
+### Dependencies: GHSA-w7p6-25gg-jppr, GHSA-rx28-c24h-x234
+
+- `ws` override 8.23.1 -> 8.23.2, the override and its one lock entry only. Clears
+  GHSA-w7p6-25gg-jppr (high, a peer crashes the process with an uncaught `TypeError` by timing
+  frames against the parser) and GHSA-rx28-c24h-x234 (high, memory exhaustion through backing
+  buffers retained for each fragment of an unfinished message). Both were published in the `ws`
+  repository on 2026-12-09, list 8.0.0 up to but not including 8.23.2 as affected on the 8.x line,
+  and are fixed in 8.23.2.
+- `ws` arrives through `ethers` 6 (a direct dependency, and again under `rlnjs`), which pins 8.21.0,
+  so only the override moves it. No code in this repository opens a WebSocket.
+- On 2026-12-11 neither advisory was in the GitHub Advisory Database yet, so
+  `npm audit --omit=dev --audit-level=high` was clean on 8.23.1 too. The bump lands before they are
+  ingested, when the required supply-chain audit would otherwise turn red again.
+
 ### Node: canonical RLN signals and fail-closed spent snapshots (#444)
 
 - Both node runtimes (Rust `shadenet-node` and the JS gateway) now refuse to start when the
@@ -36,6 +109,36 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
   `ark-circom` and `ark-groth16` under `shadenet-rln`.
 - No new ignores. All four kept `cargo deny --locked check` and `cargo audit` red repo-wide (seen
   2026-12-10); both pass again.
+
+### The Rust node binds to the chain its record names (#478 MN1)
+
+- The node parsed `admission.roots.staked.chainId` from its record and never used it at run time:
+  the root reader, the light provider and the slasher took whatever chain the RPC endpoints
+  served. The node's RPC client is now bound to the record's chain. Each endpoint is asked for
+  `eth_chainId` once before it serves anything, and the root reader asks all of them at startup
+  before its first read. An endpoint that reports another chain is refused until restart: no
+  block, log, proof or transaction passes through it, the call fails over to the next endpoint,
+  and the log names the endpoint once. An endpoint that gives no chain id (an outage, a JSON-RPC
+  error, a value that is not a hex quantity) serves nothing and is asked again when next tried.
+  A refused endpoint is not one left to fail over to: a rate limit (HTTP 429) on the last
+  endpoint that can still serve is waited out, as it is on the last endpoint of any list.
+- New metric `shade_tree_rpc_wrong_chain_endpoints_total{endpoint}`: endpoints refused for
+  reporting another chain, by list index. A refusal also counts in
+  `shade_tree_rpc_failovers_total`.
+- Light provider with a Helios anchor: Helios must report the record's chain. Before, with
+  `SHADE_TREE_HELIOS_CHAIN_ID` unset, the expected chain was the upstream RPC's own answer, so an
+  RPC and a Helios that agreed on the wrong chain passed. `SHADE_TREE_HELIOS_CHAIN_ID` is still
+  checked when set and does not replace the record's chain. The upstream answer is used only by
+  a node with no record.
+- Slasher: the key signs for the record's chain, and the node does not start with a slash key
+  when the RPC reports another one. Before each submission the slasher asks for the chain id
+  again and for the code at the target contract, and does not submit if the chain differs or the
+  address has no code. Before, `eth_estimateGas` was the only guard, and it passes against an
+  address with no code, so a wrong RPC or address would have published the member's secret in
+  calldata and slashed nobody.
+- A node run without a record (the advanced layer alone) names no chain and is not bound; it
+  logs one warning at startup. Fee caps, budgets and retries for the slasher are not part of
+  this change.
 
 ### Dependencies: RUSTSEC-2026-0620, GHSA-37g9-w4hg-h9qr
 
