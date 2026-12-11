@@ -4,6 +4,37 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### Registration: the Anvil key needs chain id 31337, and the chain is checked everywhere (#478, MN1)
+
+- The public Anvil development key was selected for any loopback RPC. A mainnet or Sepolia node of
+  your own listens on `127.0.0.1` too, and there a stake would have been signed by a key everyone
+  holds. It is now selected only when the loopback RPC also reports chain id 31337:
+  `shadenet register-member`, `shade-tree-node register-member`, `register-gateway`,
+  `exit-gateway` and `withdraw-gateway`. On any other chain a loopback RPC is treated like a remote
+  one: `register-member` pays from its funding wallet, and the gateway commands ask for
+  `SHADE_TREE_REGISTER_KEY` (or `--key-file` / `--account`). `exit-gateway --dry-run` against an
+  RPC that is down no longer assumes the Anvil operator: pass `--operator` or a key.
+- The Rust client asks each RPC for `eth_chainId` before it reads the record's member set and
+  skips an endpoint on another chain, before any block or log read. The same set address can exist
+  on two chains, and such an endpoint would have answered with that chain's members.
+  `shadenet doctor --rpc` reports the endpoint as `wrong_chain`, and `shadenet leaves` checks the
+  chain when the contract is the record's. A contract the record does not name is still read from
+  whatever chain its RPC serves.
+- `shadenet register-member`, `member-status`, `exit-member` and `withdraw-member` with
+  `--contract` naming a set the record does not used to carry no chain expectation, so they signed
+  for whatever chain the RPC reported. They now expect the network record's chain;
+  `SHADENET_CHAIN_ID=<id>` names another. A loopback RPC that reports chain id 31337 is accepted
+  for a `--contract` of your own without it, so local Anvil runs need no change.
+- `shade-tree-node register-gateway` checked no chain at all, and `register-member` checked one
+  only when the record or `SHADE_TREE_CHAIN_ID` supplied it. Both now refuse, before a key is
+  chosen or a funding wallet is created, unless the RPC reports the chain named by
+  `SHADE_TREE_CHAIN_ID`, the `SHADE_TREE_NETWORK` record or a local deploy file. With none of
+  those, a loopback RPC on chain id 31337 is accepted and any other RPC must report the bundled
+  network's chain (`packages/node/lib/registration-chain.mjs`).
+- To update: a custom contract and RPC on a chain other than the bundled network's now needs
+  `SHADENET_CHAIN_ID` / `SHADE_TREE_CHAIN_ID` set to that chain. A local fork that keeps a real
+  chain id on `127.0.0.1` needs an explicit key, since it no longer gets the Anvil one.
+
 ### CI enforces staked and paid over-spend tests (#439)
 
 - The Foundry job runs both gateway selftests against local contracts. Set
