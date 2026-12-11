@@ -247,7 +247,14 @@ export function deployEnv(econ, { gatewayRegistry, deployOut, rpcUrl, chainId })
 export const DEPLOY_GAS = 5_000_000n; // the four CREATE gas limits forge sets sum to 4,853,545 (fork run, 2026-10-05)
 // The two Poseidon libraries a chain needs once, before the four contracts: PoseidonT2 2,323,240
 // and PoseidonT3 3,612,854 gas used, 5,936,094 together (chain id 1 Anvil and a mainnet fork,
-// 2026-12-11), 7,716,923 with the 1.3x limit this script sets. All six creations used 9,669,579.
+// 2026-12-11), 7,716,923 with the 1.3x limit this script sets. The four contracts used 3,733,497
+// and all six creations 9,669,591 on the chain id 1 Anvil: that is the figure the docs and the
+// changelog quote and scripts/deploy-contracts.anvil.selftest.mjs prints, the same with Foundry
+// 1.3.2 locally and 1.10.1 in CI, because the addresses there never change. The four contracts'
+// figure is not one number on every chain: their creation calldata carries addresses (the linked
+// libraries, constructor arguments), a zero byte of calldata costs 4 gas and any other byte 16, so
+// it moves in steps of 12 with the addresses a run gets. On a mainnet fork those follow the
+// deployer's nonce at the time: two fork runs on 2026-12-11 measured 3,733,485 and 3,733,425.
 // Both constants are measured under mainnet's gas rules of that date; a chain with other rules
 // (Sepolia since 2026-10-06) needs more, which is why the library gate also asks the node.
 export const LIBRARY_GAS = 8_000_000n;

@@ -215,11 +215,13 @@ const GWEI = 10n ** 9n;
 ok(/holds 0\.007000 ETH/.test(gasGate({ balanceWei: 7n * 10n ** 15n, gasPriceWei: 2n * GWEI }) || ""), "a deployer that cannot pay for every creation at the headroom price is refused before anything is sent");
 ok(gasGate({ balanceWei: DEPLOY_GAS * GWEI * GAS_PRICE_HEADROOM, gasPriceWei: GWEI }) === null && gasGate({ balanceWei: DEPLOY_GAS * GWEI * GAS_PRICE_HEADROOM - 1n, gasPriceWei: GWEI }) !== null, "the gas gate is exactly the deploy gas at the headroom multiple of the current price");
 
-// All six creations. Measured on a chain id 1 Anvil and a mainnet fork, 2026-12-11: PoseidonT2
-// 2,323,240 + PoseidonT3 3,612,854 = 5,936,094 for the libraries, 3,733,485 for the four
-// contracts, 9,669,579 together. The old gate budgeted 5,000,000 for a deploy that needs that.
+// All six creations. Measured on a chain id 1 Anvil, 2026-12-11 (what
+// deploy-contracts.anvil.selftest.mjs prints, locally and in CI): PoseidonT2 2,323,240 +
+// PoseidonT3 3,612,854 = 5,936,094 for the libraries, 3,733,497 for the four contracts,
+// 9,669,591 together. A mainnet fork measured up to 72 less for the four contracts that day; the
+// comment at DEPLOY_GAS says why. The old gate budgeted 5,000,000 for a deploy that needs that.
 const MEASURED_LIBRARIES = 5_936_094n;
-const MEASURED_SIX = 9_669_579n;
+const MEASURED_SIX = 9_669_591n;
 ok(DEPLOY_GAS < MEASURED_SIX, "the four-contract budget alone does not cover a chain that still needs its libraries");
 ok(LIBRARY_GAS >= (MEASURED_LIBRARIES * 13n) / 10n && libraryDeployGas() === LIBRARY_GAS + DEPLOY_GAS && libraryDeployGas() >= MEASURED_SIX, "the library gate budgets both libraries at their 1.3x limits plus the four contracts: all six creations");
 const six = { gas: libraryDeployGas(), creations: "six creations" };
