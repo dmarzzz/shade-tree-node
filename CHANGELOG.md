@@ -236,6 +236,11 @@ automatic Anvil key. A conflicting configured chain stops registration before ke
 - The exit code does not change: a SKIP is still green. The parser is `scripts/suite-skips.mjs`,
   with a selftest that also checks every SKIP message the repo's suites print today.
 
+### Proxy budget queue integration test (#478)
+
+The concurrency test starts its four-request batch in the first half of an epoch so it can
+observe the two waiting requests before their slots become available.
+
 ### A node at home
 
 - `SHADENET_PROFILE=home` (`profile` in `node.toml`) presets a node for a residential connection:
