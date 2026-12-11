@@ -20,6 +20,11 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 - Version 1 snapshots that stored legacy spellings are still read and are migrated to canonical
   keys on restore.
 
+### CI enforces staked and paid over-spend tests (#439)
+
+- The Foundry job runs both gateway selftests against local contracts. Set
+  `SHADENET_REQUIRE_FOUNDRY=1` locally to fail instead of skipping unavailable prerequisites.
+
 ### Dependencies: RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659, RUSTSEC-2026-0664
 
 - `serde_json` 1.0.154 -> 1.0.157, lock only. Clears RUSTSEC-2026-0649 (deserializing `RawValue`
