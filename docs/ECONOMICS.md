@@ -205,7 +205,44 @@ no tier change to double-fund for a day.
 
 ## What a stake costs, measured
 
-Gas on the new set, at about 1.0 to 1.1 gwei on 2026-10-05 **[measured]**:
+Gas per step under the gas rules Ethereum mainnet runs on 2026-12-11 (hard fork Osaka),
+measured that day with real transactions on a local anvil 1.3.2 on chain id 1, exit and withdraw
+with real Groth16 proofs **[measured: `node scripts/gas-snapshot.mjs`; the values are pinned in
+[`docs/audit/gas-snapshot.json`](audit/gas-snapshot.json) and CI re-measures them]**:
+
+| Step | Gas | Note |
+|---|---|---|
+| Deploy the `PoseidonT2` library | 2 323 240 | not on this page before |
+| Deploy the `PoseidonT3` library | 3 612 854 | not on this page before |
+| Deploy the four contracts | 3 733 485 | hasher 305 993, Groth16 verifier 364 354, `WithdrawVerifier` 370 042, set 2 693 096 |
+| All six creations | 9 669 579 | a chain with neither library deployed |
+| First registration | 1 317 674 | leaf index 0 |
+| Second registration | 956 445 | leaf index 1 |
+| Registrations 3 to 24 | 950 058 to 1 024 845 | the cost depends on the leaf index: a path through tree nodes never written before costs more |
+| Exit, with a real Groth16 proof | 1 105 193 | leaf index 0; 1 100 921 and 1 100 911 at index 2 and 3 |
+| Withdraw, with a real Groth16 proof | 305 147 | to an address with no balance; 280 171 to an address that holds ETH |
+| Slash, active member | 954 193 | bounty to an address with no balance; 927 193 to one that holds ETH |
+| Slash, member already exiting | 105 844 | the leaf already left the tree at exit |
+
+How to read the table:
+
+- Every step reproduces to the gas, except exit and withdraw: the prover draws fresh
+  randomness, and each zero byte in the proof is 12 gas cheaper, so those move by a few
+  multiples of 12 between runs (the snapshot allows 120).
+- The slash figure needs the block's coinbase to be something other than `address(0)`. The set
+  burns to `address(0)`; anvil's default coinbase is `address(0)`, the coinbase is a warm
+  account, and a default anvil therefore reports 951 693. The measurement moves the coinbase
+  and gives `address(0)` a balance, as on mainnet.
+- These are not Sepolia's figures any more. Sepolia has run newer gas rules since 2026-10-06
+  13:53:36 UTC **[measured 2026-12-11: `eth_config` on a public Sepolia RPC, activation time
+  1791294816]**, and mainnet has not adopted them. Under them the one real withdraw on the
+  current set cost 462 439 gas (transaction
+  `0x1eb3faea8db7c8e4d4fbdee5902a8549acbe1c4512cdf35af16b9ae444d0dcfb`, 2026-10-07) against
+  305 147 here **[measured: receipt read 2026-12-11]**. Every Sepolia cost on this page other
+  than that one predates the change.
+
+The same steps on Sepolia on 2026-10-05, at about 1.0 to 1.1 gwei, one day before Sepolia's
+rules changed **[measured: the transactions named]**:
 
 | Step | Gas | Transaction |
 |---|---|---|
@@ -215,10 +252,15 @@ Gas on the new set, at about 1.0 to 1.1 gwei on 2026-10-05 **[measured]**:
 | Exit, with a real Groth16 proof | 1 105 193 | `0x7cb22be6faf88e54af5bd9468fac5b3325fe20563e21068039a7b70c59d37231` |
 | Slash | 954 181 | `0x1d90055a3e96dc2639688f2236a4e44e01bbe8dadc144093966faffaa1907d46` |
 
+The registrations and the exit equal the 2026-12-11 measurement. The deploy differs by 24 gas
+and the slash by 12: the creation code and the slash calldata carry different addresses and a
+different secret, and a zero byte costs 12 gas less than a nonzero one.
+
 So a new member needs the 0.01 ETH bond plus roughly 0.001 ETH of gas at 1 gwei. Leaving costs
-gas twice more, an exit (about 0.0011 ETH at 1 gwei) and, 24 hours later, a withdraw that returns
-the whole bond **[measured; the withdraw has run only on the fork until the smoke test
-resumes]**.
+gas twice more, an exit (about 0.0011 ETH at 1 gwei) and, 24 hours later, a withdraw (about
+0.0003 ETH at 1 gwei under the rules measured above) that returns the whole bond **[measured]**.
+An earlier revision of this page said the withdraw had only run on a fork and gave no figure,
+and did not list the libraries.
 
 The smoke test (`scripts/smoke-staking.mjs`) is not free: it stakes two bonds, slashes one
 (0.009 ETH burned, 0.001 ETH to a throwaway receiver) and withdraws the other to a throwaway
