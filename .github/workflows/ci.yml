@@ -125,6 +125,14 @@ jobs:
         # Linked with the library pair the manifest pins (no address is repeated here), then checked.
         run: node deploy/v4/check-bytecode-manifest.mjs --build
 
+      # scripts/deploy-contracts.mjs end to end on an Anvil started with --chain-id 1 (no fork,
+      # nothing leaves the runner): the two Poseidon libraries, the four contracts under the
+      # public-stake-v1 profile, the read-back and the record, for a network called mainnet.
+      - name: Deploy on a chain id 1 Anvil
+        env:
+          SHADENET_REQUIRE_FOUNDRY: "1"
+        run: node scripts/deploy-contracts.anvil.selftest.mjs
+
   lint:
     name: lint
     runs-on: ubuntu-latest
