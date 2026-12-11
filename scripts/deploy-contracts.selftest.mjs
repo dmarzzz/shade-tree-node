@@ -9,13 +9,15 @@
 //   node scripts/deploy-contracts.selftest.mjs
 
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { Transaction, Wallet } from "ethers";
 import {
   DEPLOY_GAS, GAS_PRICE_HEADROOM, LAUNCH_STAGES, LIBRARY_GAS, RECORD_READ_BACK, REGISTRY_PROBE, adoptLibraryCheckpoint, buildRecord, deployEnv, deployRpcUrls,
-  deployedFromBroadcast, draftRecordErrors, expectedChainId, gasGate, gatewayRegistryProblem, launchApprovalProblem, launchGate, libraryCheckpointProblems,
+  deployedFromBroadcast, draftRecordErrors, expectedChainId, gasGate, gatewayRegistryProblem, launchApprovalProblem, launchGate, CHECKPOINT_MODE, checkpointModeProblem, libraryCheckpointProblems, outstandingCreation, recordThenSubmit, writeFileAtomic,
   libraryDeployGas, parseArgs, productionGate, recordEndpointName, recordEndpointProblems, recordEndpointReadBack, recordRpcUrlsFor, registryAnswerProblem,
   sourcifyVerifyUrl, stakedRoot, templateProblems, validateEconomics,
 } from "./deploy-contracts.mjs";
@@ -307,64 +309,238 @@ ok(liveSepolia.elder.admission === "stake" && JSON.parse(readFileSync(join(ROOT,
 
 // ---- the library checkpoint ----
 // The pair is pinned only when both creations are in. Until this file existed a run that stopped
-// after the first left nothing to recover from.
+// after the first left nothing to recover from. An entry holds the signed transaction and is on
+// disk before the transaction is submitted, so a lost answer leaves a hash to look for.
+{
 console.log("the library checkpoint:");
-const T2 = { name: "PoseidonT2", hash: "0x" + "a1".repeat(32), address: "0x" + "c1".repeat(20), block: 7 };
-const T3 = { name: "PoseidonT3", hash: "0x" + "a2".repeat(32), address: "0x" + "c2".repeat(20), block: 8 };
+const GWEI = 10n ** 9n;
+const SIGNER = new Wallet("0x" + "5e".repeat(32));
+const OTHER_SIGNER = new Wallet("0x" + "6f".repeat(32));
+const T2_CODE = "0x6001600155";
+const T3_CODE = "0x6002600255";
+const signCreation = async (wallet, fields) => {
+  const raw = await wallet.signTransaction({ type: 2, chainId: MAINNET_ID, nonce: 0, gasLimit: 3_000_000n, maxFeePerGas: 30n * GWEI, maxPriorityFeePerGas: GWEI, to: null, data: T2_CODE, ...fields });
+  return { raw, hash: Transaction.from(raw).hash };
+};
+const T2 = { name: "PoseidonT2", status: "confirmed", deployer: SIGNER.address, nonce: 7, ...(await signCreation(SIGNER, { nonce: 7 })), address: "0x" + "c1".repeat(20), block: 7 };
+const T3 = { name: "PoseidonT3", status: "confirmed", deployer: SIGNER.address, nonce: 8, ...(await signCreation(SIGNER, { nonce: 8, data: T3_CODE })), address: "0x" + "c2".repeat(20), block: 8 };
+const signedOnly = (entry) => ({ ...entry, status: "signed", address: null, block: null });
 const checkpointOf = (...creations) => ({ schemaVersion: 1, network: "mainnet", chainId: MAINNET_ID, creations: copy(creations) });
 const shape = (checkpoint, where = { network: "mainnet", chainId: MAINNET_ID }) => libraryCheckpointProblems(checkpoint, where);
 ok(shape(checkpointOf(T2)).length === 0 && shape(checkpointOf(T2, T3)).length === 0, "one confirmed creation, or both, is a well-formed checkpoint");
-ok(shape(checkpointOf({ ...T2, address: null, block: null })).length === 0 && shape(checkpointOf(T2, { ...T3, address: null, block: null })).length === 0, "the last entry may be a creation that was sent and not yet seen confirmed");
+ok(shape(checkpointOf(signedOnly(T2))).length === 0 && shape(checkpointOf(T2, signedOnly(T3))).length === 0, "the last entry may be a creation that was signed and not yet seen confirmed");
 ok(shape(checkpointOf(T2), { network: "mainnet", chainId: SEPOLIA_ID }).some((problem) => /chainId must be 11155111/.test(problem)) && shape({ ...checkpointOf(T2), chainId: SEPOLIA_ID }).some((problem) => /chainId must be 1, this network's chain \(it says 11155111\)/.test(problem)) && shape({ ...checkpointOf(T2), chainId: "1" }).length > 0, "a checkpoint from another chain is refused, in both directions and by type");
 ok(shape({ ...checkpointOf(T2), network: "sepolia" }).some((problem) => /network must be "mainnet"/.test(problem)) && shape({ ...checkpointOf(T2), schemaVersion: 2 }).some((problem) => /schemaVersion/.test(problem)), "so is one from another network or another schema");
+const elsewhere = await signCreation(SIGNER, { nonce: 7, chainId: SEPOLIA_ID });
+const transfer = await signCreation(SIGNER, { nonce: 7, to: OTHER_SIGNER.address, data: "0x" });
+const byAnother = await signCreation(OTHER_SIGNER, { nonce: 7 });
+const unsigned = Transaction.from({ type: 2, chainId: MAINNET_ID, nonce: 7, gasLimit: 3_000_000n, maxFeePerGas: GWEI, maxPriorityFeePerGas: GWEI, to: null, data: T2_CODE }).unsignedSerialized;
 const badCheckpoints = [
-  ["no creations", { ...checkpointOf(), creations: [] }],
-  ["creations that are not a list", { ...checkpointOf(T2), creations: { PoseidonT2: T2 } }],
-  ["three creations", checkpointOf(T2, T3, T3)],
-  ["PoseidonT3 first", checkpointOf(T3)],
-  ["PoseidonT2 twice", checkpointOf(T2, T2)],
-  ["an unknown library", checkpointOf({ ...T2, name: "PoseidonT4" })],
-  ["a hash that is not one", checkpointOf({ ...T2, hash: "0x1234" })],
-  ["an address that is not one", checkpointOf({ ...T2, address: "0x1234" })],
-  ["an address and no block", checkpointOf({ ...T2, block: null })],
-  ["a block and no address", checkpointOf({ ...T2, address: null })],
-  ["a negative block", checkpointOf({ ...T2, block: -1 })],
-  ["an unconfirmed first creation followed by a second", checkpointOf({ ...T2, address: null, block: null }, T3)],
+  ["no creations", { ...checkpointOf(), creations: [] }, /creations must list/],
+  ["creations that are not a list", { ...checkpointOf(T2), creations: { PoseidonT2: T2 } }, /creations must list/],
+  ["three creations", checkpointOf(T2, T3, T3), /creations must list/],
+  ["PoseidonT3 first", checkpointOf(T3), /created in that order/],
+  ["PoseidonT2 twice", checkpointOf(T2, T2), /created in that order/],
+  ["an unknown library", checkpointOf({ ...T2, name: "PoseidonT4" }), /created in that order/],
+  ["a status it does not know", checkpointOf({ ...T2, status: "sent" }), /status must be "signed" or "confirmed"/],
+  ["no status", checkpointOf({ ...T2, status: undefined }), /status must be/],
+  ["a hash that is not one", checkpointOf({ ...T2, hash: "0x1234" }), /hash must be a transaction hash/],
+  ["a deployer that is not an address", checkpointOf({ ...T2, deployer: "0x1234" }), /deployer must be/],
+  ["no nonce", checkpointOf({ ...T2, nonce: null }), /nonce must be/],
+  ["a nonce as text", checkpointOf({ ...T2, nonce: "7" }), /nonce must be/],
+  ["an address that is not one", checkpointOf({ ...T2, address: "0x1234" }), /address must be/],
+  ["a confirmed entry with no block", checkpointOf({ ...T2, block: null }), /block must be/],
+  ["a confirmed entry with no address", checkpointOf({ ...T2, address: null }), /address must be/],
+  ["a negative block", checkpointOf({ ...T2, block: -1 }), /block must be/],
+  ["a signed entry that already names an address", checkpointOf({ ...signedOnly(T2), address: T2.address }), /is not confirmed, so it has no address or block yet/],
+  ["an unconfirmed first creation followed by a second", checkpointOf(signedOnly(T2), T3), /is not confirmed, yet a later creation follows it/],
+  ["no signed transaction", checkpointOf({ ...T2, raw: undefined }), /raw must be the signed transaction/],
+  ["signed bytes that are no transaction", checkpointOf({ ...T2, raw: "0xdeadbeef" }), /raw is not a transaction/],
+  ["an unsigned transaction", checkpointOf({ ...T2, raw: unsigned }), /raw is not signed/],
+  ["a hash that is not the signed transaction's", checkpointOf({ ...T2, hash: "0x" + "ab".repeat(32) }), /raw hashes to 0x[0-9a-f]{64}, not to the entry's hash/],
+  ["another creation's bytes under this entry's hash", checkpointOf({ ...T2, raw: T3.raw }), /raw hashes to/],
+  ["a transaction signed by someone else", checkpointOf({ ...T2, ...byAnother }), /raw is signed by 0x[0-9a-fA-F]{40}, not by the entry's deployer/],
+  ["a nonce that is not the signed transaction's", checkpointOf({ ...T2, nonce: 9 }), /raw carries nonce 7, not the entry's/],
+  ["a transaction signed for another chain", checkpointOf({ ...T2, ...elsewhere }), /raw is a transaction for chain 11155111/],
+  ["a signed transfer in place of a creation", checkpointOf({ ...T2, ...transfer }), /raw is not a contract creation/],
 ];
-for (const [name, checkpoint] of badCheckpoints) ok(shape(checkpoint).length > 0, `a checkpoint with ${name} is refused`);
+for (const [name, checkpoint, pattern] of badCheckpoints) ok(shape(checkpoint).some((problem) => pattern.test(problem)), `a checkpoint with ${name} is refused (${shape(checkpoint)[0]?.slice(0, 90)})`);
 for (const garbage of [null, undefined, [], "x", 1]) ok(!throws(() => shape(garbage)) && shape(garbage).length > 0, `checkpoint ${JSON.stringify(garbage) ?? "undefined"} is refused without throwing`);
 
 // Held to the chain. The runtime check is the preflight's own; a real library's code is on the
 // Anvil run, here the stub chain has none, so every path up to and including that check is seen.
 const committedManifest = JSON.parse(readFileSync(join(ROOT, "deploy/v4/public-stake-v1-bytecode.json"), "utf8"));
-const receiptOf = (creation, extra = {}) => ({ transactionHash: creation.hash, status: "0x1", to: null, contractAddress: creation.address, blockNumber: "0x" + creation.block.toString(16), gasUsed: "0x5208", from: "0x" + "d1".repeat(20), ...extra });
-const chainWith = (receipts, code = {}) => async (method, params) => {
+const receiptOf = (creation, extra = {}) => ({ transactionHash: creation.hash, status: "0x1", to: null, contractAddress: creation.address ?? "0x" + "c9".repeat(20), blockNumber: "0x" + (creation.block ?? 9).toString(16), gasUsed: "0x5208", from: creation.deployer, ...extra });
+const hex = (n) => "0x" + n.toString(16);
+// A stub chain: receipts by hash, code by address, what the node's pool knows, the deployer's nonces.
+const chainWith = ({ receipts = {}, code = {}, pool = [], latest = 0, pending = latest } = {}, asked = []) => async (method, params) => {
+  asked.push(method);
   if (method === "eth_getTransactionReceipt") { const receipt = receipts[params[0]]; if (receipt instanceof Error) throw receipt; return receipt ?? null; }
   if (method === "eth_getCode") return code[params[0].toLowerCase()] ?? "0x";
+  if (method === "eth_getTransactionByHash") return pool.includes(params[0]) ? { hash: params[0], blockNumber: null } : null;
+  if (method === "eth_getTransactionCount") return hex(params[1] === "pending" ? pending : latest);
   throw new Error(`unexpected ${method}`);
 };
-const adopt = (checkpoint, call) => adoptLibraryCheckpoint(checkpoint, { call, manifest: committedManifest });
-const onlyProblem = async (checkpoint, call, pattern) => { const read = await adopt(checkpoint, call); return read.adopted.length === 0 && read.problems.length === 1 && pattern.test(read.problems[0]); };
-ok(await onlyProblem(checkpointOf(T2), chainWith({}), /^PoseidonT2: transaction 0xa1a1.* has no receipt on this chain$/), "a recorded creation the chain has no receipt for does not verify");
-ok(await onlyProblem(checkpointOf({ ...T2, address: null, block: null }), chainWith({}), /sent and never seen confirmed: wait for it or look it up/), "one that was only ever sent says to wait or look, not to send again");
-ok(await onlyProblem(checkpointOf(T2), chainWith({ [T2.hash]: receiptOf(T2, { status: "0x0" }) }), /did not succeed/), "a reverted creation does not verify");
-ok(await onlyProblem(checkpointOf(T2), chainWith({ [T2.hash]: receiptOf(T2, { to: "0x" + "ee".repeat(20), contractAddress: null }) }), /created no contract/), "a transaction that created nothing does not verify");
-ok(await onlyProblem(checkpointOf(T2), chainWith({ [T2.hash]: receiptOf(T2, { contractAddress: T3.address }) }), /the checkpoint names 0xc1c1.*, but 0xa1a1.* created 0x[Cc]2[Cc]2/), "an address that is not the one the transaction created does not verify");
-ok(await onlyProblem(checkpointOf(T2), chainWith({ [T2.hash]: receiptOf(T2, { blockNumber: "0x9" }) }), /names block 7, but .* is in block 9/), "nor does a block that is not the receipt's");
-ok(await onlyProblem(checkpointOf(T2), chainWith({ [T2.hash]: receiptOf(T2) }), /^PoseidonT2: the code at 0x[0-9a-fA-F]{40} /), "a creation whose address holds no code does not verify");
-ok(await onlyProblem(checkpointOf(T2), chainWith({ [T2.hash]: receiptOf(T2) }, { [T2.address]: "0x6001600055" }), /^PoseidonT2: the code at 0x[0-9a-fA-F]{40} /), "nor one whose address holds code that is not the pinned library");
-ok(await onlyProblem(checkpointOf(T2), chainWith({ [T2.hash]: new Error("eth_getTransactionReceipt: upstream timeout") }), /^PoseidonT2: eth_getTransactionReceipt: upstream timeout$/), "an RPC failure while verifying is a problem, not an adoption");
-const both = await adopt(checkpointOf(T2, T3), chainWith({ [T2.hash]: receiptOf(T2, { status: "0x0" }) }));
+const creationOf = (name) => ({ PoseidonT2: T2_CODE, PoseidonT3: T3_CODE })[name];
+const adopt = (checkpoint, call) => adoptLibraryCheckpoint(checkpoint, { call, manifest: committedManifest, creationOf });
+const onlyProblem = async (checkpoint, call, pattern) => { const read = await adopt(checkpoint, call); return read.adopted.length === 0 && read.outstanding === null && read.problems.length === 1 && pattern.test(read.problems[0]); };
+ok(await onlyProblem(checkpointOf(T2), chainWith(), /^PoseidonT2: transaction 0x[0-9a-f]{64} has no receipt on this chain, though the checkpoint records it as confirmed$/), "a confirmed creation the chain has no receipt for does not verify");
+ok(await onlyProblem(checkpointOf(T2), chainWith({ receipts: { [T2.hash]: receiptOf(T2, { status: "0x0" }) } }), /was mined and failed/) && await onlyProblem(checkpointOf(signedOnly(T2)), chainWith({ receipts: { [T2.hash]: receiptOf(T2, { status: "0x0" }) } }), new RegExp(`transaction ${T2.hash} was mined and failed`)), "a creation that was mined and failed is refused by its hash, confirmed or only signed");
+ok(await onlyProblem(checkpointOf(T2), chainWith({ receipts: { [T2.hash]: receiptOf(T2, { to: "0x" + "ee".repeat(20), contractAddress: null }) } }), /created no contract/), "a transaction that created nothing does not verify");
+ok(await onlyProblem(checkpointOf(T2), chainWith({ receipts: { [T2.hash]: receiptOf(T2, { contractAddress: T3.address }) } }), /the checkpoint names 0xc1c1.*, but 0x[0-9a-f]{64} created 0x[Cc]2[Cc]2/), "an address that is not the one the transaction created does not verify");
+ok(await onlyProblem(checkpointOf(T2), chainWith({ receipts: { [T2.hash]: receiptOf(T2, { blockNumber: "0x9" }) } }), /names block 7, but .* is in block 9/), "nor does a block that is not the receipt's");
+ok(await onlyProblem(checkpointOf(T2), chainWith({ receipts: { [T2.hash]: receiptOf(T2) } }), /^PoseidonT2: the code at 0x[0-9a-fA-F]{40} /), "a creation whose address holds no code does not verify");
+ok(await onlyProblem(checkpointOf(T2), chainWith({ receipts: { [T2.hash]: receiptOf(T2) }, code: { [T2.address]: "0x6001600055" } }), /^PoseidonT2: the code at 0x[0-9a-fA-F]{40} /), "nor one whose address holds code that is not the pinned library");
+ok(await onlyProblem(checkpointOf(signedOnly(T2)), chainWith({ receipts: { [T2.hash]: receiptOf(signedOnly(T2)) } }), /^PoseidonT2: the code at 0x[0-9a-fA-F]{40} /), "a signed entry whose transaction was mined is held to the same code check before it is adopted");
+ok(await onlyProblem(checkpointOf(T2), chainWith({ receipts: { [T2.hash]: new Error("eth_getTransactionReceipt: upstream timeout") } }), /^PoseidonT2: eth_getTransactionReceipt: upstream timeout$/), "an RPC failure while verifying is a problem, not an adoption");
+const both = await adopt(checkpointOf(T2, T3), chainWith({ receipts: { [T2.hash]: receiptOf(T2, { status: "0x0" }) } }));
 ok(both.adopted.length === 0 && both.problems.length === 2 && /^PoseidonT2/.test(both.problems[0]) && /^PoseidonT3/.test(both.problems[1]), "every entry is verified and every problem reported");
+
+// A creation that was signed and has no receipt: the answer may have been lost, or the bytes may
+// never have left. The chain says which, and no answer is "sign another one".
+console.log("a signed creation with no receipt:");
+const pendingT2 = signedOnly(T2);
+const decide = (chain) => outstandingCreation(pendingT2, { call: chainWith(chain), creationOf });
+ok(JSON.stringify(await decide({ latest: 7 })) === '{"action":"submit"}', "its nonce is unused and the node does not know it: the same signed bytes are submitted again");
+ok(JSON.stringify(await decide({ latest: 7, pending: 8, pool: [T2.hash] })) === '{"action":"wait"}' && JSON.stringify(await decide({ latest: 9, pool: [T2.hash] })) === '{"action":"wait"}', "the node knows the transaction: it is waited for, whatever the nonces say");
+const usedNonce = (await decide({ latest: 8 })).problem || "";
+ok(/was signed with nonce 7 and has no receipt, and 0x[0-9a-fA-F]{40} has since used that nonce for another transaction \(its nonce is now 8\)/.test(usedNonce) && /can never be mined/.test(usedNonce) && /no new creation is signed/.test(usedNonce) && usedNonce.includes(T2.hash), "its nonce was used by another transaction: refused, by hash, and nothing new is signed");
+ok(/nonce on this chain is 5: a transaction before it is missing/.test((await decide({ latest: 5 })).problem || ""), "the deployer's nonce is below the saved one: refused");
+ok(/another transaction from 0x[0-9a-fA-F]{40} with nonce 7 is pending/.test((await decide({ latest: 7, pending: 8 })).problem || ""), "another transaction is pending on its nonce: refused until that one is settled");
+ok(/does not carry this build's creation code for PoseidonT2, so it is not submitted again/.test((await outstandingCreation(pendingT2, { call: chainWith({ latest: 7 }), creationOf: () => T3_CODE })).problem || "") && /not submitted again/.test((await outstandingCreation(pendingT2, { call: chainWith({ latest: 7 }), creationOf: () => undefined })).problem || ""), "saved bytes that are not this build's creation of the library are not submitted again");
+const waiting = await adopt(checkpointOf(T2, signedOnly(T3)), chainWith({ receipts: { [T2.hash]: new Error("x") }, latest: 8 }));
+ok(waiting.problems.length === 1 && waiting.outstanding?.name === "PoseidonT3" && waiting.outstanding.action === "submit" && waiting.outstanding.raw === T3.raw, "the reconciliation reports the outstanding creation with its saved bytes, beside any problem");
+const asked = [];
+const none = await adoptLibraryCheckpoint(checkpointOf(signedOnly(T2)), { call: chainWith({ latest: 8 }, asked), manifest: committedManifest, creationOf });
+ok(none.outstanding === null && none.problems.length === 1 && none.adopted.length === 0 && !asked.includes("eth_sendRawTransaction") && asked[0] === "eth_getTransactionReceipt", "a refused entry leaves nothing outstanding: the receipt is asked for by the saved hash first, and nothing is submitted");
 {
   const librariesText = SOURCE.slice(SOURCE.indexOf("async function deployLibraries("), SOURCE.indexOf("// ---- main"));
   const at = (needle) => librariesText.indexOf(needle);
-  ok(at("await adoptLibraryCheckpoint(checkpoint") > 0 && at("if (read.problems.length) fail(") > at("await adoptLibraryCheckpoint(checkpoint") && at("if (read.problems.length) fail(") < at("await createLibraries(") && at("if (malformed.length) fail(") < at("await createLibraries(") && at("if (malformed.length) fail(") > 0, "the library stage verifies a checkpoint, and stops on one that does not verify, before it creates anything");
-  ok(at("const remaining = artifacts.filter(") > 0 && at("await createLibraries(url, key, manifest, remaining") > at("const remaining = artifacts.filter(") && at("rmSync(checkpointFile") > at("writeFileSync(opts.manifestPath"), "it creates only what the checkpoint does not hold, and removes the checkpoint after the pair is pinned");
-  ok(/\n  if \(existsSync\(checkpointFile\)\) \{\n\s+try \{ checkpoint = JSON\.parse\(readFileSync\(checkpointFile, "utf8"\)\); \}/.test(librariesText) && /\n    if \(checkpoint\) \{\n\s+const read = await adoptLibraryCheckpoint\(/.test(librariesText), "a checkpoint file in the network directory is always read");
-  ok(/const hooks = fork \? \{\} : \{\n\s+onSent: \(\{ name, hash \}\) => \{ entries\.push\(\{ name, hash, address: null, block: null \}\); save\(\); \},\n\s+onConfirmed: \(\{ address, block \}\) => \{ Object\.assign\(entries\[entries\.length - 1\], \{ address, block \}\); save\(\); \},/.test(librariesText) && /await createLibraries\(url, key, manifest, remaining, \{ fresh: !fork, \.\.\.hooks \}\)/.test(librariesText), "a real library deploy saves the checkpoint at every send and every confirmation; a fork saves nothing");
+  const settle = 'await recordThenSubmit(outstanding, { record: fork ? null : save, submit: resubmit ? (tx) => submitCreation(url, tx, { recorded: !fork }) : async () => null });';
+  ok(at("await adoptLibraryCheckpoint(checkpoint") > 0 && at("if (read.problems.length) fail(") > at("await adoptLibraryCheckpoint(checkpoint") && at("if (read.problems.length) fail(") < at("await createLibraries(") && at("if (read.problems.length) fail(") < at(settle) && at("if (malformed.length) fail(") < at("await createLibraries(") && at("if (malformed.length) fail(") > 0, "the library stage verifies a checkpoint, and stops on one that does not verify, before it submits or signs anything");
+  ok(/const remaining = artifacts\.filter\(\(\{ name \}\) => !entries\.some\(\(entry\) => entry\.name === name\)\);/.test(librariesText) && at("await createLibraries(url, key, manifest, remaining") > at("const remaining = artifacts.filter(") && at("rmSync(checkpointFile") > at("writeFileSync(opts.manifestPath"), "it signs only the libraries the checkpoint has no entry for, and removes the checkpoint after the pair is pinned");
+  ok(/\n  if \(existsSync\(checkpointFile\)\) \{\n[^\n]*\n[^\n]*\n\s+try \{ checkpoint = JSON\.parse\(readFileSync\(checkpointFile, "utf8"\)\); \}/.test(librariesText) && /\n    if \(checkpoint\) \{\n\s+const read = await adoptLibraryCheckpoint\(/.test(librariesText), "a checkpoint file in the network directory is always read");
+  ok(/\n    if \(outstanding\) \{\n/.test(librariesText) && at(settle) > 0 && at("const done = await awaitCreation(url, outstanding") > at(settle) && at("const done = await awaitCreation(url, outstanding") < at("await createLibraries(url, key, manifest, remaining"), "an outstanding creation is settled from its saved bytes, submitted again or waited for, before anything new is signed");
+  ok(at(settle) > 0 && (librariesText.match(/submitCreation\(/g) || []).length === 1 && (SOURCE.match(/[^n] submitCreation\(url, /g) || []).length === 2 && (SOURCE.match(/await recordThenSubmit\(/g) || []).length === 2, "on a rerun the checkpoint is saved again, by this run, before saved bytes are submitted or waited for: every submission in the script goes through the record-then-submit step");
+  ok(/const hooks = fork \? \{\} : \{\n\s+onSigned: \(\{ name, deployer, nonce, hash, raw \}\) => \{ entries\.push\(\{ name, status: "signed", deployer, nonce, hash, raw, address: null, block: null \}\); save\(\); \},\n\s+onConfirmed: \(done\) => \{ confirm\(done\); save\(\); \},/.test(librariesText) && /await createLibraries\(url, key, manifest, remaining, \{ fresh: !fork, chainId, \.\.\.hooks \}\)/.test(librariesText) && /const save = \(\) => \{\n\s+mkdirSync\(netDir, \{ recursive: true \}\);\n\s+writeFileAtomic\(checkpointFile, /.test(librariesText), "a real library deploy saves the checkpoint, atomically, when a creation is signed and when it is confirmed; a fork saves nothing");
   const createText = SOURCE.slice(SOURCE.indexOf("async function createLibraries("), SOURCE.indexOf("const pairOf"));
-  ok(createText.indexOf("onSent?.(") > createText.indexOf("wallet.sendTransaction(") && createText.indexOf("onSent?.(") < createText.indexOf("await tx.wait()") && createText.indexOf("onConfirmed?.(") > createText.indexOf("await tx.wait()") && createText.indexOf("onConfirmed?.(") < createText.indexOf("await requireLibraryCode("), "a creation is written down when it is sent and again when it is confirmed, before the next thing is asked of the chain");
+  const order = ["await wallet.signTransaction(await wallet.populateTransaction({ data: creation, gasLimit, nonce, chainId }))", "Transaction.from(raw).hash", "await recordThenSubmit(signed, { record: onSigned, submit: (tx) => submitCreation(url, tx, { recorded: Boolean(onSigned) }) });", "await awaitCreation(url, signed", "onConfirmed?.(done);", "await requireLibraryCode("].map((needle) => createText.indexOf(needle));
+  ok(order.every((index, i) => index > 0 && (i === 0 || index > order[i - 1])) && !/sendTransaction\(/.test(createText) && !/sendTransaction\(/.test(librariesText), "a creation is signed with its nonce, gas limit and chain id fixed, written down, and only then submitted as those bytes; nothing is handed to a send call that signs and submits in one step");
+  ok(/writeFileAtomic\(checkpointFile, JSON\.stringify\(\{ schemaVersion: 1, network: opts\.network, chainId, creations: entries \}, null, 2\) \+ "\\n", \{ mode: CHECKPOINT_MODE \}\);/.test(librariesText) && CHECKPOINT_MODE === 0o600, "the checkpoint is written owner-only");
+  ok(/const loose = checkpointModeProblem\(statSync\(checkpointFile\)\.mode\);\n\s+if \(loose\) fail\(/.test(librariesText) && at("if (loose) fail(") < at("checkpoint = JSON.parse(") && at("if (loose) fail(") < at("await startFork("), "a checkpoint found on disk is held to that mode before it is read or anything is asked of the chain");
+  const finish = ["writeFileAtomic(auditFile, JSON.stringify(auditOf(created, deployer, note), null, 2)", "writeFileAtomic(opts.manifestPath, manifestText(withLibraryAddresses(manifest, chainId, pairOf(created))));", "rmSync(checkpointFile, { force: true });\n    console.log(`  wrote the chain"].map((needle) => librariesText.indexOf(needle));
+  ok(finish.every((index, i) => index > 0 && (i === 0 || index > finish[i - 1])) && !/writeFileSync\(/.test(librariesText), "the stage finishes in the order audit file, manifest pin, checkpoint removal, and writes every file through the atomic writer");
+  ok(/if \(pinnedPair && !existsSync\(checkpointFile\)\) fail\(/.test(librariesText) && /\n  if \(pinnedPair\) \{\n/.test(librariesText) && at("if (disagreements.length) fail(") > 0 && at("if (disagreements.length) fail(") < at("rmSync(checkpointFile, { force: true });"), "a pinned pair with a checkpoint still on disk is not a dead end: the checkpoint is checked against the pair before it is removed");
+  const submitText = SOURCE.slice(SOURCE.indexOf("async function submitCreation("), SOURCE.indexOf("async function awaitCreation("));
+  ok(/await rpc\(url, "eth_sendRawTransaction", \[raw\]\)/.test(submitText) && (SOURCE.match(/"eth_sendRawTransaction"/g) || []).length === 1, "the only submission in the script is eth_sendRawTransaction of the saved bytes");
+}
+}
+
+// ---- the writer every library-stage file goes through ----
+// Against a real temp directory, with the file system passed in so each step can be made to fail.
+console.log("the atomic writer:");
+{
+  const dir = mkdtempSync(join(tmpdir(), "shadenet-atomic-"));
+  const DISK = { openSync, writeSync, fsyncSync, closeSync, renameSync, rmSync };
+  const target = join(dir, "libraries-checkpoint.json");
+  const temps = () => readdirSync(dir).filter((file) => file.endsWith(".tmp"));
+  const fails = (fn) => { try { fn(); return null; } catch (error) { return error; } };
+  try {
+    writeFileAtomic(target, "first\n", { mode: CHECKPOINT_MODE });
+    ok(readFileSync(target, "utf8") === "first\n" && temps().length === 0, "it writes the file and leaves no temp file behind");
+    ok(process.platform === "win32" || (statSync(target).mode & 0o777) === 0o600, "a file written with the checkpoint's mode is 0600: owner-only");
+    writeFileAtomic(join(dir, "audit.json"), "{}\n");
+    ok(process.platform === "win32" || (statSync(join(dir, "audit.json")).mode & 0o077 & ~0o044) === 0, "a file written with the default mode is not writable by group or others");
+
+    // A short write: the disk takes at most five bytes per call. Every byte still arrives.
+    const text = JSON.stringify({ creations: [{ name: "PoseidonT2", raw: "0x" + "ab".repeat(300) }] }, null, 2) + "\n";
+    let calls = 0;
+    writeFileAtomic(target, text, { mode: CHECKPOINT_MODE, io: { ...DISK, writeSync: (fd, bytes, offset, length) => { calls++; return writeSync(fd, bytes, offset, Math.min(length, 5)); } } });
+    ok(readFileSync(target, "utf8") === text && calls === Math.ceil(Buffer.byteLength(text) / 5) && temps().length === 0, `a short write is continued until every byte is on disk (${calls} writes for ${Buffer.byteLength(text)} bytes)`);
+
+    // A write that makes no progress, and every other step before the rename, failing: the
+    // error is thrown, nothing is renamed, the temp file is gone and the old file is intact.
+    const renames = [];
+    const spyRename = (from, to) => { renames.push(to); return renameSync(from, to); };
+    const boom = (step) => () => { throw Object.assign(new Error(`EIO: ${step}`), { code: "EIO" }); };
+    for (const [name, io] of [
+      ["a write that stops making progress", { writeSync: () => 0 }],
+      ["a write that fails", { writeSync: boom("write") }],
+      ["an fsync that fails", { fsyncSync: boom("fsync") }],
+      ["a close that fails", { closeSync: (fd) => { closeSync(fd); boom("close")(); } }],
+      ["a rename that fails", { renameSync: boom("rename") }],
+    ]) {
+      const error = fails(() => writeFileAtomic(target, "torn", { mode: CHECKPOINT_MODE, io: { ...DISK, renameSync: spyRename, ...io } }));
+      ok(error !== null && renames.length === 0 && readFileSync(target, "utf8") === text && temps().length === 0, `${name} throws before any rename, removes the temp file and leaves the old file whole (${error?.message.slice(0, 60)})`);
+    }
+    // The temp file is created exclusively: one that is already there is not reused or removed.
+    const staleTemp = `${target}.${process.pid}.tmp`;
+    writeFileSync(staleTemp, "somebody else's");
+    const exclusive = fails(() => writeFileAtomic(target, "x", { mode: CHECKPOINT_MODE }));
+    ok(exclusive?.code === "EEXIST" && readFileSync(staleTemp, "utf8") === "somebody else's" && readFileSync(target, "utf8") === text, "a temp file that already exists is neither reused nor removed: the write is refused");
+    rmSync(staleTemp);
+
+    // The directory sync. On Linux and macOS a failure to open or to fsync the directory is an
+    // error; only win32, which cannot open a directory, skips the step.
+    const dirOpens = [];
+    const directoryIo = (failure) => ({
+      ...DISK,
+      openSync: (path, flags, mode) => { if (flags === "r") { dirOpens.push(path); if (failure === "open") boom("open directory")(); } return openSync(path, flags, mode); },
+      fsyncSync: (fd) => { if (failure === "fsync" && dirOpens.length) boom("fsync directory")(); return fsyncSync(fd); },
+    });
+    for (const platform of ["linux", "darwin"]) {
+      for (const failure of ["open", "fsync"]) {
+        dirOpens.length = 0;
+        const error = fails(() => writeFileAtomic(target, text, { mode: CHECKPOINT_MODE, platform, io: directoryIo(failure) }));
+        ok(error?.code === "EIO" && dirOpens.join() === dir, `on ${platform} a directory that cannot be ${failure === "open" ? "opened" : "fsynced"} is a thrown error, not a skipped step`);
+      }
+    }
+    dirOpens.length = 0;
+    ok(fails(() => writeFileAtomic(target, text, { mode: CHECKPOINT_MODE, platform: "win32", io: directoryIo("open") })) === null && dirOpens.length === 0, "on win32, and only there, the directory is not opened at all");
+    dirOpens.length = 0;
+    writeFileAtomic(target, text, { mode: CHECKPOINT_MODE, platform: "linux", io: directoryIo(null) });
+    ok(dirOpens.join() === dir, "elsewhere the directory is opened and fsynced after every rename");
+
+    // The checkpoint write comes before the submission, and a write that throws stops it.
+    const submitted = [];
+    const submit = async (signed) => { submitted.push(signed.hash); return signed.hash; };
+    dirOpens.length = 0;
+    const lostSync = await recordThenSubmit({ hash: "0x01" }, { record: () => writeFileAtomic(target, text, { mode: CHECKPOINT_MODE, platform: "linux", io: directoryIo("fsync") }), submit }).then(() => null, (error) => error);
+    ok(lostSync?.code === "EIO" && submitted.length === 0, "a directory sync that fails before the submission throws, and the submission is never made");
+    const shortWrite = await recordThenSubmit({ hash: "0x02" }, { record: () => writeFileAtomic(target, "torn", { mode: CHECKPOINT_MODE, io: { ...DISK, writeSync: () => 0 } }), submit }).then(() => null, (error) => error);
+    ok(shortWrite !== null && submitted.length === 0 && readFileSync(target, "utf8") === text, "nor after a write that could not be completed");
+    // The same, across runs. Run 1 writes the entry, the rename shows it, the directory sync
+    // fails: no submission. Run 2 finds that visible entry and the sync still fails: it has to
+    // save it again before it may submit, so again no submission. Run 3, with a disk that
+    // syncs: exactly one submission, of the saved bytes.
+    const journal = join(dir, "journal.json");
+    const entry = { hash: "0x05", raw: "0xsaved" };
+    const run = (io) => { dirOpens.length = 0; return attempt(io); };
+    const attempt = (io) => recordThenSubmit(JSON.parse(existsSync(journal) ? readFileSync(journal, "utf8") : JSON.stringify(entry)), { record: (signed) => writeFileAtomic(journal, JSON.stringify(signed), { mode: CHECKPOINT_MODE, platform: "linux", io }), submit: async (signed) => { submitted.push(signed.raw); } }).then(() => null, (error) => error);
+    submitted.length = 0;
+    const firstRun = await run(directoryIo("fsync"));
+    ok(firstRun?.code === "EIO" && submitted.length === 0 && existsSync(journal), "run 1: the entry is written and visible, the directory sync fails, nothing is submitted");
+    const secondRun = await run(directoryIo("fsync"));
+    ok(secondRun?.code === "EIO" && submitted.length === 0, "run 2: it resumes from the visible entry, the sync still fails, and still nothing is submitted");
+    const thirdRun = await run(directoryIo(null));
+    ok(thirdRun === null && submitted.join() === "0xsaved", "run 3: the sync succeeds and exactly one submission follows, of the saved bytes");
+    submitted.length = 0;
+    const sequence = [];
+    await recordThenSubmit({ hash: "0x03" }, { record: () => sequence.push("recorded"), submit: async () => { sequence.push("submitted"); } });
+    await recordThenSubmit({ hash: "0x04" }, { record: null, submit });
+    ok(sequence.join() === "recorded,submitted" && submitted.join() === "0x04", "when the write succeeds the submission follows it; a fork, which records nothing, just submits");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  ok(!existsSync(dir), "the temp directory is gone");
+
+  // A checkpoint found on disk must be owner-only.
+  ok(checkpointModeProblem(0o100600, "linux") === null && checkpointModeProblem(0o100400, "darwin") === null, "a checkpoint with mode 0600 (or 0400) is accepted");
+  for (const mode of [0o100644, 0o100640, 0o100604, 0o100660, 0o100620, 0o100602, 0o100666, 0o100610]) {
+    const problem = checkpointModeProblem(mode, "linux") || "";
+    ok(/accessible to group or others/.test(problem) && problem.includes(`mode 0${(mode & 0o777).toString(8)}`) && /chmod 600/.test(problem), `a checkpoint with mode 0${(mode & 0o777).toString(8)} is refused on resume`);
+  }
+  ok(checkpointModeProblem(0o100666, "win32") === null, "win32 has no such mode bits, so nothing is refused there");
 }
 
 // ---- the record's endpoints are asked, not only written ----
