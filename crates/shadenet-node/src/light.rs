@@ -40,7 +40,9 @@ impl Mode {
 /// A local Helios verifying JSON-RPC: its headers chain to a sync-committee-verified payload.
 pub(crate) struct Anchor {
     helios: Rpc,
-    /// The chain Helios must report, `SHADE_TREE_HELIOS_CHAIN_ID`; else the upstream RPC's.
+    /// The chain Helios must report, `SHADE_TREE_HELIOS_CHAIN_ID`. The chain the upstream
+    /// client is bound to (the record's) is required as well; only with neither is the
+    /// upstream RPC's own answer taken as the chain.
     expected_chain: Option<u64>,
     checked: Mutex<bool>,
 }
@@ -73,8 +75,11 @@ impl Anchor {
         "helios (sync-committee verified)"
     }
 
-    /// Once: Helios must be on the configured chain (else the upstream RPC's). A failed check
-    /// is retried on the next call, so a sidecar still booting delays the start, nothing more.
+    /// Once: Helios must be on the chain named for it and on the chain the deployment record
+    /// names, which the upstream client is bound to. The upstream RPC's own `eth_chainId` stands
+    /// in only when neither is known: that answer comes from the party the anchor is there to
+    /// check, so it is the last resort and never overrides a named chain. A failed check is
+    /// retried on the next call, so a sidecar still booting delays the start, nothing more.
     async fn check_chain(&self, upstream: &Rpc) -> Result<(), rpc::Error> {
         let mut checked = self.checked.lock().await;
         if *checked {
@@ -93,23 +98,29 @@ impl Anchor {
                 "helios eth_chainId returned an unparseable value",
             )
         })?;
-        let (expected, source) = match self.expected_chain {
-            Some(id) => (id, "SHADE_TREE_HELIOS_CHAIN_ID".to_string()),
-            None => (
-                hex_u64(&upstream.call("eth_chainId", json!([])).await?).ok_or_else(|| {
-                    transport(
-                        "eth_chainId",
-                        "rpc eth_chainId returned an unparseable value",
-                    )
-                })?,
-                "SHADE_TREE_RPC_URL".to_string(),
-            ),
-        };
-        if helios_id != expected {
-            return Err(transport(
-                "eth_chainId",
-                format!("helios chainId mismatch: helios reports {helios_id} but the configured chain is {expected} (from {source}); refusing to anchor"),
-            ));
+        let mut named: Vec<(u64, &str)> = Vec::new();
+        if let Some(id) = self.expected_chain {
+            named.push((id, "SHADE_TREE_HELIOS_CHAIN_ID"));
+        }
+        if let Some(id) = upstream.bound_chain() {
+            named.push((id, "the deployment record"));
+        }
+        if named.is_empty() {
+            let id = hex_u64(&upstream.call("eth_chainId", json!([])).await?).ok_or_else(|| {
+                transport(
+                    "eth_chainId",
+                    "rpc eth_chainId returned an unparseable value",
+                )
+            })?;
+            named.push((id, "SHADE_TREE_RPC_URL"));
+        }
+        for (expected, source) in named {
+            if helios_id != expected {
+                return Err(transport(
+                    "eth_chainId",
+                    format!("helios chainId mismatch: helios reports {helios_id} but the configured chain is {expected} (from {source}); refusing to anchor"),
+                ));
+            }
         }
         *checked = true;
         Ok(())
@@ -335,7 +346,74 @@ impl Light {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chain::tests::{asked, stub_rpc};
     use crate::mpt::tests::FIXTURE;
+
+    /// A stub endpoint (an upstream RPC or a Helios sidecar) on chain `id`.
+    fn on_chain(id: &'static str) -> impl Fn(&str, &Value) -> Value + Send + Sync + 'static {
+        move |method, _| match method {
+            "eth_chainId" => json!({ "result": id }),
+            _ => json!({ "result": null }),
+        }
+    }
+
+    fn upstream(url: String, bound: Option<u64>) -> Rpc {
+        Rpc::new(vec![url], Duration::from_secs(5), 0, None)
+            .unwrap()
+            .bind_chain(bound)
+    }
+
+    #[tokio::test]
+    async fn the_anchor_must_be_on_the_chain_the_record_names() {
+        // the record names mainnet and the upstream endpoint is on it; Helios follows Sepolia
+        let (mainnet_url, mainnet_log) = stub_rpc(on_chain("0x1")).await;
+        let (helios_sepolia, _) = stub_rpc(on_chain("0xaa36a7")).await;
+        let bound = upstream(mainnet_url, Some(1));
+        let from_record = "helios chainId mismatch: helios reports 11155111 but the configured chain is 1 (from the deployment record)";
+        let anchor = Anchor::new(helios_sepolia.clone(), None).unwrap();
+        let error = anchor.check_chain(&bound).await.unwrap_err().to_string();
+        assert!(error.contains(from_record), "{error}");
+        // naming Sepolia for Helios does not take the node off the record's chain
+        let anchor = Anchor::new(helios_sepolia, Some(11_155_111)).unwrap();
+        let error = anchor.check_chain(&bound).await.unwrap_err().to_string();
+        assert!(error.contains(from_record), "{error}");
+        assert!(
+            asked(&mainnet_log).is_empty(),
+            "the chain comes from the record, never from asking the upstream RPC"
+        );
+
+        // Helios on the record's chain anchors, and is asked once
+        let (helios_mainnet, helios_log) = stub_rpc(on_chain("0x1")).await;
+        let anchor = Anchor::new(helios_mainnet, None).unwrap();
+        anchor.check_chain(&bound).await.unwrap();
+        anchor.check_chain(&bound).await.unwrap();
+        assert_eq!(asked(&helios_log), ["eth_chainId"]);
+        // a chain named for Helios that the record does not name is refused as well
+        let (helios_mainnet, _) = stub_rpc(on_chain("0x1")).await;
+        let anchor = Anchor::new(helios_mainnet, Some(11_155_111)).unwrap();
+        let error = anchor.check_chain(&bound).await.unwrap_err().to_string();
+        assert!(
+            error.contains("the configured chain is 11155111 (from SHADE_TREE_HELIOS_CHAIN_ID)"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_named_chain_the_anchor_is_held_to_the_upstream_answer() {
+        let (sepolia_url, sepolia_log) = stub_rpc(on_chain("0xaa36a7")).await;
+        let unbound = upstream(sepolia_url, None);
+        let (helios_sepolia, _) = stub_rpc(on_chain("0xaa36a7")).await;
+        let anchor = Anchor::new(helios_sepolia, None).unwrap();
+        anchor.check_chain(&unbound).await.unwrap();
+        assert_eq!(asked(&sepolia_log), ["eth_chainId"]);
+        let (helios_mainnet, _) = stub_rpc(on_chain("0x1")).await;
+        let anchor = Anchor::new(helios_mainnet, None).unwrap();
+        let error = anchor.check_chain(&unbound).await.unwrap_err().to_string();
+        assert!(
+            error.contains("the configured chain is 11155111 (from SHADE_TREE_RPC_URL)"),
+            "{error}"
+        );
+    }
 
     #[tokio::test]
     async fn the_proof_mode_surfaces_the_proven_root_and_rejects_a_lying_value() {

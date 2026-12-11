@@ -195,7 +195,10 @@ impl ShadeNode {
                     .map_err(|message| Error::Setting {
                         name: "SHADE_TREE_RPC_URL",
                         message,
-                    })?,
+                    })?
+                    // the root reader, the light provider and the slasher share this client:
+                    // each endpoint must report the chain the record names before it serves any
+                    .bind_chain(config.operator().and_then(|op| op.record.chain_id)),
                 );
                 rpc = Some(Arc::clone(&client));
                 let provider = match &chain_config.provider {
@@ -318,11 +321,14 @@ impl ShadeNode {
             }
             _ => None,
         };
-        let spent = Arc::new(SpentSet::new(
-            config.epoch_seconds(),
-            config.replay_window(),
-            config.spent_state_file().cloned(),
-        ));
+        let spent = Arc::new(
+            SpentSet::new(
+                config.epoch_seconds(),
+                config.replay_window(),
+                config.spent_state_file().cloned(),
+            )
+            .map_err(Error::Operator)?,
+        );
         let budget = Arc::new(Budget::new(
             config.max_payload_bytes(),
             config.epoch_seconds(),

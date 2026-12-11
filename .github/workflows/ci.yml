@@ -106,6 +106,21 @@ jobs:
       - name: Run contract tests
         run: forge test
 
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      - name: Check staked and paid over-spend enforcement on Anvil
+        env:
+          SHADENET_REQUIRE_FOUNDRY: "1"
+        run: |
+          node test/onchain-tiers.selftest.mjs
+          node test/paid-access.selftest.mjs
+
       - name: Build source-bound Sepolia runtime
         run: >-
           forge build --force
