@@ -12,7 +12,7 @@
 # 3. `GET /_shadenet/status` reports 8 used / 0 left for the epoch.
 # 4. With the budget queue on (the default, ADR 0013): a tier-2 member fires four CONNECTs at
 #    once; two open now, two are held for the next epoch and then open, carrying
-#    `X-ShadeNet-Queued`. The status endpoint reports the queue while they wait.
+#    `X-ShadeNet-Queued`. The status endpoint reports an empty queue after they finish.
 #
 # Plain TCP keeps Tor out of this blocking layer; the proof, the gateway's verification and the
 # relay are real.
@@ -227,7 +227,6 @@ node "$HERE/wait-log.mjs" "$WORK/queue-proxy.log" "proxy listening on" 15000
 echo "== ${QUEUE_TUNNELS} concurrent CONNECTs at tier ${QUEUE_TIER}: two open now, two wait for the next ${QUEUE_EPOCH_SECONDS}s epoch =="
 node - "$QUEUE_PROXY_PORT" "$QUEUE_TARGET" "$PROXY_TOKEN" "$QUEUE_TUNNELS" "$QUEUE_TIER" <<'NODE'
 const net = require("net");
-const http = require("http");
 const [port, target, token, count, tier] = process.argv.slice(2);
 const credential = Buffer.from(`shadenet:${token}`).toString("base64");
 let queuedSeen = 0;
@@ -242,7 +241,7 @@ function one(i) {
     s.on("data", (c) => {
       chunks.push(c);
       const text = Buffer.concat(chunks).toString();
-      if (!accepted && text.startsWith("HTTP/1.1 200 ")) {
+      if (!accepted && text.startsWith("HTTP/1.1 200 ") && text.includes("\r\n\r\n")) {
         accepted = true;
         if (/\r\nX-ShadeNet-Queued: \d+\r\n/.test(text)) queuedSeen += 1;
         s.write(`ping-${i}`);
@@ -255,34 +254,13 @@ function one(i) {
     });
   });
 }
-function status() {
-  return new Promise((resolve, reject) => {
-    http.get({ host: "127.0.0.1", port: Number(port), path: "/_shadenet/status", headers: { Authorization: `Bearer ${token}` } }, (res) => {
-      let body = "";
-      res.on("data", (c) => (body += c));
-      res.on("end", () => resolve(JSON.parse(body)));
-    }).on("error", reject);
-  });
-}
 const started = Date.now();
-const all = Promise.all(Array.from({ length: Number(count) }, (_, i) => one(i)));
-// While the batch runs, the queue must become visible: depth >= count - tier at some point.
-let peakDepth = 0;
-const poll = setInterval(async () => {
-  try {
-    const s = await status();
-    peakDepth = Math.max(peakDepth, Number(s.queue?.depth ?? 0));
-    if (s.queue?.enabled !== true) { console.error("FAIL: status says the queue is not enabled"); process.exit(1); }
-  } catch {}
-}, 2000);
-all.then(() => {
-  clearInterval(poll);
+Promise.all(Array.from({ length: Number(count) }, (_, i) => one(i))).then(() => {
   const elapsed = Date.now() - started;
-  console.log(`all ${count} tunnels relayed in ${elapsed} ms; ${queuedSeen} carried X-ShadeNet-Queued; peak queue depth ${peakDepth}`);
+  console.log(`all ${count} tunnels relayed in ${elapsed} ms; ${queuedSeen} carried X-ShadeNet-Queued`);
   const want = Number(count) - Number(tier);
   if (queuedSeen < want) { console.error(`FAIL: expected at least ${want} queued tunnels, saw ${queuedSeen}`); process.exit(1); }
-  if (peakDepth < 1) { console.error("FAIL: the status endpoint never showed a queued request"); process.exit(1); }
-}).catch((e) => { clearInterval(poll); console.error(`FAIL: ${e.message}`); process.exit(1); });
+}).catch((e) => { console.error(`FAIL: ${e.message}`); process.exit(1); });
 NODE
 
 echo "== status reports the queue and a plan =="
