@@ -4,6 +4,22 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### Node: canonical RLN signals and fail-closed spent snapshots (#444)
+
+- Both node runtimes (Rust `shadenet-node` and the JS gateway) now refuse to start when the
+  spent snapshot (`SHADE_TREE_SPENT_STATE_FILE`) is unreadable, corrupt, has an unknown version,
+  repeats a snapshot field (for example a second `entries`), or holds an invalid live or slashed entry. Before, they logged a
+  warning and started with an empty spent set. A missing file is still a first start. The error
+  names the file.
+- Recovery: keep the rejected snapshot file. Moving it aside or deleting it lets the node start,
+  but reopens every live member budget for up to two epochs; do that only if you accept it.
+- Tunnel and session proofs whose public signals are not canonical decimal strings (`01`,
+  `0x..`, surrounding whitespace, JSON numbers) are refused with `invalid-proof` before pairing.
+  Before, they reached admission. A client that sends those spellings must switch to canonical
+  decimal strings.
+- Version 1 snapshots that stored legacy spellings are still read and are migrated to canonical
+  keys on restore.
+
 ### CI enforces staked and paid over-spend tests (#439)
 
 - The Foundry job runs both gateway selftests against local contracts. Set
