@@ -504,7 +504,7 @@ pub fn default_cache_dir() -> Option<PathBuf> {
     base_dir("XDG_CACHE_HOME", &[".cache"], "LOCALAPPDATA").map(|base| base.join("shadenet"))
 }
 
-/// Network-keyed cache directory under [`default_cache_dir`], with legacy `sepolia` fallback.
+/// Network-keyed cache directory under [`default_cache_dir`], flat for `sepolia`.
 /// Returns `Ok(None)` only when the platform has no cache root.
 pub fn default_cache_dir_for_network(network: &str) -> Result<Option<PathBuf>, String> {
     let key = crate::state_paths::normalize_network_key(network)?;

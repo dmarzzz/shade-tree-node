@@ -60,6 +60,7 @@ fn init_namespaces_state_by_network_without_colliding() {
     );
     let sep: serde_json::Value = serde_json::from_slice(&sep_out.stdout).unwrap();
 
+    assert!(root.join("xdg-config/shadenet/identity.json").is_file());
     let main_out = isolated(&root)
         .arg("--network")
         .arg(&mainnet_record)
@@ -73,6 +74,9 @@ fn init_namespaces_state_by_network_without_colliding() {
     );
     let main: serde_json::Value = serde_json::from_slice(&main_out.stdout).unwrap();
 
+    assert!(root
+        .join("xdg-config/shadenet/networks/mainnet/identity.json")
+        .is_file());
     assert_ne!(
         sep["dir"], main["dir"],
         "sepolia and mainnet must use distinct config directories"
@@ -262,6 +266,22 @@ fn unnamed_record_uses_one_key_and_legacy_config_is_not_shadowed() {
     assert!(!blocked.status.success());
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("legacy config"));
     assert!(!base.join("networks").exists());
+    let default = isolated(&root)
+        .args(["init", "--offline"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&default.stderr).contains("migrate"));
+    std::fs::write(
+        base.join("config.toml"),
+        "network = 'missing/deployment.json'\n",
+    )
+    .unwrap();
+    let stale = run();
+    let diagnostic = String::from_utf8_lossy(&stale.stderr);
+    assert!(
+        diagnostic.contains(base.join("config.toml").to_str().unwrap())
+            && diagnostic.contains("restore its deployment record")
+    );
     std::fs::remove_file(base.join("config.toml")).unwrap();
     let fresh = run();
     assert!(
@@ -272,4 +292,55 @@ fn unnamed_record_uses_one_key_and_legacy_config_is_not_shadowed() {
     assert!(base.join("networks/custom/identity.json").is_file());
     assert!(shadenet::config::default_cache_dir_for_network("invalid.").is_err());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn sponsor_staked_sepolia_cursor_requires_no_other_network_evidence() {
+    let home = unique_dir("sponsor");
+    let out = isolated(&home)
+        .args(["init", "--offline", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let init: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let cfg = home.join("xdg-config/shadenet");
+    let slots = home.join("xdg-state/shade-tree/rln-slots");
+    std::fs::create_dir_all(&slots).unwrap();
+    std::fs::write(
+        slots.join(format!(
+            "{}.json",
+            init["identityCommitment"].as_str().unwrap()
+        )),
+        "{}",
+    )
+    .unwrap();
+    let register = || {
+        isolated(&home)
+            .args([
+                "register-member",
+                "--identity",
+                init["identity"].as_str().unwrap(),
+                "--rpc-url",
+                "http://127.0.0.1:1",
+                "--wait-timeout",
+                "0",
+            ])
+            .output()
+            .unwrap()
+    };
+    for dir in [cfg.join("networks/mainnet"), slots.join("networks/staging")] {
+        std::fs::create_dir_all(&dir).unwrap();
+        let denied = register();
+        assert_eq!(denied.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("shadenet member-status"));
+        assert!(!cfg.join("registrations.json").exists());
+        std::fs::remove_dir(dir).unwrap();
+    }
+    let result = register();
+    assert!(
+        cfg.join("registrations.json").is_file(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    std::fs::remove_dir_all(home).unwrap();
 }

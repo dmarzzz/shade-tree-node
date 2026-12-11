@@ -73,9 +73,11 @@ an environment fallback is listed below; test injection hooks such as
 | `maxAnon` | `SHADE_TREE_MAX_ANON` | disabled | Restrict selection to invited-only gateways; requires an invited leaf. |
 
 Rust and JavaScript share `<slotStateDir>/<identityCommitment>.json` and its lock across
-all networks. Keep this directory unchanged through upgrades. Fresh Rust installs keep
-config, keys and caches under their respective `shadenet/networks/<network>/` roots;
-legacy flat Sepolia state remains usable. The Rust `shadenet register-member` guard
+all networks. Keep this directory unchanged through upgrades. Rust keeps Sepolia config, keys and caches at the flat `shadenet/` roots;
+only other networks add `networks/<key>/`. JS registration uses its own flat
+`shade-tree/funding.key` config path by default; the JS `defaultFundingKeyPath` helper
+uses `shade-tree/networks/<key>/funding.key` when passed an explicit network, including
+Sepolia. Rust and JS funding wallets are not shared by default. The Rust `shadenet register-member` guard
 reserves before broadcast and does not scan external `--identity` or `--config` paths.
 JS `group/register-onchain.mjs` does not run that guard. See [local state and upgrades](../crates/README.md#local-state-and-upgrades)
 for non-default legacy configs and stale reservation recovery.

@@ -3,7 +3,7 @@
 //!
 //! Prevents accidental cross-chain identity linkage by:
 //! 1. Resolving per-network funding wallet paths under `<config_root>/networks/<network>/funding.key`
-//!    (preserving legacy un-namespaced `sepolia` installs).
+//!    (using the flat root for `sepolia`).
 //! 2. Recording registered commitments in `<network_config_dir>/registrations.json`.
 //! 3. Scanning all other known local network state directories (identities, registration ledgers,
 //!    and RLN slot cursors) before registration and refusing fail-closed if the same identity
@@ -18,8 +18,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use shadenet::profile::DEFAULT_NETWORK;
 use shadenet::state_paths::{
-    has_legacy_config_state, is_default_network, network_key_from_spec, normalize_network_key,
-    resolve_config_dir, NETWORKS_SUBDIR,
+    is_default_network, normalize_network_key, resolve_config_dir, NETWORKS_SUBDIR,
 };
 
 /// Default funding wallet key filename inside a network config directory.
@@ -61,9 +60,13 @@ pub fn default_funding_key_path_for_network(network: &str) -> Result<PathBuf, St
 /// un-namespaced config root when `target_network` is not `sepolia`, or
 /// `<config_root>/networks/<other>`). Used so `--identity` inside another network's directory
 /// never silently picks up that network's sibling `funding.key`.
-pub fn is_other_network_config_dir(dir: &Path, target_network: &str) -> Result<bool, String> {
+pub fn is_other_network_config_dir(
+    base: Option<&Path>,
+    dir: &Path,
+    target_network: &str,
+) -> Result<bool, String> {
     let target = normalize_network_key(target_network)?;
-    let Some(base) = crate::config_file::default_dir() else {
+    let Some(base) = base else {
         return Ok(false);
     };
     let canon =
@@ -74,10 +77,10 @@ pub fn is_other_network_config_dir(dir: &Path, target_network: &str) -> Result<b
         Err(e) => Err(format!("inspect {}: {e}", p.display())),
     };
     let dir_c = canon(dir)?;
-    if !present(&base)? {
+    if !present(base)? {
         return Ok(false);
     }
-    let base_c = canon(&base)?;
+    let base_c = canon(base)?;
     if !is_default_network(&target) && dir_c == base_c {
         return Ok(true);
     }
@@ -371,7 +374,7 @@ pub fn record_registered_commitment_in_root(
 
 fn refuse(target_network: &str, other_network: &str, evidence: &Path) -> String {
     format!(
-        "refusing to register identity commitment on network {target_network:?}: commitment is already present under network {other_network:?} ({}); generate a fresh identity for {target_network:?} with `shadenet --network {target_network} init` to avoid cross-network identity linkage",
+        "refusing to register identity commitment on network {target_network:?}: commitment is already present under network {other_network:?} ({}); check on-chain status with `shadenet member-status` before considering a fresh identity; see Local state and upgrades in crates/README.md",
         evidence.display()
     )
 }
@@ -417,48 +420,21 @@ fn scan_config_root(
         }
     }
 
-    // Legacy un-namespaced root config dir always represents legacy sepolia state when
-    // targeting a non-default network (editing legacy config.toml to another network must never
-    // hide existing legacy sepolia evidence). If legacy config.toml explicitly names a different
-    // network when targeting sepolia, check that too.
-    let legacy_present =
-        has_legacy_config_state(base) || path_exists_checked(&base.join(REGISTRATIONS_FILE))?;
-    if legacy_present {
-        if !is_default_network(target_network) {
-            scan_network_config_dir(base, DEFAULT_NETWORK, target_network, commitment, leaf)?;
+    let legacy = crate::config_file::legacy_network(base)?;
+    if !is_default_network(target_network) {
+        let source = if is_default_network(&legacy) {
+            DEFAULT_NETWORK
         } else {
-            let legacy_net = infer_legacy_network(base)?;
-            if legacy_net != target_network {
-                scan_network_config_dir(base, &legacy_net, target_network, commitment, leaf)?;
-            }
-        }
+            "legacy flat root (see migration in crates/README.md)"
+        };
+        scan_network_config_dir(base, source, target_network, commitment, leaf)?;
+    } else if is_default_network(target_network) && legacy != target_network {
+        return Err(format!(
+            "legacy config {} selects {legacy}; migrate its state before registration",
+            base.join("config.toml").display()
+        ));
     }
     Ok(())
-}
-
-fn infer_legacy_network(base: &Path) -> Result<String, String> {
-    let cfg_path = base.join("config.toml");
-    if !cfg_path.exists() {
-        return Ok(DEFAULT_NETWORK.to_string());
-    }
-    let raw = fs::read_to_string(&cfg_path).map_err(|e| {
-        format!(
-            "cross-network commitment check failed (cannot read {}): {e}",
-            cfg_path.display()
-        )
-    })?;
-    let parsed = crate::config_file::parse(&raw, Some(base)).map_err(|e| {
-        format!(
-            "cross-network commitment check failed (cannot parse {}): {e}",
-            cfg_path.display()
-        )
-    })?;
-    match parsed.network.as_deref() {
-        Some(spec) => {
-            network_key_from_spec(Some(spec)).or_else(|_| Ok(DEFAULT_NETWORK.to_string()))
-        }
-        None => Ok(DEFAULT_NETWORK.to_string()),
-    }
 }
 
 fn scan_network_config_dir(
@@ -576,6 +552,26 @@ fn check_identity_file(
     Ok(())
 }
 
+fn other_network_directory(base: &Path, target: &str) -> Result<bool, String> {
+    let dir = base.join(NETWORKS_SUBDIR);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("inspect {}: {e}", dir.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("inspect {}: {e}", dir.display()))?;
+        if normalize_network_key(&entry.file_name().to_string_lossy()).as_deref() != Ok(target)
+            && fs::metadata(entry.path())
+                .map_err(|e| format!("inspect {}: {e}", entry.path().display()))?
+                .is_dir()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn scan_slot_root(
     config_base: Option<&Path>,
     slot_base: &Path,
@@ -626,8 +622,7 @@ fn scan_slot_root(
         }
     }
 
-    // A shared cursor proves use, not which network used it. Require a matching
-    // target reservation rather than attributing an unknown cursor to Sepolia.
+    // Only a single-network Sepolia upgrade can lack a target reservation.
     for candidate in [&commitment_file, &leaf_file] {
         let cursor = slot_base.join(candidate);
         if path_exists_checked(&cursor)? {
@@ -641,8 +636,14 @@ fn scan_slot_root(
                 {
                     continue;
                 }
+                if is_default_network(target_network)
+                    && !other_network_directory(base, target_network)?
+                    && !other_network_directory(slot_base, target_network)?
+                {
+                    continue;
+                }
             }
-            return Err(format!("refusing registration on {target_network}: shared cursor {} has no matching target reservation; use a fresh identity",cursor.display()));
+            return Err(format!("refusing registration on {target_network}: shared cursor {} has no matching target reservation; check on-chain status with `shadenet member-status` before considering a fresh identity",cursor.display()));
         }
     }
     Ok(())
@@ -848,31 +849,10 @@ mod tests {
             "{err}"
         );
 
-        // Now test legacy slot cursor detection with empty config root.
-        let empty_cfg = root.join("empty-cfg");
+        // A matching reservation still permits the shared cursor on a multi-network machine.
         fs::create_dir_all(&slots).unwrap();
         fs::write(slots.join(format!("{commitment}.json")), "{}").unwrap();
-        let err_slot = check_commitment_not_used_in_roots(
-            Some(&empty_cfg),
-            Some(&slots),
-            "mainnet",
-            &commitment,
-            &mat.leaf,
-        )
-        .unwrap_err();
-        assert!(
-            err_slot.contains("shared cursor") && err_slot.contains("mainnet"),
-            "{err_slot}"
-        );
-
-        assert!(check_commitment_not_used_in_roots(
-            Some(&empty_cfg),
-            Some(&slots),
-            "sepolia",
-            &commitment,
-            &mat.leaf
-        )
-        .is_err());
+        fs::create_dir_all(cfg.join("networks/staging")).unwrap();
         check_commitment_not_used_in_roots(
             Some(&cfg),
             Some(&slots),
@@ -883,6 +863,24 @@ mod tests {
         .unwrap();
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_cursor_alone_never_authorizes_a_non_default_network() {
+        let root = temp_dir("nondefault-shared");
+        let slots = root.join("slots");
+        fs::create_dir_all(&slots).unwrap();
+        fs::write(slots.join("123.json"), "{}").unwrap();
+        let err = check_commitment_not_used_in_roots(
+            Some(&root.join("cfg")),
+            Some(&slots),
+            "staging",
+            "123",
+            "456",
+        )
+        .unwrap_err();
+        assert!(err.contains("shared cursor") && err.contains("shadenet member-status"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -912,7 +910,10 @@ mod tests {
             &mat.leaf,
         )
         .unwrap_err();
-        assert!(err.contains("sepolia") && err.contains("mainnet"), "{err}");
+        assert!(
+            err.contains("legacy flat root") && err.contains("mainnet"),
+            "{err}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1054,19 +1055,13 @@ mod tests {
             shadenet_cfg.join(NETWORKS_SUBDIR).join("sepolia"),
         )
         .unwrap();
-        let prev = std::env::var_os("XDG_CONFIG_HOME");
-        std::env::set_var("XDG_CONFIG_HOME", &xdg);
-        let res = is_other_network_config_dir(&external, "mainnet");
+        let res = is_other_network_config_dir(Some(&shadenet_cfg), &external, "mainnet");
         std::os::unix::fs::symlink(
             root.join("missing"),
             shadenet_cfg.join(NETWORKS_SUBDIR).join("staging"),
         )
         .unwrap();
-        let broken = is_other_network_config_dir(&root, "mainnet");
-        match prev {
-            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-            None => std::env::remove_var("XDG_CONFIG_HOME"),
-        }
+        let broken = is_other_network_config_dir(Some(&shadenet_cfg), &root, "mainnet");
         assert!(res.unwrap());
         assert!(broken.unwrap_err().contains("canonicalize"));
         let _ = fs::remove_dir_all(&root);

@@ -129,14 +129,12 @@ variable under either prefix from the child's environment.
 
 ### Local state and upgrades
 
-On new Rust CLI installs, `config.toml`, `identity.json`, `proxy-token`, the default
-`funding.key` and `registrations.json` live under `$XDG_CONFIG_HOME/shadenet/networks/<network>/`
-(default base `~/.config/shadenet`). The canopy and health caches use
-`$XDG_CACHE_HOME/shadenet/networks/<network>/` (default base `~/.cache/shadenet`).
-Sepolia keeps using an existing flat config or cache layout when the corresponding
-`networks/sepolia` directory does not exist. Other networks do not inherit those files.
-If a flat config selects the requested non-default network and its namespaced config is
-missing, the CLI stops. Back up the files, migrate that network's config and keys together,
+Sepolia always keeps `config.toml`, `identity.json`, `proxy-token`, `funding.key` and
+`registrations.json` in `$XDG_CONFIG_HOME/shadenet` (default `~/.config/shadenet`). Its
+canopy and health caches use `$XDG_CACHE_HOME/shadenet` (default `~/.cache/shadenet`).
+Only non-default networks add `networks/<key>/` to each root. A manual `networks/sepolia/`
+directory does not change these paths. If the flat config selects a non-default network,
+the CLI refuses its default paths for both Sepolia and that network. Back up the files, migrate that network's config and keys together,
 and check relative paths and registration records before retrying. Do not move or reset the
 shared slot cursor. If you tested an unreleased build with namespaced cursors, stop all
 clients and wait for a new protocol epoch before switching back to the shared cursor.
@@ -146,10 +144,11 @@ commitment in `registrations.json` before broadcasting. A failed or abandoned at
 can therefore block other networks. To clear a stale reservation, stop all registration
 processes, verify on the recorded chain and contract that the commitment was never
 registered and no pending transaction can still register it, back up the ledger privately,
-and remove only the matching entry from its `registrations` array. If uncertain, leave it
-in place and generate a fresh identity. Never delete slot cursors to clear a reservation.
-A shared cursor without a matching target reservation has unknown origin and blocks
-registration even on Sepolia. The guard scans managed local state, not arbitrary external
+and remove only the matching entry from its `registrations` array. If uncertain, keep the reservation and identity. Never delete slot cursors to clear a reservation.
+A shared cursor without a matching target reservation is accepted only for Sepolia with no
+other managed network state. Otherwise check each relevant chain with `shadenet member-status`
+before considering a fresh identity. Keep the identity for any live bond. There is no force
+flag: restore a verified target ledger from backup, not a fabricated reservation. The guard scans managed local state, not arbitrary external
 `--identity` or `--config` locations, and does not cover JS `group/register-onchain.mjs`.
 
 ## Safety notes

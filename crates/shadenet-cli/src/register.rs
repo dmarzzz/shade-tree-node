@@ -377,21 +377,32 @@ fn wallet_for(cli: &CliOptions, rpc_url: &str) -> Result<Option<Wallet>, String>
 /// that directory does not belong to a different network's managed state), else the network's
 /// config directory.
 fn funding_key_path(cli: &CliOptions) -> Result<PathBuf, String> {
+    funding_key_path_with(
+        cli,
+        &crate::selected_network_name()?,
+        crate::config_file::default_dir().as_deref(),
+    )
+}
+
+fn funding_key_path_with(
+    cli: &CliOptions,
+    network: &str,
+    base: Option<&Path>,
+) -> Result<PathBuf, String> {
     if let Some(path) = &cli.funding_key {
         return Ok(path.clone());
     }
-    let network = crate::selected_network_name()?;
     if let Some(identity) = &cli.identity {
         let dir = identity
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
-        if !crate::network_state::is_other_network_config_dir(&dir, &network)? {
+        if !crate::network_state::is_other_network_config_dir(base, &dir, network)? {
             return Ok(dir.join(FUNDING_KEY_FILE));
         }
     }
-    crate::network_state::default_funding_key_path_for_network(&network)
+    crate::network_state::default_funding_key_path_for_network(network)
 }
 
 /// Load the funding wallet at `path`, or create it owner-only. The second value says whether it
@@ -875,23 +886,35 @@ mod tests {
 
     #[test]
     fn funding_key_sits_next_to_the_identity_unless_told_otherwise() {
-        let beside = funding_key_path(&CliOptions {
-            identity: Some(std::env::temp_dir().join("identity.json")),
-            ..CliOptions::default()
-        })
+        let beside = funding_key_path_with(
+            &CliOptions {
+                identity: Some(std::env::temp_dir().join("identity.json")),
+                ..CliOptions::default()
+            },
+            "sepolia",
+            None,
+        )
         .unwrap();
         assert_eq!(beside, std::env::temp_dir().join("funding.key"));
-        let explicit = funding_key_path(&CliOptions {
-            identity: Some(std::env::temp_dir().join("identity.json")),
-            funding_key: Some(PathBuf::from("/elsewhere/gas.key")),
-            ..CliOptions::default()
-        })
+        let explicit = funding_key_path_with(
+            &CliOptions {
+                identity: Some(std::env::temp_dir().join("identity.json")),
+                funding_key: Some(PathBuf::from("/elsewhere/gas.key")),
+                ..CliOptions::default()
+            },
+            "sepolia",
+            None,
+        )
         .unwrap();
         assert_eq!(explicit, PathBuf::from("/elsewhere/gas.key"));
-        let bare = funding_key_path(&CliOptions {
-            identity: Some(PathBuf::from("identity.json")),
-            ..CliOptions::default()
-        })
+        let bare = funding_key_path_with(
+            &CliOptions {
+                identity: Some(PathBuf::from("identity.json")),
+                ..CliOptions::default()
+            },
+            "sepolia",
+            None,
+        )
         .unwrap();
         assert_eq!(bare, PathBuf::from("./funding.key"));
     }

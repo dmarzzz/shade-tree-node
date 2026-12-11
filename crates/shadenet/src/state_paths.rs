@@ -1,12 +1,7 @@
 //! Network-keyed local state path resolution with backward compatibility for legacy Sepolia
 //! installs (issue #478 MN1).
 //!
-//! Config and cache layout under a base directory `<base>`:
-//! - Namespaced (all networks, and new default `sepolia` installs):
-//!   `<base>/networks/<network>/...`
-//! - Legacy un-namespaced (`sepolia` only, when legacy files already exist and
-//!   `<base>/networks/sepolia` does not):
-//!   `<base>/...`
+//! Sepolia uses the flat config and cache roots. Other networks use `<base>/networks/<key>`.
 //!
 //! Non-default networks (for example `mainnet`, `mainnet-fork`, `sepolia-staging`) NEVER fall
 //! back to the legacy config/cache directory. Slot cursors remain shared across networks.
@@ -97,16 +92,13 @@ pub fn has_legacy_config_state(base_config_dir: &Path) -> bool {
 /// Resolve the per-network config directory (`config.toml`, `identity.json`, `funding.key`,
 /// `proxy-token`) under `base_config_dir`.
 ///
-/// For `sepolia`: preserves an existing legacy un-namespaced layout when `networks/sepolia` does
-/// not exist yet. For all other networks: always returns `<base>/networks/<network>`.
 pub fn resolve_config_dir(base_config_dir: &Path, network: &str) -> Result<PathBuf, String> {
     let key = normalize_network_key(network)?;
-    let namespaced = base_config_dir.join(NETWORKS_SUBDIR).join(&key);
-    if is_default_network(&key) && !namespaced.exists() && has_legacy_config_state(base_config_dir)
-    {
-        return Ok(base_config_dir.to_path_buf());
-    }
-    Ok(namespaced)
+    Ok(if is_default_network(&key) {
+        base_config_dir.to_owned()
+    } else {
+        base_config_dir.join(NETWORKS_SUBDIR).join(key)
+    })
 }
 
 /// Shared Rust/JS cursor: one budget per commitment across all networks.
@@ -124,17 +116,8 @@ pub fn resolve_slot_path(
 
 /// Resolve the per-network cache directory (canopy LKG and node health) under `base_cache_dir`.
 ///
-/// For `sepolia`: preserves an existing legacy un-namespaced cache when `networks/sepolia` does
-/// not exist yet. For all other networks: always returns `<base>/networks/<network>`.
 pub fn resolve_cache_dir(base_cache_dir: &Path, network: &str) -> Result<PathBuf, String> {
-    let key = normalize_network_key(network)?;
-    let namespaced = base_cache_dir.join(NETWORKS_SUBDIR).join(&key);
-    let has_legacy =
-        base_cache_dir.join("canopy.json").exists() || base_cache_dir.join("health.json").exists();
-    if is_default_network(&key) && !namespaced.exists() && has_legacy {
-        return Ok(base_cache_dir.to_path_buf());
-    }
-    Ok(namespaced)
+    resolve_config_dir(base_cache_dir, network)
 }
 
 #[cfg(test)]
@@ -185,7 +168,7 @@ mod tests {
 
         let sep_cfg = resolve_config_dir(&cfg, "sepolia").unwrap();
         let main_cfg = resolve_config_dir(&cfg, "mainnet").unwrap();
-        assert_eq!(sep_cfg, cfg.join("networks").join("sepolia"));
+        assert_eq!(sep_cfg, cfg);
         assert_eq!(main_cfg, cfg.join("networks").join("mainnet"));
         assert_ne!(sep_cfg, main_cfg);
 
@@ -196,7 +179,7 @@ mod tests {
 
         let sep_cache = resolve_cache_dir(&cache, "sepolia").unwrap();
         let main_cache = resolve_cache_dir(&cache, "mainnet").unwrap();
-        assert_eq!(sep_cache, cache.join("networks").join("sepolia"));
+        assert_eq!(sep_cache, cache);
         assert_eq!(main_cache, cache.join("networks").join("mainnet"));
         assert_ne!(sep_cache, main_cache);
 
