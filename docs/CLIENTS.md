@@ -67,9 +67,28 @@ random failover order for that tunnel. Set `--no-rotation-spread` or
 `SHADE_TREE_ROTATION_SPREAD=0` to opt out and make the first choice weighted-random too.
 
 The same proof, slot, and Tor isolation credential are reused within one tunnel's failover attempt.
-Dial/framing failures rotate to the next onion. Proof, policy, replay, and `payload-limit` refusals
-are terminal and are not routed around. The Rust client treats gateway refusals as terminal except `upstream:*`, which it retries once on
-another node with a new slot; transport/framing failures rotate. Two local dial failures mark a node down; future selections
+Dial/framing failures rotate to the next onion. Which gateway refusals are routed around differs by
+client.
+
+The JavaScript client, on a plain tunnel, routes around node-local refusals (`too-many-connections`,
+`nullifier-conn-limit`, `gateway-error`, `bad-target-dns`, `upstream:*`) and the exact
+envelope-deadline reply `bad-envelope:envelope timeout`, which a node sends before the envelope
+reader completes, and before parsing, verification or admission (partial bytes may have arrived and
+are discarded); it tries the identical envelope at the next candidate. That identical-envelope
+failover applies to plain tunnels only: session initialization throws on
+`bad-envelope:envelope timeout`, ticket spend uses its own lost-ticket path, and node-bound
+envelopes are never forwarded to another onion. On a plain tunnel, it also tries the identical
+envelope at the next candidate after the exact `bad-target-policy` refusal (the node's operator
+egress policy excludes the target), without counting that refusal against the node's health. Every
+other `bad-envelope:` reply stays terminal, and so do proof, replay, and `payload-limit` refusals
+(apart from a protocol-version or artifact mismatch that names the node's accepted range or
+artifacts, which is also tried at the next candidate without a health penalty).
+
+The Rust client, on a plain tunnel, sends the identical envelope to the next candidate after a
+refusal starting `wrong-group-root` or `gate:`, or the exact `bad-target-policy`; it returns any
+other refusal at once. After an `upstream:*` refusal, and after `bad-target-policy` only when
+session tickets are on, it retries once on another node with a new slot or ticket, when
+`retry_other_node` is on and the slot budget allows. Two local dial failures mark a node down; future selections
 skip it while healthy choices exist, and a later success recovers it. The JavaScript Proxy's
 periodic Canopy refresh adds and removes onions without a restart while carrying forward health for
 unchanged nodes. The Rust Proxy also refreshes the signed canopy directory in the background (about every five
@@ -129,6 +148,36 @@ shade-tree-node proxy --max-anon
 shade-tree-node proxy --leaf-source paid --limit 32 \
   --paid-access-contract <v4-paid-set-address>
 ```
+
+### Session class (session tickets on)
+
+With `sessionTickets` on (off by default), the JS client asks for the best session class the node
+serves, in the order of `SESSION_CLASS_PREFERENCE`: `research-v2`, then `research-v1` (ADR 0013
+decision 6, the same order as the Rust client). Both classes keep the same six-ticket ceiling,
+single-node scope, and 90 s nominal book lifetime; `research-v2` raises the node's idle timeout
+from 15 s to 60 s so a client that opens one tunnel at a time can reuse the same book across longer
+gaps instead of proving again. The client still stops using a book 1 s before its idle limit, when
+its tickets run out, or once less than `SESSION_NEW_STREAM_HEADROOM_MS` (45 s) of its life is left,
+whichever comes first, so 60 s is a node idle policy rather than a promised client reuse window.
+Linkability tradeoff: because `research-v2` survives idle gaps longer than 15 s (for example, 20 s),
+a later tunnel can spend another ticket from the same book on the same circuit identity where
+`research-v1` would have opened a fresh book.
+
+- A directory candidate gets the best class its SIGNED caps advertise (`pickSessionClass`). A
+  candidate whose caps list no class this client knows is not a session candidate.
+- A pinned onion has no caps. The client asks it for `research-v2`. If the node answers
+  `session-class` (it does not serve that class), the client remembers that for this onion and
+  opens a `research-v1` book in the same call. The class is part of the proof's signal, so that
+  costs one more proof on a new slot; the node checks the class before it verifies the proof, so
+  the refused init spent nothing at the node. Later books at that onion go straight to
+  `research-v1`. A node that refuses both classes fails the call with `session-class`.
+- The node's policy echo must still match the class asked for exactly; any other echo fails
+  closed (`session-policy-mismatch`) with no fallback.
+
+Tests: `packages/node/client/session-class.selftest.mjs` (fake node behind a fake SOCKS layer:
+class order, the 20 s gap a `research-v1` book does not survive, the pinned fallback, the policy
+mismatch, and two inits whose refusals are held and released in either order, with the fallback
+succeeding or refused).
 
 ## Option B: local proxy (`packages/node/client/shim.mjs`)
 
