@@ -1,0 +1,194 @@
+{
+  "success": true,
+  "error": null,
+  "results": {
+    "detectors": [
+      {
+        "check": "arbitrary-send-eth",
+        "impact": "High",
+        "confidence": "Medium",
+        "description": "StakedReputationSet.slash(uint256,uint256,uint256,address) (contracts/StakedReputationSet.sol#459-486) sends eth to arbitrary user\n\tDangerous calls:\n\t- (ok,None) = receiver.call{value: reward}() (contracts/StakedReputationSet.sol#483)\n"
+      },
+      {
+        "check": "arbitrary-send-eth",
+        "impact": "High",
+        "confidence": "Medium",
+        "description": "StakedReputationSet.withdraw(uint256,address,bytes) (contracts/StakedReputationSet.sol#426-441) sends eth to arbitrary user\n\tDangerous calls:\n\t- (ok,None) = recipient.call{value: amount}() (contracts/StakedReputationSet.sol#439)\n"
+      },
+      {
+        "check": "incorrect-equality",
+        "impact": "Medium",
+        "confidence": "High",
+        "description": "StakedReputationSet._updateLeaf(uint256,uint256) (contracts/StakedReputationSet.sol#293-311) uses a dangerous strict equality:\n\t- idx & 1 == 0 (contracts/StakedReputationSet.sol#300)\n"
+      },
+      {
+        "check": "calls-loop",
+        "impact": "Low",
+        "confidence": "Medium",
+        "description": "PaidAccessSet.slash(uint256,uint256,uint256,address) (contracts/PaidAccessSet.sol#324-338) has external calls inside a loop: burned[hasher.commitmentOf(secret,_allowedLimits[i])] = true (contracts/PaidAccessSet.sol#333)\n"
+      },
+      {
+        "check": "missing-zero-check",
+        "impact": "Low",
+        "confidence": "Medium",
+        "description": "GatewayRegistry.slash(address,address).receiver (contracts/GatewayRegistry.sol#137) lacks a zero-check on :\n\t\t- (ok,None) = receiver.call{value: amount}() (contracts/GatewayRegistry.sol#148)\n"
+      },
+      {
+        "check": "missing-zero-check",
+        "impact": "Low",
+        "confidence": "Medium",
+        "description": "GatewayRegistry.transferOwnership(address).to (contracts/GatewayRegistry.sol#152) lacks a zero-check on :\n\t\t- owner = to (contracts/GatewayRegistry.sol#155)\n"
+      },
+      {
+        "check": "missing-zero-check",
+        "impact": "Low",
+        "confidence": "Medium",
+        "description": "GatewayRegistry.withdraw(address).recipient (contracts/GatewayRegistry.sol#119) lacks a zero-check on :\n\t\t- (ok,None) = recipient.call{value: amount}() (contracts/GatewayRegistry.sol#129)\n"
+      },
+      {
+        "check": "missing-zero-check",
+        "impact": "Low",
+        "confidence": "Medium",
+        "description": "PaidAccessSet.setOperator(address).to (contracts/PaidAccessSet.sol#344) lacks a zero-check on :\n\t\t- pendingOperator = to (contracts/PaidAccessSet.sol#345)\n"
+      },
+      {
+        "check": "missing-zero-check",
+        "impact": "Low",
+        "confidence": "Medium",
+        "description": "StakedReputationSet.slash(uint256,uint256,uint256,address).receiver (contracts/StakedReputationSet.sol#459) lacks a zero-check on :\n\t\t- (ok,None) = receiver.call{value: reward}() (contracts/StakedReputationSet.sol#483)\n"
+      },
+      {
+        "check": "missing-zero-check",
+        "impact": "Low",
+        "confidence": "Medium",
+        "description": "StakedReputationSet.withdraw(uint256,address,bytes).recipient (contracts/StakedReputationSet.sol#426) lacks a zero-check on :\n\t\t- (ok,None) = recipient.call{value: amount}() (contracts/StakedReputationSet.sol#439)\n"
+      },
+      {
+        "check": "timestamp",
+        "impact": "Low",
+        "confidence": "Medium",
+        "description": "GatewayRegistry._exists(address) (contracts/GatewayRegistry.sol#173-175) uses timestamp for comparisons\n\tDangerous comparisons:\n\t- stakes[operator].bond != 0 (contracts/GatewayRegistry.sol#174)\n"
+      },
+      {
+        "check": "timestamp",
+        "impact": "Low",
+        "confidence": "Medium",
+        "description": "GatewayRegistry.withdraw(address) (contracts/GatewayRegistry.sol#119-131) uses timestamp for comparisons\n\tDangerous comparisons:\n\t- block.timestamp < uint256(s.exitInitiatedAt) + UNBONDING (contracts/GatewayRegistry.sol#123)\n"
+      },
+      {
+        "check": "timestamp",
+        "impact": "Low",
+        "confidence": "Medium",
+        "description": "StakedReputationSet._exists(uint256) (contracts/StakedReputationSet.sol#506-508) uses timestamp for comparisons\n\tDangerous comparisons:\n\t- members[commitment].bond != 0 (contracts/StakedReputationSet.sol#507)\n"
+      },
+      {
+        "check": "timestamp",
+        "impact": "Low",
+        "confidence": "Medium",
+        "description": "StakedReputationSet._updateLeaf(uint256,uint256) (contracts/StakedReputationSet.sol#293-311) uses timestamp for comparisons\n\tDangerous comparisons:\n\t- idx & 1 == 0 (contracts/StakedReputationSet.sol#300)\n"
+      },
+      {
+        "check": "timestamp",
+        "impact": "Low",
+        "confidence": "Medium",
+        "description": "StakedReputationSet.withdraw(uint256,address,bytes) (contracts/StakedReputationSet.sol#426-441) uses timestamp for comparisons\n\tDangerous comparisons:\n\t- block.timestamp < uint256(m.exitInitiatedAt) + UNBONDING (contracts/StakedReputationSet.sol#430)\n"
+      },
+      {
+        "check": "assembly",
+        "impact": "Informational",
+        "confidence": "High",
+        "description": "console._send(bytes) (contracts/script/DeployRegistry.s.sol#321-327) uses assembly\n\t- INLINE ASM (contracts/script/DeployRegistry.s.sol#324-326)\n"
+      },
+      {
+        "check": "costly-loop",
+        "impact": "Informational",
+        "confidence": "Medium",
+        "description": "PaidAccessSet._insert(uint256,uint256) (contracts/PaidAccessSet.sol#301-312) has costly operations inside a loop:\n\t- index = nextIndex ++ (contracts/PaidAccessSet.sol#307)\n\tCalls stack containing the loop:\n\t\tPaidAccessSet.insertBatch(uint256[],uint256[])\n"
+      },
+      {
+        "check": "costly-loop",
+        "impact": "Informational",
+        "confidence": "Medium",
+        "description": "PaidAccessSet._insert(uint256,uint256) (contracts/PaidAccessSet.sol#301-312) has costly operations inside a loop:\n\t- liveCount ++ (contracts/PaidAccessSet.sol#309)\n\tCalls stack containing the loop:\n\t\tPaidAccessSet.insertBatch(uint256[],uint256[])\n"
+      },
+      {
+        "check": "costly-loop",
+        "impact": "Informational",
+        "confidence": "Medium",
+        "description": "PaidAccessSet._updateLeaf(uint256,uint256) (contracts/PaidAccessSet.sol#212-230) has costly operations inside a loop:\n\t- currentRoot = node (contracts/PaidAccessSet.sol#229)\n\tCalls stack containing the loop:\n\t\tPaidAccessSet.insertBatch(uint256[],uint256[])\n\t\tPaidAccessSet._insert(uint256,uint256)\n"
+      },
+      {
+        "check": "cyclomatic-complexity",
+        "impact": "Informational",
+        "confidence": "High",
+        "description": "StakedReputationSet.constructor(uint256,uint256,uint256,IWithdrawVerifier,ICommitmentHasher,uint256[],uint256[],uint256) (contracts/StakedReputationSet.sol#231-283) has a high cyclomatic complexity (12).\n"
+      },
+      {
+        "check": "low-level-calls",
+        "impact": "Informational",
+        "confidence": "High",
+        "description": "Low level call in GatewayRegistry.slash(address,address) (contracts/GatewayRegistry.sol#137-150):\n\t- (ok,None) = receiver.call{value: amount}() (contracts/GatewayRegistry.sol#148)\n"
+      },
+      {
+        "check": "low-level-calls",
+        "impact": "Informational",
+        "confidence": "High",
+        "description": "Low level call in GatewayRegistry.withdraw(address) (contracts/GatewayRegistry.sol#119-131):\n\t- (ok,None) = recipient.call{value: amount}() (contracts/GatewayRegistry.sol#129)\n"
+      },
+      {
+        "check": "low-level-calls",
+        "impact": "Informational",
+        "confidence": "High",
+        "description": "Low level call in StakedReputationSet.slash(uint256,uint256,uint256,address) (contracts/StakedReputationSet.sol#459-486):\n\t- (ok,None) = SLASH_BURN_ADDRESS.call{value: burned}() (contracts/StakedReputationSet.sol#480)\n\t- (ok,None) = receiver.call{value: reward}() (contracts/StakedReputationSet.sol#483)\n"
+      },
+      {
+        "check": "low-level-calls",
+        "impact": "Informational",
+        "confidence": "High",
+        "description": "Low level call in StakedReputationSet.withdraw(uint256,address,bytes) (contracts/StakedReputationSet.sol#426-441):\n\t- (ok,None) = recipient.call{value: amount}() (contracts/StakedReputationSet.sol#439)\n"
+      },
+      {
+        "check": "naming-convention",
+        "impact": "Informational",
+        "confidence": "High",
+        "description": "Contract console (contracts/script/DeployRegistry.s.sol#318-344) is not in CapWords\n"
+      },
+      {
+        "check": "naming-convention",
+        "impact": "Informational",
+        "confidence": "High",
+        "description": "Variable GatewayRegistry.BOND (contracts/GatewayRegistry.sol#43) is not in mixedCase\n"
+      },
+      {
+        "check": "naming-convention",
+        "impact": "Informational",
+        "confidence": "High",
+        "description": "Variable GatewayRegistry.UNBONDING (contracts/GatewayRegistry.sol#44) is not in mixedCase\n"
+      },
+      {
+        "check": "naming-convention",
+        "impact": "Informational",
+        "confidence": "High",
+        "description": "Variable StakedReputationSet.BOND (contracts/StakedReputationSet.sol#101) is not in mixedCase\n"
+      },
+      {
+        "check": "naming-convention",
+        "impact": "Informational",
+        "confidence": "High",
+        "description": "Variable StakedReputationSet.SLASH_REWARD_DIVISOR (contracts/StakedReputationSet.sol#125) is not in mixedCase\n"
+      },
+      {
+        "check": "naming-convention",
+        "impact": "Informational",
+        "confidence": "High",
+        "description": "Variable StakedReputationSet.UNBONDING (contracts/StakedReputationSet.sol#102) is not in mixedCase\n"
+      },
+      {
+        "check": "cache-array-length",
+        "impact": "Optimization",
+        "confidence": "High",
+        "description": "Loop condition i < _allowedLimits.length (contracts/PaidAccessSet.sol#332) should use cached array length instead of referencing `length` member of the storage array.\n "
+      }
+    ]
+  }
+}
