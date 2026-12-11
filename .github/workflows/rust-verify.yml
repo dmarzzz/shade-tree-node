@@ -85,6 +85,8 @@ jobs:
           version: stable
 
       - name: Test workspace (all features)
+        env:
+          SHADENET_REQUIRE_FOUNDRY: "1"
         run: cargo test --workspace --all-features --locked
 
       - name: Set up Node for cross-implementation verification

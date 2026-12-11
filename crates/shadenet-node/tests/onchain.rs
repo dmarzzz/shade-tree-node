@@ -2,7 +2,7 @@
 //! member tree from the StakedReputationSet events, admits a staked member with a real proof,
 //! and an over-spend lands as a `slash` transaction that burns the bond and pays the bounty.
 //!
-//! Skipped (with a message) when `anvil`, `forge` or `cast` are not on PATH.
+//! An unavailable Foundry tool skips this test locally and fails it with `SHADENET_REQUIRE_FOUNDRY=1`.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -28,9 +28,9 @@ fn repo() -> PathBuf {
     PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
 }
 
-fn tools_present() -> bool {
-    ["anvil", "forge", "cast"].iter().all(|tool| {
-        Command::new(tool)
+fn missing_foundry_tool() -> Option<&'static str> {
+    ["anvil", "forge", "cast"].into_iter().find(|tool| {
+        !Command::new(tool)
             .arg("--version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -304,9 +304,35 @@ fn echo_sink() -> String {
 }
 
 #[test]
+fn missing_foundry_skips_locally_and_fails_when_required() {
+    // Use a child process so other workspace tests keep their PATH and CI setting.
+    let mut test = Command::new(std::env::current_exe().unwrap());
+    test.args([
+        "--exact",
+        "staked_members_are_admitted_and_an_over_spender_is_slashed_on_chain",
+        "--nocapture",
+    ])
+    .env("PATH", repo().join("testdata/absent-foundry"))
+    .env_remove("SHADENET_REQUIRE_FOUNDRY");
+
+    let optional = test.output().unwrap();
+    assert!(optional.status.success());
+    assert!(String::from_utf8_lossy(&optional.stderr).contains("SKIP: `anvil --version`"));
+
+    let required = test.env("SHADENET_REQUIRE_FOUNDRY", "1").output().unwrap();
+    assert!(!required.status.success());
+    assert!(String::from_utf8_lossy(&required.stderr)
+        .contains("SHADENET_REQUIRE_FOUNDRY=1 requires a working `anvil --version`"));
+}
+
+#[test]
 fn staked_members_are_admitted_and_an_over_spender_is_slashed_on_chain() {
-    if !tools_present() {
-        eprintln!("SKIP: anvil, forge and cast are needed on PATH");
+    if let Some(tool) = missing_foundry_tool() {
+        assert!(
+            std::env::var("SHADENET_REQUIRE_FOUNDRY").as_deref() != Ok("1"),
+            "SHADENET_REQUIRE_FOUNDRY=1 requires a working `{tool} --version` on PATH"
+        );
+        eprintln!("SKIP: `{tool} --version` unavailable on PATH");
         return;
     }
     let work = std::env::temp_dir().join(format!("shadenet-node-onchain-{}", std::process::id()));

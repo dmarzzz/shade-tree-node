@@ -30,7 +30,9 @@ line starting with `SKIP` and exit 0. The runner reports such a suite as `SKIP`
 with its reason, not `PASS`, and the summary names every skipped suite
 (`=== summary: 164/164 green, 3 of them SKIPPED ...`). A SKIP is still green (the
 exit code does not change), but it is not coverage: put `~/.foundry/bin` on `PATH`
-before you claim the on-chain paths were exercised. A suite that skips part of its
+before you claim the on-chain paths were exercised. The required Rust workspace job sets
+`SHADENET_REQUIRE_FOUNDRY=1` so an unavailable `anvil`, `forge` or `cast` fails the node
+on-chain test. Set the same variable locally to require that test to run. A suite that skips part of its
 work should print its own `SKIP <reason>` line at the start of a line so the
 runner can see it (`scripts/suite-skips.mjs`).
 
