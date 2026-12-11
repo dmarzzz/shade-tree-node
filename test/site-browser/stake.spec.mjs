@@ -471,7 +471,7 @@ test("stake step errors are announced as alerts, fit the screen and send nothing
   await expect(primary(page)).toHaveText(stakeName(DEFAULT));
 });
 
-test("the faucet section is on the page only when the record's chain has faucets", async ({ page }) => {
+test("the faucet section is on the page only when the record's chain has faucets, and the ledger says reads go through the wallet's RPC", async ({ page }) => {
   await open(page);
   await enterFlow(page);
   await panel(page, "setup").getByRole("link", { name: "Leave and details" }).click();
@@ -479,6 +479,10 @@ test("the faucet section is on the page only when the record's chain has faucets
   await expect(page.locator("#details summary").filter({ hasText: `No ${CHAIN.nativeLabel}` })).toHaveCount(CHAIN.faucets.length ? 1 : 0);
   for (const faucet of CHAIN.faucets) await expect(page.locator(`#details a[href="${faucet.url}"]`)).toHaveText(faucet.label);
   await expect(page.locator(`#details a[href="${CHAIN.explorerUrl}/address/${STAKED.contract}"]`)).toHaveCount(1);
+  await page.locator("#details summary").filter({ hasText: "What each party learns" }).click();
+  await expect(page.locator(".ledger > div").filter({ hasText: "Your wallet and its RPC" }).locator("dd"))
+    .toHaveText("Your IP address, your address, the identity commitment, the bond and the time. This page looks up the identity's leaf through that RPC.");
+  await expectFits(page, "details: what each party learns");
 });
 
 // The same sources built from a chain-1 fixture record: the committed record with its chain id and
@@ -555,9 +559,20 @@ test.describe("built from a chain-1 record", () => {
     // A wallet on Sepolia that does not know chain 1: the page offers it the chain from the table and the record.
     await mockWallet(page, { overrides: { eth_chainId: "0xaa36a7", wallet_addEthereumChain: null } });
     await open(page);
-    await page.evaluate(() => { window.__reject = { wallet_switchEthereumChain: { code: 4902, message: "Unrecognized chain ID" } }; });
+    // The wallet's add-chain prompt stays open until the test answers it.
+    await page.evaluate(() => {
+      window.__reject = { wallet_switchEthereumChain: { code: 4902, message: "Unrecognized chain ID" } };
+      const answer = window.ethereum.request.bind(window.ethereum);
+      window.ethereum.request = (call) => (call.method === "wallet_addEthereumChain"
+        ? new Promise((resolve, reject) => { window.__answerAdd = () => answer(call).then(resolve, reject); })
+        : answer(call));
+    });
     await toStake(page);
     await primary(page).click();
+    // Before the wallet takes the record's RPC endpoint, the page says which endpoint that is.
+    await expect(page.locator("[data-status]")).toHaveText(`The wallet does not have Ethereum mainnet. It will ask to add it with the network record's RPC endpoint, ${new URL(MAINNET_RPC).host}.`);
+    await expectFits(page, "chain 1, step 2, adding the chain");
+    await page.evaluate(() => window.__answerAdd());
     await expect(page.getByRole("alert")).toHaveText("The wallet is not on Ethereum mainnet. Switch its network to Ethereum mainnet and connect again.");
     const added = await page.evaluate(() => window.__walletCalls.find((call) => call.method === "wallet_addEthereumChain"));
     expect(added.params[0]).toEqual({

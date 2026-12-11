@@ -20,7 +20,7 @@ import {
   readCommitmentInput,
   stakeLink,
 } from "../site-src/stake.mjs";
-import { CHAIN, CHAIN_NAME, CLIENT_RELEASE, EXPLORER_URL, FAUCETS, NATIVE_LABEL, SITE_NETWORK, formatEth, formatDuration } from "../site-src/profile.mjs";
+import { CHAIN, CHAIN_NAME, CLIENT_RELEASE, EXPLORER_URL, FAUCETS, NATIVE_LABEL, RPC_URL, SITE_NETWORK, formatEth, formatDuration } from "../site-src/profile.mjs";
 import { chainFor } from "../site-src/chains.mjs";
 import { explainError, formatExplanation } from "../site-src/stake-errors.mjs";
 import { describeSetSize } from "../site-src/stake-live.mjs";
@@ -176,6 +176,21 @@ check(`the extra screen keeps what is still true: the bond, what each party lear
   && /<dt>Shade Tree nodes<\/dt>/.test(html) && /data-live-set/.test(html)
   && FAUCETS.every((faucet) => html.includes(`<li><a href="${faucet.url}" rel="noreferrer">${faucet.label}</a>, ${faucet.note}.</li>`))
   && count(html, /<summary>No [^<]*ETH<\/summary>/g) === (FAUCETS.length ? 1 : 0) && /faucet/i.test(html) === FAUCETS.length > 0);
+// The page has no RPC of its own, so its reads of the member's leaf and balance go through the
+// wallet's provider. The ledger says so, and the flow names the record's endpoint before it asks a
+// wallet that lacks the chain to add it.
+check("the page says plainly that it looks up the member's leaf through the wallet's RPC, and that the provider sees the IP address", (() => {
+  const row = html.match(/<dt>Your wallet and its RPC<\/dt> <dd>([^<]*)<\/dd>/)?.[1] || "";
+  return row === "Your IP address, your address, the identity commitment, the bond and the time. This page looks up the identity's leaf through that RPC."
+    && /memberStatus\(memberLeaf\(state\.commitment, stakeLimit\(\)\)\)/.test(source) && /createStaking\(\{ network: NETWORK_RECORD, provider: window\.ethereum \}\)/.test(source)
+    && /request\("eth_getBalance", \[state\.account, "latest"\]\)/.test(source);
+})());
+check("a wallet that lacks the chain is told which RPC endpoint the record hands it before it is asked to add the chain", (() => {
+  const told = source.indexOf("announce(`The wallet does not have ${CHAIN_NAME}. It will ask to add it with the network record's RPC endpoint, ${new URL(RPC_URL).host}.`)");
+  const asked = source.indexOf('request("wallet_addEthereumChain"');
+  return told > 0 && asked > told && /rpcUrls: \[RPC_URL\]/.test(source) && /nativeCurrency: \{ name: CHAIN\.currencyName, symbol: "ETH", decimals: 18 \}/.test(source)
+    && new URL(RPC_URL).host === new URL(staked.rpcUrl).host;
+})());
 check("the page says once, plainly, that ShadeNet is not Shade Network or Shade Protocol", count(html, /ShadeNet is not affiliated with Shade Network, Shade Protocol/g) === 1 && !/Shade Net\b/.test(html));
 check("copy rules: no em dash, no arrow, no question, the protocol is ShadeNet and a node is a Shade Tree node", (() => {
   const text = html.replace(/<script[\s\S]*?<\/script>|<[^>]+>/g, " ").replace(agentBriefHtml().replace(/&lt;/g, "<").replace(/&gt;/g, ">"), " ");
@@ -336,6 +351,8 @@ try {
   check("a chain-1 record builds a page with no faucet section, no faucet link and no faucet word", !/faucet/i.test(mainnetPage) && !/pk910|cloud\.google\.com|alchemy/i.test(mainnetPage)
     && !/<summary>No [^<]*ETH<\/summary>/.test(mainnetPage) && count(mainnetPage, /<details name="access-details"/g) === 4
     && /<summary>The name<\/summary>/.test(mainnetPage) && /<summary>What each party learns<\/summary>/.test(mainnetPage));
+  check("a chain-1 page says the same about the wallet's RPC and carries nothing of the committed record's endpoint", mainnetPage.includes("This page looks up the identity's leaf through that RPC.")
+    && !mainnetPage.includes(new URL(staked.rpcUrl).host));
   // The statement before the stake button and the agent brief are approved wordings with their own
   // owner (they still name Sepolia); nothing else on a chain-1 page may.
   check("outside the approved preview statement, a chain-1 page does not say Sepolia anywhere", !/sepolia/i.test(mainnetPage.replace(PREVIEW_STATEMENT, "").replace(agentBriefHtml(), ""))

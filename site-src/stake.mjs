@@ -463,6 +463,9 @@ function mount() {
       await request("wallet_switchEthereumChain", [{ chainId: hexQuantity(CHAIN_ID) }]);
     } catch (error) {
       if (error?.code !== 4902) throw error;
+      // The wallet does not have the chain. Adding it hands the wallet the record's RPC endpoint,
+      // and that endpoint then answers every read this page makes: say which one before asking.
+      announce(`The wallet does not have ${CHAIN_NAME}. It will ask to add it with the network record's RPC endpoint, ${new URL(RPC_URL).host}.`);
       await request("wallet_addEthereumChain", [{
         chainId: hexQuantity(CHAIN_ID),
         chainName: CHAIN_NAME,
@@ -508,7 +511,9 @@ function mount() {
     update();
   }
 
-  // What the contract says about this commitment at this tier, read through the wallet's RPC.
+  // What the contract says about this commitment at this tier, read through the wallet's RPC:
+  // the page has no RPC of its own. That provider sees the leaf next to the wallet's address and
+  // the visitor's IP address, and the page says so under "What each party learns".
   async function readMember() {
     const status = await staking().memberStatus(memberLeaf(state.commitment, stakeLimit()));
     return describeMember({ ...status, now: Math.floor(Date.now() / 1000) });
