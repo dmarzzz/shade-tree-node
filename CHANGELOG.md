@@ -17,8 +17,9 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 - A limit phrase counts only when the range is what is limited: `gas exceeds limit of 30000000`, a
   request quota, pruned history and a missing key are not taken for a cap.
 - `testdata/log-range-errors.json` holds every cap text and every near miss. The Rust test and the
-  JS selftest both read it, so the two lists cannot drift on a listed text. Outside the file the JS
-  patterns stay broader than the Rust needles (for example any `exceeds max...`).
+  JS selftest both read it, so the two lists cannot drift on a listed text. Outside the file they
+  still differ, in both directions: JS takes any `exceeds max...` and `too many blocks`, Rust takes
+  any `max results` and any `over limit` in a message that has the word range in it.
 - Not changed: an endpoint that sends its cap with a non-2xx status (dRPC, Blast API and Flashbots
   use HTTP 400) still fails, because the Rust client, the Rust node and the JS provider read no
   body from such an answer.

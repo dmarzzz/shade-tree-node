@@ -940,7 +940,11 @@ node scripts/rpc-endpoint-probe.mjs --address 0xYourSet --back 150000 --endpoint
 ```
 
 The header of the script lists every option. Give a keyed URL a label (`mine=https://...`) so that
-only the label is printed. The table above was produced by the one-off script, not by this one.
+only the label is printed: without one the script hides only what looks like a key (a path segment
+of 20 or more characters, and the query string). "Recognised" in its table is the JS matcher's
+answer, and the Rust matcher is only known to agree on the texts in
+`testdata/log-range-errors.json`, so add a cap text that is not in that file yet, whichever way it
+is marked. The table above was produced by the one-off script, not by this one.
 
 ### Anchor the admission root to the sync committee (optional, T-DEV-9b)
 
