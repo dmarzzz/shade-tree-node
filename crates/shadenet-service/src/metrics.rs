@@ -73,6 +73,11 @@ const PROCESS: &[Definition] = &[
         Kind::Counter,
         "RPC requests resent after the endpoint rate-limited them, by HTTP status.",
     ),
+    (
+        "shade_tree_rpc_wrong_chain_endpoints_total",
+        Kind::Counter,
+        "RPC endpoints refused for reporting another chain than the deployment record's, by endpoint index (never the URL).",
+    ),
 ];
 
 struct Histogram {
