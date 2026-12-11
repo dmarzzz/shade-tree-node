@@ -77,6 +77,10 @@ each URL/checkpoint flag also reads an env var of the same name (`EXECUTION_RPC`
   for the light provider must be an RPC that serves proofs at finalized (own node, or an
   archive-capable provider such as Alchemy/Infura). This is an availability limit of the RPC,
   not a trust issue; the last-known-good root keeps gating meanwhile.
+  That was Sepolia on 2026-08-17. It differs per chain and per day: on mainnet on 2026-12-11
+  Tenderly (directly) and 1RPC did serve a proof at finalized, and publicnode served it on 5 of 6
+  tries through Tor and on none of 2 directly (`docs/OPERATOR.md`, "Public mainnet endpoints,
+  measured 2026-12-11"). Measure the endpoint you mean to use: `scripts/rpc-endpoint-probe.mjs`.
 - **Helios' own head lags** (`latest` errors `out of sync: N seconds behind` while it catches
   up; "inconsistent block history detected" warnings on the public consensus endpoint). Read
   at **finalized** (`SHADE_TREE_CONFIRMATIONS=0`, the default); a `head-N` hex tag is served only

@@ -4,6 +4,33 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### Mainnet range-cap texts and an RPC endpoint probe (#478, MN2)
+
+- The `eth_getLogs` range-error matchers recognise the cap texts measured on public mainnet
+  endpoints on 2026-12-11: dRPC `ranges over 100 blocks are not supported on free plan`, 1RPC
+  `limited to 0 - 50 blocks range`, Tatum `Requested range is over limit of 100`, MEV Blocker
+  `range 49999 exceeds limit of 10000` and `query returned more than 10000 results`. The Rust
+  matcher (`range_error`, `crates/shadenet-rln/src/replay.rs`) missed all five, and also two texts
+  the JS list already had (QuickNode's `limited to a 10,000 blocks range` and
+  `query exceeds max results`); the JS matcher (`isLogRangeError`) missed four. On an unrecognised text the client
+  failed the endpoint in place of halving the page.
+- A limit phrase counts only when the range is what is limited: `gas exceeds limit of 30000000`, a
+  request quota, pruned history and a missing key are not taken for a cap.
+- `testdata/log-range-errors.json` holds every cap text and every near miss. The Rust test and the
+  JS selftest both read it, so the two lists cannot drift on a listed text. Outside the file the JS
+  patterns stay broader than the Rust needles (for example any `exceeds max...`).
+- Not changed: an endpoint that sends its cap with a non-2xx status (dRPC, Blast API and Flashbots
+  use HTTP 400) still fails, because the Rust client, the Rust node and the JS provider read no
+  body from such an answer.
+- New `scripts/rpc-endpoint-probe.mjs`: asks a list of endpoints, directly or through a SOCKS proxy
+  with new credentials per pass (a new Tor circuit), for what a client reads (chain id, finalized
+  block, 1,000 and 10,000 block log pages near the head and far back, `eth_getProof` at finalized
+  with the 32-byte slot key, `eth_call`) and prints a table with each cap text and whether the
+  client would act on it. Its selftest runs against local stub servers; CI probes no live chain.
+- `docs/OPERATOR.md` gains "Public mainnet endpoints, measured 2026-12-11": the result table for 26
+  keyless endpoints, one 13 minute window with 3 Tor exits per endpoint. Through Tor one endpoint
+  served everything a client reads.
+
 ### Dependencies: GHSA-w7p6-25gg-jppr, GHSA-rx28-c24h-x234
 
 - `ws` override 8.23.1 -> 8.23.2, the override and its one lock entry only. Clears
