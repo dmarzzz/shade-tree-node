@@ -684,7 +684,7 @@ async function main() {
       ok(probe.reported === "0x1" && probe.setCode > 2 && Number(BigInt(probe.head)) > sourceHead, "while the command ran the fork answered with chain id 1 and held the record's set");
       ok(forkStaked.contract.toLowerCase() !== sourceSet.toLowerCase() && (await rpc(url, "eth_getCode", [forkStaked.contract, "latest"])) === "0x", "that set exists on the fork only: the source chain has no code at its address");
       const asked = [...source.methods.keys()].sort();
-      ok(asked.length > 0 && !asked.some((method) => /^eth_send|^eth_sign|^personal_|^anvil_|^evm_|^debug_|^miner_|unparsed/.test(method)), `the source was read and never written to: no transaction, signature, or node control call reached it (it was asked ${asked.join(", ")})`);
+      ok(asked.length > 0 && !asked.some((method) => /^eth_send|^eth_sign|^personal_|^anvil_(?!metadata$|nodeInfo$)|^evm_|^debug_|^miner_|unparsed/.test(method)), `the source was read and never written to: no transaction, signature, or node control call reached it (it was asked ${asked.join(", ")})`);
       ok((await block()) === sourceHead && (await nonceOf(deployerAddress)) === sourceNonces[0] && (await nonceOf(REGISTRY_CREATOR)) === sourceNonces[1], "the source chain has the same head and the same account nonces as before");
       ok(tree(networkRoot) === networkTree && readFileSync(manifestPath, "utf8") === manifestBytes && !existsSync(approvalPath), "nothing changed under the network directory, the manifest is byte for byte the same, and no approval file exists");
       const stillUp = await rpc(forkUrl, "eth_chainId").then(() => true, () => false);

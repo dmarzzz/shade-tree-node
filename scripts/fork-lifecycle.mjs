@@ -74,8 +74,13 @@ export const READ_METHODS = new Set([
 // Methods that change a chain, sign with a node's key or drive a node. One of these at the
 // gate means something tried to write to the source.
 const WRITE_METHOD = /^(eth_send|eth_sign|eth_submit|personal_|wallet_|anvil_|evm_|hardhat_|engine_|admin_|miner_|txpool_|debug_)/;
+// Anvil (1.10 and later) asks its fork source these two, to learn whether the source is itself
+// an Anvil. They change nothing. The gate does not pass them on (mainnet is not an Anvil, and
+// a "method not found" is what a mainnet endpoint answers), and they are not writes.
+export const SOURCE_PROBES = new Set(["anvil_metadata", "anvil_nodeInfo"]);
 export function classifyMethod(method) {
   if (typeof method === "string" && READ_METHODS.has(method)) return "read";
+  if (typeof method === "string" && SOURCE_PROBES.has(method)) return "other";
   if (typeof method === "string" && WRITE_METHOD.test(method)) return "write";
   return "other";
 }
@@ -365,8 +370,13 @@ async function main() {
     const sender = "0xa0Ee7A142d267C1f36714E4a8F75612F20a79720";
     await call(outer, "anvil_setBalance", [sender, hex(10n ** 20n)]);
     const hash = await call(outer, "eth_sendTransaction", [{ from: sender, data: creation + word(10n ** 15n) + word(300) + word(270) + word(0) }]);
-    const receipt = await call(outer, "eth_getTransactionReceipt", [hash]);
-    if (receipt?.status !== "0x1" || !receipt.contractAddress) throw new Error("the GatewayRegistry creation on the fork did not succeed");
+    // Anvil answers with the hash before the block is mined; the receipt follows.
+    let receipt = null;
+    for (let i = 0; i < 600 && !receipt && anvil.exitCode === null; i++) {
+      receipt = await call(outer, "eth_getTransactionReceipt", [hash]);
+      if (!receipt) await new Promise((r) => setTimeout(r, 100));
+    }
+    if (receipt?.status !== "0x1" || !receipt.contractAddress) throw new Error(`the GatewayRegistry creation on the fork did not succeed (transaction ${hash}, receipt ${receipt ? `status ${receipt.status}, gas used ${receipt.gasUsed}` : "none"})`);
     console.log(`fork-lifecycle: Anvil fork up on ${outer} (chain id ${MAINNET_CHAIN_ID}); GatewayRegistry created on it at ${receipt.contractAddress}`);
 
     const templatePath = join(work, "template.json");

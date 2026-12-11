@@ -123,7 +123,7 @@ try {
 
   const asked = [...source.methods.keys()].sort();
   ok(asked.length > 0 && asked.every((method) => classifyMethod(method) === "read"), `the source was only read from (${asked.join(", ")})`);
-  ok(!asked.some((method) => /^(eth_send|eth_sign|anvil_|evm_|personal_)/.test(method)), "no transaction, signature or node control call reached the source");
+  ok(!asked.some((method) => /^(eth_send|eth_sign|anvil_|evm_|personal_)/.test(method)), `no transaction, signature or node control call reached the source, and none of Anvil's own probes of it either (it was asked ${asked.join(", ")})`);
   ok((await rpc(chain, "eth_blockNumber")) === head && JSON.stringify(await Promise.all(accounts.map(nonceOf))) === noncesBefore, "the source's head and the deployers' nonces there did not move");
   ok(/refused by the gate: writes: none;/.test(run.out) && /the fork source was asked: .*eth_getBalance x\d+/.test(run.out), "the driver reports what the fork asked of its source and that the gate refused no write");
   ok(!run.out.includes(source.url) && !run.out.includes("a-key-nobody-may-print") && /source 0 \(MAINNET_FORK_RPC_URL\)/.test(run.out), "a source named by MAINNET_FORK_RPC_URL is shown as source 0, never by URL");

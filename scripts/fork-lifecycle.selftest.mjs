@@ -14,7 +14,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   EXIT_NO_SOURCE, FORK_NETWORK, LIFECYCLE_OK, MAINNET_CHAIN_ID, PUBLIC_SOURCES, READ_METHODS, STATE_DEPTH_BLOCKS,
-  chooseSources, classifyMethod, failureOf, forkTemplate, pinParams, probeSource, sourceList, standInElder, startGate, verdict,
+  SOURCE_PROBES, chooseSources, classifyMethod, failureOf, forkTemplate, pinParams, probeSource, sourceList, standInElder, startGate, verdict,
 } from "./fork-lifecycle.mjs";
 import { buildRecord, forkRecordOf, forkRecordShapeErrors, stakedRoot, templateProblems, withEconomicsFlags } from "./deploy-contracts.mjs";
 import { envDefaultsFromRecords } from "../packages/node/lib/network-record.mjs";
@@ -136,6 +136,11 @@ console.log("the gate:");
   ok(writes.every((method) => classifyMethod(method) === "write") && [...READ_METHODS].every((method) => classifyMethod(method) === "read") && ![...READ_METHODS].some((method) => /send|sign|submit|personal|anvil_|evm_/i.test(method)), "the read list holds no method that sends, signs or drives a node");
   const unknown = await one("foo_bar");
   ok(unknown.error?.code === -32601 && classifyMethod("foo_bar") === "other" && classifyMethod(undefined) === "other" && classifyMethod("eth_newFilter") === "other" && upstream.seen.length === before, "a method that is neither is refused too, and counted apart");
+  // Anvil's own two questions about its source: refused like any other, never passed on, and
+  // not a write (a run is failed by a refused write, and a newer Anvil asks these every time).
+  const probes = [];
+  for (const method of SOURCE_PROBES) probes.push(await one(method, []));
+  ok([...SOURCE_PROBES].sort().join() === "anvil_metadata,anvil_nodeInfo" && probes.every((reply) => reply.error?.code === -32601) && [...SOURCE_PROBES].every((method) => classifyMethod(method) === "other") && classifyMethod("anvil_setBalance") === "write" && classifyMethod("anvil_reset") === "write" && upstream.seen.length === before, "Anvil's two probes of its source are refused, not passed on and not counted as writes; every other anvil_ method is a write");
   const batch = await ask([{ jsonrpc: "2.0", id: 1, method: "eth_getStorageAt", params: [] }, { jsonrpc: "2.0", id: 2, method: "eth_sendRawTransaction", params: ["0x00"] }, { jsonrpc: "2.0", id: 3, method: "eth_chainId" }]);
   ok(Array.isArray(batch) && batch[0].result === "0x01" && batch[1].error?.code === -32601 && batch[2].result === "0x1" && !upstream.seen.includes("eth_sendRawTransaction"), "in a batch each call is judged on its own");
   const info = await one("eth_getAccountInfo", ["0x" + "11".repeat(20), "latest"]);
