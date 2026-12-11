@@ -5,11 +5,12 @@
 // the wrong type is refused; hostile profile names do not reach Object.prototype; the committed
 // manifest reads in the per-chain shape and the pre-change flat shape still reads as Sepolia;
 // malformed library entries are named, never returned; the Solidity deploy script and the
-// Ansible role do not carry a second copy of the list that could drift.
+// Ansible role do not carry a second copy of the list that could drift; among the committed
+// networks only the staging one is marked as a rehearsal.
 //
 //   node packages/node/lib/stake-profiles.selftest.mjs
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -43,6 +44,17 @@ ok(Object.isFrozen(STAKE_PROFILE_CHAINS) && Object.isFrozen(STAKE_PROFILE_CHAINS
 console.log("rehearsal chains:");
 ok(isRehearsalChain(11155111) && !isRehearsalChain(1) && !isRehearsalChain("11155111") && !isRehearsalChain(31337), "a rehearsal network may sit on Sepolia, never on mainnet");
 ok(REHEARSAL_CHAINS.every((chainId) => stakeProfileAllowsChain(P, chainId)) && Object.isFrozen(REHEARSAL_CHAINS), "every rehearsal chain is an allowed chain");
+// The production gate in scripts/deploy-contracts.mjs exempts a network by the "rehearsal" field
+// of its economics.json and by nothing else: the name "sepolia" no longer gates anything by
+// itself. So which committed networks carry the field is part of the gate. Marking another
+// network fails here and has to be a reviewed change to this list.
+const MARKED_REHEARSAL = ["sepolia-staging"];
+const committed = readdirSync(join(ROOT, "network"), { withFileTypes: true })
+  .filter((entry) => entry.isDirectory() && existsSync(join(ROOT, "network", entry.name, "economics.json")))
+  .map((entry) => [entry.name, JSON.parse(readFileSync(join(ROOT, "network", entry.name, "economics.json"), "utf8"))]);
+ok(["sepolia", "sepolia-staging", "mainnet"].every((name) => committed.some(([network]) => network === name)), "the committed networks with economics include sepolia, sepolia-staging and mainnet");
+ok(committed.filter(([, econ]) => Object.hasOwn(econ, "rehearsal")).map(([network]) => network).sort().join(",") === MARKED_REHEARSAL.join(","), `only ${MARKED_REHEARSAL.join(", ")} carries a rehearsal field: the production networks stay behind the gate`);
+ok(committed.filter(([network]) => MARKED_REHEARSAL.includes(network)).every(([, econ]) => econ.rehearsal === true && isRehearsalChain(econ.chainId)), "a marked network is marked with exactly true and sits on a rehearsal chain");
 
 console.log("chain id parsing:");
 ok(parseChainId("1") === 1 && parseChainId("11155111") === 11155111 && parseChainId(1) === 1, "a canonical decimal chain id parses");

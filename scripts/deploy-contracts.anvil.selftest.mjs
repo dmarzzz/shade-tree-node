@@ -12,6 +12,7 @@
 //   a deployer that cannot pay for six creations -> the library deploy is refused
 //   --deploy-libraries --broadcast             -> both libraries created, held to the manifest's
 //                                                 hashes, pinned under "1", gas recorded
+//   a pinned library address with other code, or none -> refused before anything is sent
 //   a GatewayRegistry address with no code     -> refused
 //   the deploy RPC as the record's RPC         -> refused before anything is sent
 //   --broadcast                                -> four contracts, read back, record written with
@@ -154,6 +155,14 @@ async function main() {
     await refused("a second library deploy for a chain that already has its pair", /already pins the Poseidon libraries for chain 1/, [...mainnet, "--deploy-libraries", "--broadcast"]);
 
     console.log("the four contracts on chain id 1:");
+    // A pinned pair is held to the manifest's hashes before the spend, not only to "has code":
+    // the contracts link whatever sits at those addresses, and the read-back that would notice
+    // runs after the four creations are paid for.
+    for (const [what, address] of [["an address that holds other code", REGISTRY], ["an address with no code", NO_CODE]]) {
+      const wrongManifestPath = join(work, "wrong-libraries.json");
+      writeFileSync(wrongManifestPath, JSON.stringify({ ...manifest, libraryAddresses: { ...manifest.libraryAddresses, 1: { ...pair, PoseidonT2: address } } }));
+      await refused(`PoseidonT2 pinned at ${what}`, /library PoseidonT2 at 0x[0-9a-fA-F]{40}: /, [...full, "--bytecode-manifest", wrongManifestPath]);
+    }
     await refused("a GatewayRegistry address with no code on this chain", /has no code on chain 1/, [...full, "--gateway-registry", NO_CODE]);
     await refused("no --record-rpc-url: the deploy RPC is not assumed to be public", /--record-rpc-url is required on chain 1/, [...mainnet, "--broadcast", "--record-template", templatePath]);
     await refused("the deploy RPC named as the record's RPC is caught before the broadcast", /nothing was sent[\s\S]*rpcUrl/, [...mainnet, "--broadcast", "--record-template", templatePath, "--record-rpc-url", url]);
