@@ -136,12 +136,25 @@ impl Slasher {
                 .map_err(|e| format!("SHADE_TREE_SLASH_RECEIVER: {e}"))?,
             None => wallet.address,
         };
-        let chain_id = rpc
+        let reported = rpc
             .call("eth_chainId", json!([]))
             .await
             .ok()
             .and_then(|v| U256::from_quantity(v.as_str()?)?.as_u64())
             .ok_or_else(|| "eth_chainId: no answer from any RPC endpoint".to_string())?;
+        // The key signs for the chain the deployment record names (the client is bound to it),
+        // never for whichever chain the RPC says it is: a signature for another chain's id is
+        // valid there, and the calldata carries the member's secret. Only a node with no
+        // record, which names no chain, signs for the RPC's answer as before.
+        let chain_id = match rpc.bound_chain() {
+            Some(bound) if bound != reported => {
+                return Err(format!(
+                    "the RPC reports chain {reported} but the deployment record names chain {bound}; refusing to sign slashes for another chain"
+                ))
+            }
+            Some(bound) => bound,
+            None => reported,
+        };
         let mut probed = Vec::new();
         for (address, kind) in targets {
             let address = address
@@ -396,8 +409,45 @@ impl OnChain {
         Ok(())
     }
 
-    /// Estimate, price, sign, broadcast. Errors never carry the calldata, which holds the secret.
+    /// The last look before the secret leaves the process in calldata: the RPC must still
+    /// report the chain the key signs for, and the contract must have code there. A call to an
+    /// address with no code succeeds, so `eth_estimateGas` would pass against a wrong address
+    /// or a chain the set was never deployed on, and the transaction would publish the secret
+    /// and slash nobody.
+    async fn refuse_wrong_chain_or_no_code(&self, to: Address) -> Result<(), String> {
+        let reported = self
+            .rpc
+            .call("eth_chainId", json!([]))
+            .await
+            .map_err(|e| format!("eth_chainId: {}", bounded(&e)))?
+            .as_str()
+            .and_then(U256::from_quantity)
+            .and_then(|id| id.as_u64());
+        if reported != Some(self.chain_id) {
+            return Err(format!(
+                "not submitted: the RPC reports chain {} but the slash key signs for chain {}",
+                reported.map_or_else(|| "unknown".to_string(), |id| id.to_string()),
+                self.chain_id
+            ));
+        }
+        let code = self
+            .rpc
+            .call("eth_getCode", json!([to.to_string(), "latest"]))
+            .await
+            .map_err(|e| format!("eth_getCode: {}", bounded(&e)))?;
+        if !has_code(&code) {
+            return Err(format!(
+                "not submitted: {to} has no contract code on chain {}",
+                self.chain_id
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check, estimate, price, sign, broadcast. Errors never carry the calldata, which holds
+    /// the secret.
     async fn send(&self, to: Address, data: Vec<u8>) -> Result<String, String> {
+        self.refuse_wrong_chain_or_no_code(to).await?;
         let from = self.wallet.address.to_string();
         let call = json!({
             "from": from,
@@ -495,6 +545,20 @@ impl OnChain {
     }
 }
 
+/// Whether an `eth_getCode` answer is deployed bytecode: `0x` followed by at least one whole
+/// byte of hex. `0x` alone is an address with no code; anything that is not hex bytes is not
+/// taken as code either.
+fn has_code(answer: &Value) -> bool {
+    answer
+        .as_str()
+        .and_then(|text| text.strip_prefix("0x"))
+        .is_some_and(|digits| {
+            !digits.is_empty()
+                && digits.len().is_multiple_of(2)
+                && digits.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
 /// An RPC error with any echoed calldata removed: provider messages may quote the transaction,
 /// which carries the reconstructed secret.
 fn bounded(error: &rpc::Error) -> String {
@@ -510,8 +574,180 @@ fn bounded(error: &rpc::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
+    use crate::chain::tests::{asked, stub_rpc};
     use shadenet_rln::tree::parse_fr;
+
+    const SET: &str = "0x00000000000000000000000000000000000000aa";
+
+    /// A stub chain for the slasher. `eth_chainId` reports `chain` as it stands, `eth_getCode`
+    /// returns `code`, and a view answers `0x`, which is what a call to an address with no code
+    /// returns. Gas, fees, the nonce, the broadcast and the receipt all succeed, so only the
+    /// slasher's own checks stand between an over-spend and a published secret.
+    fn stub_chain(
+        chain: Arc<AtomicU64>,
+        code: &'static str,
+    ) -> impl Fn(&str, &Value) -> Value + Send + Sync + 'static {
+        move |method, _| match method {
+            "eth_chainId" => {
+                json!({ "result": format!("0x{:x}", chain.load(Ordering::Relaxed)) })
+            }
+            "eth_getCode" => json!({ "result": code }),
+            "eth_call" => json!({ "result": "0x" }),
+            "eth_estimateGas" => json!({ "result": "0x5208" }),
+            "eth_getTransactionCount" => json!({ "result": "0x0" }),
+            "eth_gasPrice" | "eth_maxPriorityFeePerGas" => json!({ "result": "0x3b9aca00" }),
+            "eth_getBlockByNumber" => json!({ "result": { "baseFeePerGas": "0x3b9aca00" } }),
+            "eth_sendRawTransaction" => json!({ "result": format!("0x{}", "ab".repeat(32)) }),
+            "eth_getTransactionReceipt" => json!({
+                "result": { "status": "0x1", "blockNumber": "0x10", "logs": [] }
+            }),
+            _ => json!({ "error": { "code": -32601, "message": "method not found" } }),
+        }
+    }
+
+    fn client(url: String, bound: Option<u64>) -> Arc<Rpc> {
+        Arc::new(
+            Rpc::new(vec![url], Duration::from_secs(5), 0, None)
+                .unwrap()
+                .bind_chain(bound),
+        )
+    }
+
+    /// A slasher with a key (a test scalar, built here so no key sits in the source) and the
+    /// set as its one target.
+    async fn armed(rpc: Arc<Rpc>) -> Result<Arc<OnChain>, String> {
+        let config = SlashConfig {
+            key: Some(format!("0x{}", "11".repeat(32))),
+            primary: Some(SET.into()),
+            receiver: None,
+            admitted: Vec::new(),
+            tiers: vec![8],
+            default_limit: 8,
+        };
+        match Slasher::setup(config, Some(rpc)).await? {
+            Slasher::OnChain(chain) => Ok(chain),
+            Slasher::DryRun => Err("dry-run".into()),
+        }
+    }
+
+    fn over_spend() -> (Fr, Tier) {
+        let secret = parse_fr("111").unwrap();
+        (secret, resolve_tier(secret, &[8], 8, |_| false))
+    }
+
+    /// The calls that carry the secret in calldata.
+    fn secret_left(asked: &[String]) -> bool {
+        asked
+            .iter()
+            .any(|method| method == "eth_estimateGas" || method == "eth_sendRawTransaction")
+    }
+
+    #[test]
+    fn only_hex_bytes_are_contract_code() {
+        assert!(has_code(&json!("0x6080604052")));
+        assert!(has_code(&json!("0x00")));
+        for empty in [
+            json!("0x"),
+            json!(""),
+            json!("0x0"),
+            json!("0x608"),
+            json!("6080"),
+            json!("0xzz"),
+            json!("0x60 80"),
+            json!(null),
+            json!(1),
+            json!(true),
+            json!(["0x6080"]),
+        ] {
+            assert!(!has_code(&empty), "{empty}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_slasher_is_armed_against_another_chain_than_the_record_names() {
+        // the record names mainnet, the endpoint is on Sepolia: the bound client refuses it
+        let chain = Arc::new(AtomicU64::new(11_155_111));
+        let (url, log) = stub_rpc(stub_chain(Arc::clone(&chain), "0x6080")).await;
+        let Err(error) = armed(client(url, Some(1))).await else {
+            panic!("a slasher was armed against Sepolia");
+        };
+        assert!(error.contains("eth_chainId"), "{error}");
+        assert_eq!(asked(&log), ["eth_chainId"]);
+
+        // an endpoint that showed the record's chain once and reports another afterwards
+        let chain = Arc::new(AtomicU64::new(1));
+        let (url, log) = stub_rpc(stub_chain(Arc::clone(&chain), "0x6080")).await;
+        let rpc = client(url, Some(1));
+        rpc.check_endpoint(0).await.unwrap();
+        chain.store(11_155_111, Ordering::Relaxed);
+        let Err(error) = armed(rpc).await else {
+            panic!("a slasher was armed for a chain the record does not name");
+        };
+        assert!(
+            error
+                .contains("the RPC reports chain 11155111 but the deployment record names chain 1"),
+            "{error}"
+        );
+        assert_eq!(asked(&log), ["eth_chainId", "eth_chainId"]);
+    }
+
+    #[tokio::test]
+    async fn a_slash_is_not_submitted_to_an_address_with_no_code() {
+        // the right chain, but the set is not deployed at this address: every view answers 0x
+        // and eth_estimateGas would pass
+        let chain = Arc::new(AtomicU64::new(1));
+        let (url, log) = stub_rpc(stub_chain(chain, "0x")).await;
+        let slasher = armed(client(url, Some(1))).await.unwrap();
+        let (secret, tier) = over_spend();
+        let error = slasher.slash(secret, tier).await.unwrap_err();
+        assert!(error.contains("has no contract code on chain 1"), "{error}");
+        let asked = asked(&log);
+        assert_eq!(asked.last().map(String::as_str), Some("eth_getCode"));
+        assert!(!secret_left(&asked), "{asked:?}");
+    }
+
+    #[tokio::test]
+    async fn a_slash_is_not_submitted_once_the_rpc_reports_another_chain() {
+        // no record names a chain here, so the key signs for the chain the RPC reported at
+        // setup; when the RPC later reports another one the submission stops before the secret
+        // is sent anywhere
+        let chain = Arc::new(AtomicU64::new(1));
+        let (url, log) = stub_rpc(stub_chain(Arc::clone(&chain), "0x6080")).await;
+        let slasher = armed(client(url, None)).await.unwrap();
+        chain.store(11_155_111, Ordering::Relaxed);
+        let (secret, tier) = over_spend();
+        let error = slasher.slash(secret, tier).await.unwrap_err();
+        assert!(
+            error.contains("the RPC reports chain 11155111 but the slash key signs for chain 1"),
+            "{error}"
+        );
+        let asked = asked(&log);
+        assert_eq!(asked.last().map(String::as_str), Some("eth_chainId"));
+        assert!(!secret_left(&asked), "{asked:?}");
+    }
+
+    #[tokio::test]
+    async fn a_slash_on_the_record_chain_with_code_at_the_set_is_submitted() {
+        let chain = Arc::new(AtomicU64::new(1));
+        let (url, log) = stub_rpc(stub_chain(chain, "0x6080604052")).await;
+        let slasher = armed(client(url, Some(1))).await.unwrap();
+        let (secret, tier) = over_spend();
+        slasher.slash(secret, tier).await.unwrap();
+        let asked = asked(&log);
+        let at = |method: &str| asked.iter().position(|m| m == method);
+        let code = at("eth_getCode").expect("the code check ran");
+        assert!(
+            at("eth_estimateGas").is_some_and(|gas| gas > code),
+            "{asked:?}"
+        );
+        assert!(
+            at("eth_sendRawTransaction").is_some_and(|sent| sent > code),
+            "{asked:?}"
+        );
+    }
 
     #[test]
     fn two_shares_give_back_the_secret() {

@@ -151,21 +151,43 @@ pub fn reconstruct(logs: &[Value], rln_identifier: u64) -> Result<DiscoveredMemb
     })
 }
 
+/// Texts that on their own mean "this `eth_getLogs` window is too wide or returns too much".
+const RANGE_NEEDLES: [&str; 12] = [
+    "block range",
+    "range is too",
+    "range too",
+    "too many results",
+    "response size",
+    "limit exceeded",
+    "query timeout",
+    "exceed maximum",
+    // QuickNode "limited to a 10,000 blocks range", 1RPC "limited to 0 - 50 blocks range".
+    "blocks range",
+    // dRPC "ranges over 100 blocks are not supported on free plan".
+    "ranges over",
+    // Infura and MEV Blocker "query returned more than 10000 results".
+    "returned more than",
+    // geth and Erigon "query exceeds max results 10000".
+    "max results",
+];
+
+/// Texts that name a limit without saying what is limited. They count only when the message also
+/// talks about a range (Tatum "Requested range is over limit of 100", MEV Blocker "range 49999
+/// exceeds limit of 10000"), so "gas exceeds limit of 30000000" or a request quota is not taken
+/// for a cap: halving the page would not help there, and the endpoint should fail over.
+const RANGE_LIMIT_NEEDLES: [&str; 2] = ["exceeds limit", "over limit"];
+
 /// True when an RPC refused an `eth_getLogs` window for its size; the caller halves the page.
+///
+/// There is no standard error code for this, so the match is on the provider's text. Every text
+/// this has to recognise, and every near miss it has to leave alone, is in
+/// `testdata/log-range-errors.json`. The JS twin (`isLogRangeError` in
+/// `packages/node/lib/root-provider.mjs`) is tested against the same file, so the two cannot
+/// drift on a listed text.
 pub fn range_error(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
-    [
-        "block range",
-        "range is too",
-        "range too",
-        "too many results",
-        "response size",
-        "limit exceeded",
-        "query timeout",
-        "exceed maximum",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+    let has = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
+    has(&RANGE_NEEDLES) || (lower.contains("range") && has(&RANGE_LIMIT_NEEDLES))
 }
 
 #[cfg(test)]
@@ -187,6 +209,87 @@ mod tests {
             "logIndex": "0x0",
             "topics": [REGISTERED[1], format!("0x{commitment:064x}"), format!("0x{index:064x}")],
         })
+    }
+
+    /// `testdata/log-range-errors.json`, the list the JS matcher's selftest reads too.
+    const RANGE_VECTORS: &str = include_str!("../../../testdata/log-range-errors.json");
+
+    fn vector_texts(list: &str) -> Vec<String> {
+        let doc: Value = serde_json::from_str(RANGE_VECTORS).expect("range vectors are JSON");
+        doc[list]
+            .as_array()
+            .unwrap_or_else(|| panic!("range vectors: {list} is not an array"))
+            .iter()
+            .map(|entry| {
+                entry["text"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("range vectors: a {list} entry has no text"))
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// The shapes a provider's text reaches `range_error` in: bare, inside the client's error
+    /// line (`crates/shadenet/src/leaves.rs` prints the JSON-RPC error object), and inside the
+    /// node's (`crates/shadenet-service/src/rpc.rs` prints the message after the method).
+    fn as_seen_by_callers(text: &str) -> [String; 3] {
+        [
+            text.to_string(),
+            format!(
+                "eth_getLogs: RPC error {}",
+                json!({"code": -32000, "message": text})
+            ),
+            format!("eth_getLogs: {text}"),
+        ]
+    }
+
+    #[test]
+    fn range_error_matches_every_listed_cap_text() {
+        let caps = vector_texts("rangeCap");
+        // An emptied or renamed list must fail here, not pass with nothing checked.
+        assert!(caps.len() >= 20, "only {} cap texts listed", caps.len());
+        let broad = vector_texts("broadByDesign");
+        assert!(!broad.is_empty(), "no broad-by-design texts listed");
+        for text in caps.iter().chain(broad.iter()) {
+            for seen in as_seen_by_callers(text) {
+                assert!(range_error(&seen), "not taken for a range cap: {seen}");
+            }
+        }
+        // The five mainnet texts this list was extended for, spelled out so that dropping one
+        // from the file is caught as well.
+        for text in [
+            "ranges over 100 blocks are not supported on free plan",
+            "eth_getLogs is limited to 0 - 50 blocks range",
+            "Requested range is over limit of 100",
+            "range 49999 exceeds limit of 10000",
+            "query returned more than 10000 results",
+        ] {
+            assert!(
+                caps.iter().any(|listed| listed.as_str() == text),
+                "not listed: {text}"
+            );
+            assert!(range_error(text), "{text}");
+        }
+        assert!(
+            range_error("RANGE 5 EXCEEDS LIMIT OF 4"),
+            "match is case blind"
+        );
+    }
+
+    #[test]
+    fn range_error_leaves_unrelated_errors_alone() {
+        let others = vector_texts("notRangeCap");
+        assert!(others.len() >= 25, "only {} negatives listed", others.len());
+        for text in &others {
+            for seen in as_seen_by_callers(text) {
+                assert!(!range_error(&seen), "taken for a range cap: {seen}");
+            }
+        }
+        // A limit phrase counts only next to the word "range".
+        assert!(!range_error("exceeds limit"));
+        assert!(!range_error("over limit"));
+        assert!(!range_error("range"));
+        assert!(!range_error(""));
     }
 
     #[test]
