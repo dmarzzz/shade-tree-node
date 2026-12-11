@@ -64,9 +64,10 @@ export function parseProverWorkers(raw, cpuCount) {
   return { ok: true, workers: n, source: "env" };
 }
 
-// isProverWorkers(v): the config.mjs shape check. True only for an explicit value that
-// parseProverWorkers accepts (unset or empty is handled by config.mjs as "optional, absent").
-// Total like the parser: never throws, never coerces.
+// isProverWorkers(v): true only for an EXPLICIT value that parseProverWorkers accepts (unset,
+// empty and whitespace-only give false). Total like the parser: never throws, never coerces.
+// config.mjs does not use this; it validates the raw value with parseProverWorkers(...).ok so its
+// verdict (default case included) is exactly the runtime parser's.
 export function isProverWorkers(v) {
   const r = parseProverWorkers(v, 1);
   return r.ok === true && r.source === "env";

@@ -111,6 +111,31 @@ for (const role of ["gateway", "client"]) {
   const unset = validateConfig(role, { ...base });
   check(!unset.errors.some((e) => e.var === "SHADE_TREE_PROVER_WORKERS"), `${role}: unset is accepted`);
 }
+// Parity: validateConfig must reach the SAME verdict as parseProverWorkers for every value, in both
+// roles. The raw env value goes straight to the total parser (no String(), no generic presence
+// check), so a hostile type is a named config error, never a throw and never a silent skip, and an
+// absent / null / empty / whitespace-only value is the default, as the parser says.
+{
+  const ACCEPT = [
+    ["absent", undefined], ["null", null], ["empty string", ""], ["spaces", "   "], ["tab newline", "\t\n"],
+    ["1", "1"], ["64", "64"], [" 8 ", " 8 "], ["integer number 12", 12],
+  ];
+  const REJECT = [...BAD.map((raw) => [`bad ${JSON.stringify(String(raw)).slice(0, 24)}`, raw]), ...HOSTILE];
+  for (const role of ["gateway", "client"]) {
+    const base = role === "client" ? { SHADE_TREE_SECRET: "0x01" } : {};
+    for (const [label, raw, want] of [...ACCEPT.map(([l, r]) => [l, r, true]), ...REJECT.map(([l, r]) => [l, r, false])]) {
+      const env = { ...base };
+      if (label !== "absent") env.SHADE_TREE_PROVER_WORKERS = raw;
+      let res;
+      assert.doesNotThrow(() => { res = validateConfig(role, env); }, `${role}: validateConfig never throws on ${label}`);
+      const errs = res.errors.filter((e) => e.var === "SHADE_TREE_PROVER_WORKERS");
+      const parsedOk = parseProverWorkers(raw, 16).ok;
+      check(parsedOk === want, `${role}: parser verdict for ${label} is ${want}`);
+      check((errs.length === 0) === parsedOk, `${role}: validateConfig agrees with parseProverWorkers on ${label}`);
+      if (!want) check(errs.length === 1 && /must be an integer 1\.\.64/.test(errs[0].problem), `${role}: ${label} is one named config error`);
+    }
+  }
+}
 
 // ---- withCpuCount: scoped override, always restored ---------------------------
 function fakeOs(count) {
