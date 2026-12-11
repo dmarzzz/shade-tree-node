@@ -4,6 +4,36 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### Get access page: the chain comes from one table, so a second network is a row and a rebuild (#478, MN1)
+
+- The page still builds from one record and still shows Sepolia. What it says about the record's
+  chain now comes from one table, `site-src/chains.mjs`, keyed by the record's chain id: the chain's
+  name, the label of its currency, its block explorer and its faucets. Before, `site-src/profile.mjs`
+  compared the chain id with 11155111 and fell back to `chain N`, so a page built from a chain-1
+  record priced the bond in "chain 1 ETH", had no explorer links and listed three Sepolia faucets.
+- The table has two rows, Sepolia (unchanged output) and Ethereum mainnet (plain "ETH",
+  `etherscan.io`, no faucets). A chain with no row gets a neutral one: its number as its name, plain
+  "ETH", no explorer link, no faucets.
+- The faucet section, and the "Faucets are under Leave and details" hint on the not-enough-ether
+  error, appear only when the chain's row lists faucets. The error texts take the chain's name and
+  currency label from the same row; two of them had "Sepolia" written in.
+- The balance check prices registration at 1,800,000 gas, the ceiling `shadenet register-member`
+  and `shade-tree register-member` already reserve (`REGISTER_GAS_CEILING`), in place of 200,000.
+  Measured registrations cost 0.95M to 1.77M gas (`docs/ECONOMICS.md`), so the old figure told a
+  wallet it had "enough for the bond and gas" and the send path then refused it.
+- "What each party learns" now says that the wallet's RPC sees the visitor's IP address and that
+  the page looks up the identity's leaf through that RPC. The page has no RPC of its own, so the
+  balance and the leaf's status are both read through the wallet. When a wallet does not have the
+  chain, the page names the record's RPC endpoint before it asks the wallet to add the chain with it.
+- The landing page's hero link to the page reads "Get access" in place of "Stake on Sepolia".
+- Tests: `test/site-chains.selftest.mjs` covers the table and feeds the lookup malformed and hostile
+  chain ids. `test/stake-site.selftest.mjs` and `test/site-browser/stake.spec.mjs` read the chain's
+  wording from the table instead of writing "Sepolia" in, and both build the page from a chain-1
+  fixture record (the committed record with its chain id and RPC swapped) to prove it shows ETH,
+  mainnet explorer links and no faucets.
+- Not changed: the research preview statement and the banner still say Sepolia, and the live member
+  count still reads the `sepolia` data route. Both wait on decisions tracked in #478.
+
 ### Dependencies: RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659, RUSTSEC-2026-0664
 
 - `serde_json` 1.0.154 -> 1.0.157, lock only. Clears RUSTSEC-2026-0649 (deserializing `RawValue`
