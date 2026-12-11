@@ -72,6 +72,14 @@ an environment fallback is listed below; test injection hooks such as
 | `leafSource` | `SHADE_TREE_LEAF_SOURCE` | `auto` | Pin `invited`, `staked`, or `paid` membership discovery. |
 | `maxAnon` | `SHADE_TREE_MAX_ANON` | disabled | Restrict selection to invited-only gateways; requires an invited leaf. |
 
+Rust and JavaScript share `<slotStateDir>/<identityCommitment>.json` and its lock across
+all networks. Keep this directory unchanged through upgrades. Fresh Rust installs keep
+config, keys and caches under their respective `shadenet/networks/<network>/` roots;
+legacy flat Sepolia state remains usable. The Rust `shadenet register-member` guard
+reserves before broadcast and does not scan external `--identity` or `--config` paths.
+JS `group/register-onchain.mjs` does not run that guard. See [local state and upgrades](../crates/README.md#local-state-and-upgrades)
+for non-default legacy configs and stale reservation recovery.
+
 `dialAttempts` is a constructor-only retry count and defaults to `4`.
 `fetchTimeoutMs` bounds a complete `fetch()` call and defaults to `120000`.
 `fetchMaxBodyBytes` caps the buffered response body and defaults to `8388608`

@@ -4,6 +4,15 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### Network-scoped Rust client state (#478)
+
+- New installs isolate config, identity, funding wallet, proxy token and cache by network.
+  Existing flat Sepolia installs remain readable. RLN cursors stay flat and shared with JS
+  across networks, preserving the current epoch's budget on upgrade.
+- `shadenet register-member` reserves commitments locally before broadcast to prevent
+  cross-network reuse. See [migration and reservation recovery](crates/README.md#local-state-and-upgrades)
+  for legacy non-default configs, external paths and the limits of the Rust-only guard.
+
 ### `shadenet init --dir <relative path>` writes a config that loads (#436)
 
 - `init` wrote the `--dir` value into `config.toml` as given, while the loader resolves relative

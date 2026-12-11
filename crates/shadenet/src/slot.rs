@@ -67,23 +67,6 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-/// The default slot-state file for `key`, the same path `client/slot-state.mjs` builds.
-///
-/// `key` is the member's identity commitment `Poseidon1(identitySecret)` (a canonical decimal
-/// field element): the same value for every tier and every staking set of one secret, and public
-/// (it is what `registerIdentity` stakes), so it never writes secret material to disk. Keying by
-/// the commitment rather than by the per-tier/per-set leaf gives every leaf of one secret ONE
-/// per-epoch messageId budget, so two leaves can never both issue messageId 0 in an epoch and
-/// reveal the secret through a shared RLN nullifier (the nullifier is `f(identitySecret, epoch,
-/// rlnIdentifier, messageId)` and ignores the leaf/tier/set). `rlnIdentifier` is globally `1` and
-/// not part of the record, so it is not in the name; if per-set identifiers are ever introduced
-/// the key must fold it in.
-///
-/// The directory is `…/shade-tree/rln-slots/` and deliberately keeps that name through the ShadeNet
-/// rename: a renamed binary that started from a fresh directory inside an epoch would re-issue slot
-/// 0, reuse a nullifier with a different signal and get the member slashed. `SHADENET_SLOT_STATE_DIR`
-/// and `SHADE_TREE_SLOT_STATE_DIR` are the same setting; setting both to different values fails
-/// closed.
 /// Base directory for RLN slot-state cursors (`SHADENET_SLOT_STATE_DIR` or platform default).
 pub fn default_root() -> Result<PathBuf, Error> {
     let configured = crate::env::var("SLOT_STATE_DIR").map_err(Error::Unavailable)?;
@@ -134,15 +117,25 @@ pub fn default_root_with(
     }
 }
 
+/// The default slot-state file for `key`, the same path `client/slot-state.mjs` builds.
+///
+/// `key` is the member's identity commitment `Poseidon1(identitySecret)` (a canonical decimal
+/// field element): the same value for every tier and every staking set of one secret, and public
+/// (it is what `registerIdentity` stakes), so it never writes secret material to disk. Keying by
+/// the commitment rather than by the per-tier/per-set leaf gives every leaf of one secret ONE
+/// per-epoch messageId budget, so two leaves can never both issue messageId 0 in an epoch and
+/// reveal the secret through a shared RLN nullifier (the nullifier is `f(identitySecret, epoch,
+/// rlnIdentifier, messageId)` and ignores the leaf/tier/set). `rlnIdentifier` is globally `1` and
+/// not part of the record, so it is not in the name; if per-set identifiers are ever introduced
+/// the key must fold it in.
+///
+/// The directory is `…/shade-tree/rln-slots/` and deliberately keeps that name through the ShadeNet
+/// rename: a renamed binary that started from a fresh directory inside an epoch would re-issue slot
+/// 0, reuse a nullifier with a different signal and get the member slashed. `SHADENET_SLOT_STATE_DIR`
+/// and `SHADE_TREE_SLOT_STATE_DIR` are the same setting; setting both to different values fails
+/// closed.
 pub fn default_path(key: &str) -> Result<PathBuf, Error> {
-    let configured = crate::env::var("SLOT_STATE_DIR").map_err(Error::Unavailable)?;
-    default_path_with(
-        key,
-        configured.as_deref(),
-        std::env::var("XDG_STATE_HOME").ok().as_deref(),
-        std::env::var("LOCALAPPDATA").ok().as_deref(),
-        std::env::var("HOME").ok().as_deref(),
-    )
+    default_path_for_network(key, crate::profile::DEFAULT_NETWORK)
 }
 
 /// [`default_path`] with its inputs made explicit, for tests.
@@ -153,23 +146,27 @@ pub fn default_path_with(
     local_app_data: Option<&str>,
     home: Option<&str>,
 ) -> Result<PathBuf, Error> {
-    if key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(Error::Unavailable(
-            "slot-state key is not a canonical decimal field element".into(),
-        ));
-    }
-    let root = default_root_with(configured, xdg_state_home, local_app_data, home)?;
-    Ok(root.join(format!("{key}.json")))
+    default_path_for_network_with(
+        key,
+        crate::profile::DEFAULT_NETWORK,
+        configured,
+        xdg_state_home,
+        local_app_data,
+        home,
+    )
 }
 
-/// Network-keyed slot-state file for `key` under `network`.
-///
-/// Namespaces cursors under `<root>/networks/<network>/<key>.json`, preserving an existing
-/// legacy un-namespaced `<root>/<key>.json` for `sepolia` so a mid-epoch upgrade never resets
-/// the slot counter.
+/// Validate the selected network but share the cursor and lock across networks and clients.
 pub fn default_path_for_network(key: &str, network: &str) -> Result<PathBuf, Error> {
-    let root = default_root()?;
-    crate::state_paths::resolve_slot_path(&root, key, network).map_err(Error::Unavailable)
+    let configured = crate::env::var("SLOT_STATE_DIR").map_err(Error::Unavailable)?;
+    default_path_for_network_with(
+        key,
+        network,
+        configured.as_deref(),
+        std::env::var("XDG_STATE_HOME").ok().as_deref(),
+        std::env::var("LOCALAPPDATA").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+    )
 }
 
 /// [`default_path_for_network`] with its inputs made explicit, for tests.
@@ -595,6 +592,29 @@ mod tests {
     }
 
     #[test]
+    fn legacy_staging_cursor_continues_in_current_epoch() {
+        let root = std::env::temp_dir().join(format!(
+            "staging-cursor-{}-{}",
+            std::process::id(),
+            TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let epoch = 42;
+        assert_eq!(allocate(&root.join("123.json"), epoch, 5).unwrap(), 0);
+        let path = default_path_for_network_with(
+            "123",
+            "sepolia-staging",
+            root.to_str(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let next = allocate(&path, epoch, 5).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(next, 1);
+    }
+
+    #[test]
     fn slot_directory_survives_the_rename() {
         let leaf = "123";
         let xdg = default_path_with(leaf, None, Some("/state"), None, Some("/home/u")).unwrap();
@@ -605,15 +625,8 @@ mod tests {
         let main_net =
             default_path_for_network_with("123", "mainnet", None, Some("/state"), None, None)
                 .unwrap();
-        assert_eq!(
-            sep_net,
-            PathBuf::from("/state/shade-tree/rln-slots/networks/sepolia/123.json")
-        );
-        assert_eq!(
-            main_net,
-            PathBuf::from("/state/shade-tree/rln-slots/networks/mainnet/123.json")
-        );
-        assert_ne!(sep_net, main_net);
+        assert_eq!(sep_net, xdg);
+        assert_eq!(main_net, xdg);
         if !cfg!(windows) {
             let home = default_path_with(leaf, None, None, None, Some("/home/u")).unwrap();
             assert_eq!(
@@ -854,7 +867,9 @@ mod tests {
         )
         .unwrap();
         let commitment = vectors["identityCommitment"].as_str().unwrap();
-        let path = default_path_with(commitment, Some("/state"), None, None, None).unwrap();
+        let path =
+            default_path_for_network_with(commitment, "sepolia", Some("/state"), None, None, None)
+                .unwrap();
         assert_eq!(path, PathBuf::from(format!("/state/{commitment}.json")));
     }
 }

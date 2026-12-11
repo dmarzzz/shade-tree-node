@@ -66,14 +66,26 @@ pub fn is_other_network_config_dir(dir: &Path, target_network: &str) -> Result<b
     let Some(base) = crate::config_file::default_dir() else {
         return Ok(false);
     };
-    let canon_or = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let dir_c = canon_or(dir);
-    let base_c = canon_or(&base);
+    let canon =
+        |p: &Path| fs::canonicalize(p).map_err(|e| format!("canonicalize {}: {e}", p.display()));
+    let present = |p: &Path| match fs::symlink_metadata(p) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("inspect {}: {e}", p.display())),
+    };
+    let dir_c = canon(dir)?;
+    if !present(&base)? {
+        return Ok(false);
+    }
+    let base_c = canon(&base)?;
     if !is_default_network(&target) && dir_c == base_c {
         return Ok(true);
     }
     let networks_dir = base.join(NETWORKS_SUBDIR);
-    let networks_c = canon_or(&networks_dir);
+    if !present(&networks_dir)? {
+        return Ok(false);
+    }
+    let networks_c = canon(&networks_dir)?;
     if let Ok(rel) = dir_c.strip_prefix(&networks_c) {
         if let Some(first) = rel.components().next() {
             let name = first.as_os_str().to_string_lossy();
@@ -84,7 +96,7 @@ pub fn is_other_network_config_dir(dir: &Path, target_network: &str) -> Result<b
     }
     // Also check canonical targets of every directory/symlink under `networks/`, so a symlinked
     // network directory pointing outside `networks/` is still recognized as another network's dir.
-    if path_exists_checked(&networks_dir)? {
+    {
         let entries = fs::read_dir(&networks_dir).map_err(|e| {
             format!(
                 "cannot inspect network state directories under {}: {e}",
@@ -101,7 +113,7 @@ pub fn is_other_network_config_dir(dir: &Path, target_network: &str) -> Result<b
             if other == target {
                 continue;
             }
-            let entry_c = canon_or(&entry.path());
+            let entry_c = canon(&entry.path())?;
             if dir_c == entry_c || dir_c.starts_with(&entry_c) {
                 return Ok(true);
             }
@@ -296,7 +308,7 @@ pub fn check_commitment_not_used_in_roots(
         scan_config_root(base, &target, commitment, leaf)?;
     }
     if let Some(slots) = slot_base {
-        scan_slot_root(slots, &target, commitment, leaf)?;
+        scan_slot_root(config_base, slots, &target, commitment, leaf)?;
     }
     Ok(())
 }
@@ -565,6 +577,7 @@ fn check_identity_file(
 }
 
 fn scan_slot_root(
+    config_base: Option<&Path>,
     slot_base: &Path,
     target_network: &str,
     commitment: &str,
@@ -613,13 +626,23 @@ fn scan_slot_root(
         }
     }
 
-    // Legacy un-namespaced slot cursors belong to default network (sepolia).
-    if !is_default_network(target_network) {
-        for candidate in [&commitment_file, &leaf_file] {
-            let cursor = slot_base.join(candidate);
-            if path_exists_checked(&cursor)? {
-                return Err(refuse(target_network, DEFAULT_NETWORK, &cursor));
+    // A shared cursor proves use, not which network used it. Require a matching
+    // target reservation rather than attributing an unknown cursor to Sepolia.
+    for candidate in [&commitment_file, &leaf_file] {
+        let cursor = slot_base.join(candidate);
+        if path_exists_checked(&cursor)? {
+            if let Some(base) = config_base {
+                let ledger = resolve_config_dir(base, target_network)?.join(REGISTRATIONS_FILE);
+                if path_exists_checked(&ledger)?
+                    && read_ledger(&ledger)?
+                        .registrations
+                        .iter()
+                        .any(|r| r.network == target_network && r.commitment == commitment)
+                {
+                    continue;
+                }
             }
+            return Err(format!("refusing registration on {target_network}: shared cursor {} has no matching target reservation; use a fresh identity",cursor.display()));
         }
     }
     Ok(())
@@ -838,9 +861,26 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            err_slot.contains("sepolia") && err_slot.contains("mainnet"),
+            err_slot.contains("shared cursor") && err_slot.contains("mainnet"),
             "{err_slot}"
         );
+
+        assert!(check_commitment_not_used_in_roots(
+            Some(&empty_cfg),
+            Some(&slots),
+            "sepolia",
+            &commitment,
+            &mat.leaf
+        )
+        .is_err());
+        check_commitment_not_used_in_roots(
+            Some(&cfg),
+            Some(&slots),
+            "sepolia",
+            &commitment,
+            &mat.leaf,
+        )
+        .unwrap();
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1017,11 +1057,18 @@ mod tests {
         let prev = std::env::var_os("XDG_CONFIG_HOME");
         std::env::set_var("XDG_CONFIG_HOME", &xdg);
         let res = is_other_network_config_dir(&external, "mainnet");
+        std::os::unix::fs::symlink(
+            root.join("missing"),
+            shadenet_cfg.join(NETWORKS_SUBDIR).join("staging"),
+        )
+        .unwrap();
+        let broken = is_other_network_config_dir(&root, "mainnet");
         match prev {
             Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
             None => std::env::remove_var("XDG_CONFIG_HOME"),
         }
         assert!(res.unwrap());
+        assert!(broken.unwrap_err().contains("canonicalize"));
         let _ = fs::remove_dir_all(&root);
     }
 

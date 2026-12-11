@@ -236,3 +236,40 @@ fn register_member_refuses_commitment_already_present_on_another_network() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn unnamed_record_uses_one_key_and_legacy_config_is_not_shadowed() {
+    let root = unique_dir("unnamed-record");
+    let mut record: serde_json::Value =
+        serde_json::from_str(shadenet::profile::SEPOLIA_DEPLOYMENT).unwrap();
+    record.as_object_mut().unwrap().remove("network");
+    let path = root.join("Custom.json");
+    std::fs::write(&path, record.to_string()).unwrap();
+    let network = shadenet::Network::from_file(&path).unwrap();
+    assert_eq!(network.name, "custom");
+    let base = root.join("xdg-config/shadenet");
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("config.toml"), format!("network = {:?}\n", path)).unwrap();
+    let run = || {
+        isolated(&root)
+            .arg("--network")
+            .arg(&path)
+            .args(["init", "--offline"])
+            .output()
+            .unwrap()
+    };
+    let blocked = run();
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("legacy config"));
+    assert!(!base.join("networks").exists());
+    std::fs::remove_file(base.join("config.toml")).unwrap();
+    let fresh = run();
+    assert!(
+        fresh.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fresh.stderr)
+    );
+    assert!(base.join("networks/custom/identity.json").is_file());
+    assert!(shadenet::config::default_cache_dir_for_network("invalid.").is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}

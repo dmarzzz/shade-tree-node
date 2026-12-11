@@ -876,13 +876,13 @@ mod tests {
     #[test]
     fn funding_key_sits_next_to_the_identity_unless_told_otherwise() {
         let beside = funding_key_path(&CliOptions {
-            identity: Some(PathBuf::from("/srv/agent/identity.json")),
+            identity: Some(std::env::temp_dir().join("identity.json")),
             ..CliOptions::default()
         })
         .unwrap();
-        assert_eq!(beside, PathBuf::from("/srv/agent/funding.key"));
+        assert_eq!(beside, std::env::temp_dir().join("funding.key"));
         let explicit = funding_key_path(&CliOptions {
-            identity: Some(PathBuf::from("/srv/agent/identity.json")),
+            identity: Some(std::env::temp_dir().join("identity.json")),
             funding_key: Some(PathBuf::from("/elsewhere/gas.key")),
             ..CliOptions::default()
         })

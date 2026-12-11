@@ -97,7 +97,31 @@ pub fn parse(raw: &str, base: Option<&Path>) -> Result<ConfigFile, String> {
 /// Network-keyed config directory under [`default_dir`] (with legacy `sepolia` fallback).
 pub fn default_dir_for_network(network: &str) -> Result<Option<PathBuf>, String> {
     match default_dir() {
-        Some(base) => shadenet::state_paths::resolve_config_dir(&base, network).map(Some),
+        Some(base) => {
+            let key = shadenet::state_paths::normalize_network_key(network)?;
+            let dir = shadenet::state_paths::resolve_config_dir(&base, &key)?;
+            let legacy = base.join("config.toml");
+            if key != shadenet::profile::DEFAULT_NETWORK
+                && !dir
+                    .join("config.toml")
+                    .try_exists()
+                    .map_err(|e| format!("inspect {}: {e}", dir.display()))?
+            {
+                match std::fs::read_to_string(&legacy) {
+                    Ok(raw) => {
+                        let cfg = parse(&raw, Some(&base))?;
+                        if shadenet::state_paths::network_key_from_spec(cfg.network.as_deref())?
+                            == key
+                        {
+                            return Err(format!("legacy config {} selects {key}; migrate this network's config, identity, proxy-token, funding.key and registration records to {} before continuing", legacy.display(), dir.display()));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(format!("read {}: {e}", legacy.display())),
+                }
+            }
+            Ok(Some(dir))
+        }
         None => Ok(None),
     }
 }

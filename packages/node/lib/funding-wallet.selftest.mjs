@@ -120,6 +120,7 @@ const GWEI = 1_000_000_000n;
       join("/x", "shade-tree", "networks", "mainnet", "funding.key"),
     );
     assert.throws(() => defaultFundingKeyPath({ XDG_CONFIG_HOME: "/x" }, "../bad"), /invalid network name/);
+    assert.throws(() => defaultFundingKeyPath({ XDG_CONFIG_HOME: "/x" }, "sepolia."), /invalid network name/);
     assert.throws(() => loadOrCreateFundingWallet(join(dir, "short.key"), { generate: () => "0x1234" }), /wrong shape/);
   } finally {
     rmSync(dir, { recursive: true, force: true });

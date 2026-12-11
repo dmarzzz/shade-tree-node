@@ -1,7 +1,7 @@
 //! Network-keyed local state path resolution with backward compatibility for legacy Sepolia
 //! installs (issue #478 MN1).
 //!
-//! Layout under a base directory `<base>`:
+//! Config and cache layout under a base directory `<base>`:
 //! - Namespaced (all networks, and new default `sepolia` installs):
 //!   `<base>/networks/<network>/...`
 //! - Legacy un-namespaced (`sepolia` only, when legacy files already exist and
@@ -9,7 +9,7 @@
 //!   `<base>/...`
 //!
 //! Non-default networks (for example `mainnet`, `mainnet-fork`, `sepolia-staging`) NEVER fall
-//! back to the legacy un-namespaced directory.
+//! back to the legacy config/cache directory. Slot cursors remain shared across networks.
 
 use std::path::{Path, PathBuf};
 
@@ -62,18 +62,24 @@ pub fn network_key_from_spec(spec: Option<&str>) -> Result<String, String> {
             .map_err(|e| format!("read {}: {e}", file_path.display()))?;
         let value: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| format!("{} is not JSON: {e}", file_path.display()))?;
-        if let Some(name) = value.get("network").and_then(serde_json::Value::as_str) {
-            return normalize_network_key(name);
-        }
-        if let Some(stem) = file_path.file_stem().and_then(|s| s.to_str()) {
-            return normalize_network_key(stem);
-        }
-        return Err(format!(
-            "deployment record {} has no valid network name",
-            file_path.display()
-        ));
+        return record_network_key(&file_path, &value);
     }
     normalize_network_key(raw)
+}
+
+/// A record's declared network, or its filename stem for older records.
+pub(crate) fn record_network_key(path: &Path, value: &serde_json::Value) -> Result<String, String> {
+    let name = match value.get("network") {
+        Some(value) => value.as_str(),
+        None => path.file_stem().and_then(|stem| stem.to_str()),
+    }
+    .ok_or_else(|| {
+        format!(
+            "deployment record {} has no valid network name",
+            path.display()
+        )
+    })?;
+    normalize_network_key(name)
 }
 
 /// True when `normalized_key` is the default bundled network (`sepolia`).
@@ -103,11 +109,7 @@ pub fn resolve_config_dir(base_config_dir: &Path, network: &str) -> Result<PathB
     Ok(namespaced)
 }
 
-/// Resolve the per-network slot cursor file under `base_slot_dir`.
-///
-/// For `sepolia`: preserves an existing legacy un-namespaced `<base>/<key>.json` cursor so a
-/// mid-epoch upgrade never resets the slot counter. For all other networks: always returns
-/// `<base>/networks/<network>/<key>.json`.
+/// Shared Rust/JS cursor: one budget per commitment across all networks.
 pub fn resolve_slot_path(
     base_slot_dir: &Path,
     key: &str,
@@ -116,19 +118,8 @@ pub fn resolve_slot_path(
     if key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err("slot-state key is not a canonical decimal field element".into());
     }
-    let net = normalize_network_key(network)?;
-    let file_name = format!("{key}.json");
-    let namespaced = base_slot_dir
-        .join(NETWORKS_SUBDIR)
-        .join(&net)
-        .join(&file_name);
-    if is_default_network(&net) && !namespaced.exists() {
-        let legacy = base_slot_dir.join(&file_name);
-        if legacy.exists() {
-            return Ok(legacy);
-        }
-    }
-    Ok(namespaced)
+    normalize_network_key(network)?;
+    Ok(base_slot_dir.join(format!("{key}.json")))
 }
 
 /// Resolve the per-network cache directory (canopy LKG and node health) under `base_cache_dir`.
@@ -200,15 +191,8 @@ mod tests {
 
         let sep_slot = resolve_slot_path(&slots, "12345", "sepolia").unwrap();
         let main_slot = resolve_slot_path(&slots, "12345", "mainnet").unwrap();
-        assert_eq!(
-            sep_slot,
-            slots.join("networks").join("sepolia").join("12345.json")
-        );
-        assert_eq!(
-            main_slot,
-            slots.join("networks").join("mainnet").join("12345.json")
-        );
-        assert_ne!(sep_slot, main_slot);
+        assert_eq!(sep_slot, slots.join("12345.json"));
+        assert_eq!(sep_slot, main_slot);
 
         let sep_cache = resolve_cache_dir(&cache, "sepolia").unwrap();
         let main_cache = resolve_cache_dir(&cache, "mainnet").unwrap();
@@ -248,7 +232,7 @@ mod tests {
         );
         assert_eq!(
             resolve_slot_path(&slots, "12345", "mainnet").unwrap(),
-            slots.join("networks").join("mainnet").join("12345.json")
+            slots.join("12345.json")
         );
         assert_eq!(
             resolve_cache_dir(&cache, "mainnet").unwrap(),

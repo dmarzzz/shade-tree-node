@@ -301,7 +301,8 @@ impl Default for ConfigBuilder {
                 rln_identifier: "1".into(),
                 slots: Slots::CrashSafe,
                 circuits_dir: None,
-                cache_dir: default_cache_dir_for_network(crate::profile::DEFAULT_NETWORK),
+                cache_dir: default_cache_dir_for_network(crate::profile::DEFAULT_NETWORK)
+                    .expect("bundled network has a valid key"),
                 canopy_cache: None,
                 health_cache: None,
                 max_age: MaxAge {
@@ -348,11 +349,16 @@ impl ConfigBuilder {
         // The record decides the session-ticket default (H2 flips `sessionTickets`); an explicit
         // `session_tickets(..)` after this call still wins.
         self.config.session_tickets = network.deployment.session_tickets;
-        if !self.cache_dir_explicit {
-            self.config.cache_dir = default_cache_dir_for_network(&network.name);
-        }
+        self.network_error = match default_cache_dir_for_network(&network.name) {
+            Ok(dir) => {
+                if !self.cache_dir_explicit {
+                    self.config.cache_dir = dir;
+                }
+                None
+            }
+            Err(e) => Some(e),
+        };
         self.config.network = network;
-        self.network_error = None;
         self
     }
 
@@ -499,11 +505,12 @@ pub fn default_cache_dir() -> Option<PathBuf> {
 }
 
 /// Network-keyed cache directory under [`default_cache_dir`], with legacy `sepolia` fallback.
-/// Returns `None` if `network` is not a valid network key (never falls back to the un-namespaced
-/// root).
-pub fn default_cache_dir_for_network(network: &str) -> Option<PathBuf> {
-    let base = default_cache_dir()?;
-    crate::state_paths::resolve_cache_dir(&base, network).ok()
+/// Returns `Ok(None)` only when the platform has no cache root.
+pub fn default_cache_dir_for_network(network: &str) -> Result<Option<PathBuf>, String> {
+    let key = crate::state_paths::normalize_network_key(network)?;
+    default_cache_dir()
+        .map(|base| crate::state_paths::resolve_cache_dir(&base, &key))
+        .transpose()
 }
 
 /// `$XDG_STATE_HOME/shadenet/arti` and `$XDG_CACHE_HOME/shadenet/arti`: Arti's own directories.

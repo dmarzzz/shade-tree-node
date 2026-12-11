@@ -44,7 +44,7 @@ const KEY_RE = /^0x[0-9a-fA-F]{64}$/;
 
 function normalizeNetworkSegment(network) {
   const key = String(network).trim().toLowerCase();
-  if (!key || key === "." || key === ".." || key.startsWith(".") || !/^[a-z0-9._-]+$/.test(key)) {
+  if (!key || key === "." || key === ".." || key.startsWith(".") || key.endsWith(".") || !/^[a-z0-9._-]+$/.test(key)) {
     throw new Error(`invalid network name: ${JSON.stringify(network)}`);
   }
   return key;
