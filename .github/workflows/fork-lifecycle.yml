@@ -1,0 +1,120 @@
+name: mainnet fork lifecycle
+
+# The member lifecycle on an Anvil fork of Ethereum mainnet (issue #478, MN1): stake, prove,
+# slash, exit and withdraw, run by the Rust client and the Rust node from a record called
+# "mainnet-fork", on chain id 1. scripts/fork-lifecycle.mjs is the whole run; the runbook
+# section is "The lifecycle on a mainnet fork" in docs/ONCHAIN-DEPLOY.md.
+#
+# This is NOT a required check and must not become one: it reads a mainnet RPC endpoint, and an
+# outage there must never block a merge. Nothing is sent to mainnet. The endpoint is the
+# repository secret MAINNET_FORK_RPC_URL when it is set; without it (a pull request from a fork
+# never gets secrets) the keyless public endpoints listed in the script are tried in order.
+#
+# How it fails: exit 3 and "FORK SOURCE UNAVAILABLE" when no endpoint can carry the run (an
+# outage, look at the endpoint); exit 1 and "FAIL" when the deploy or one of the five steps
+# failed (look at the code). A pass means all five steps ran: the three require flags below
+# turn every SKIP into a failure.
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/fork-lifecycle.yml"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "circuits/**"
+      - "contracts/**"
+      - "crates/**"
+      - "deploy/v4/**"
+      - "foundry.toml"
+      - "network/mainnet/**"
+      - "package-lock.json"
+      - "packages/node/lib/**"
+      - "rust-toolchain.toml"
+      - "scripts/deploy-contracts.mjs"
+      - "scripts/fork-lifecycle.mjs"
+      - "scripts/node-bin.sh"
+      - "scripts/smoke-staking.mjs"
+      - "testdata/zk-artifacts.lock.json"
+  push:
+    branches: [main]
+  schedule:
+    - cron: "43 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  lifecycle:
+    name: stake, prove, slash, exit, withdraw on a mainnet fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: 1.98.0
+
+      # The build cache of the required Rust job (rust-verify.yml), read and never written here.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: workspace
+          save-if: false
+
+      - name: Install Foundry (Anvil, forge and cast)
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
+        with:
+          version: stable
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install JavaScript dependencies
+        run: npm ci
+
+      # The same two builds the interop harnesses make, so the cache above is the one they left.
+      - name: Build the Rust client and the Rust node
+        run: |
+          cargo build --locked -p shadenet-cli --features live
+          cargo build --locked -p shadenet-node
+
+      - name: Lifecycle on a fork of chain id 1 (stake, prove, slash, exit, withdraw)
+        env:
+          MAINNET_FORK_RPC_URL: ${{ secrets.MAINNET_FORK_RPC_URL }}
+          SHADENET_REQUIRE_FORK: "1"
+          SHADENET_REQUIRE_FOUNDRY: "1"
+          SHADENET_REQUIRE_NETNS: "1"
+          SHADE_TREE_RUST_BIN: ${{ github.workspace }}/target/debug/shadenet
+          SHADE_TREE_GATEWAY_CMD: ${{ github.workspace }}/target/debug/shadenet-node
+        run: |
+          if [ -n "$MAINNET_FORK_RPC_URL" ]; then
+            # The runner masks the secret as a whole. Its host and its path are not masked by
+            # that, and either can carry a key, so each is masked on its own. The script shows
+            # this endpoint as "source 0" and never by URL.
+            rest="${MAINNET_FORK_RPC_URL#*://}"
+            host="${rest%%/*}"
+            path="${rest#"$host"}"
+            echo "::add-mask::${host}"
+            if [ "${#path}" -gt 1 ]; then echo "::add-mask::${path#/}"; fi
+            echo "fork source: MAINNET_FORK_RPC_URL, then the public endpoints"
+          else
+            echo "fork source: the public endpoints (MAINNET_FORK_RPC_URL is not set for this run)"
+          fi
+          status=0
+          node scripts/fork-lifecycle.mjs || status=$?
+          case "$status" in
+            0) ;;
+            3) echo "::error title=Fork source unavailable::No mainnet endpoint could carry the run. This is an outage of the fork source, not a lifecycle failure; rerun the job, or set the MAINNET_FORK_RPC_URL secret." ;;
+            *) echo "::error title=Fork lifecycle failed::The deploy or one of the five steps failed on the fork (exit ${status}). The step log names the step." ;;
+          esac
+          exit "$status"

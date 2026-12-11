@@ -133,6 +133,13 @@ jobs:
           SHADENET_REQUIRE_FOUNDRY: "1"
         run: node scripts/deploy-contracts.anvil.selftest.mjs
 
+      # No outside network: a local Anvil stands in for the mainnet endpoint. The run against
+      # mainnet itself is the "mainnet fork lifecycle" workflow, which is not a required check.
+      - name: Fork driver against a local stand-in for mainnet (source read only, chain id 1 kept)
+        env:
+          SHADENET_REQUIRE_FOUNDRY: "1"
+        run: node scripts/fork-lifecycle.anvil.selftest.mjs
+
   lint:
     name: lint
     runs-on: ubuntu-latest
