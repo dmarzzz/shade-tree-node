@@ -3,9 +3,10 @@
 //! second distinct share, and a restart snapshot that keeps budgets closed across a restart.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::fs::File;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -46,7 +47,6 @@ struct Seen {
 struct Inner {
     seen: HashMap<String, Seen>,
     seen_envelopes: HashMap<String, u64>,
-    last_written: String,
 }
 
 pub(crate) enum Admission {
@@ -62,6 +62,8 @@ pub(crate) enum Admission {
 
 pub(crate) struct SpentSet {
     inner: Mutex<Inner>,
+    // Serializes snapshot capture and replacement across the timer and shutdown.
+    last_written: Mutex<String>,
     ttl: Duration,
     replay_window: Duration,
     path: Option<PathBuf>,
@@ -87,8 +89,8 @@ impl SpentSet {
             inner: Mutex::new(Inner {
                 seen: HashMap::new(),
                 seen_envelopes: HashMap::new(),
-                last_written: String::new(),
             }),
+            last_written: Mutex::new(String::new()),
             ttl: Duration::from_secs(2 * epoch_seconds),
             replay_window,
             path,
@@ -247,7 +249,8 @@ impl SpentSet {
     }
 
     /// Sweep expired entries and write the snapshot when it changed.
-    pub(crate) fn flush(&self) {
+    fn flush_with(&self, sync: impl FnMut(&File) -> io::Result<()>) {
+        let mut last_written = self.last_written.lock().unwrap_or_else(|e| e.into_inner());
         let cutoff = self.cutoff();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::sweep(&mut inner, cutoff);
@@ -273,6 +276,7 @@ impl SpentSet {
                 .map(|(k, at)| (k.clone(), *at))
                 .collect(),
         };
+        drop(inner);
         let body = match serde_json::to_string(&snapshot) {
             Ok(body) => body,
             Err(e) => {
@@ -280,37 +284,52 @@ impl SpentSet {
                 return;
             }
         };
-        if body == inner.last_written {
+        if body == *last_written {
             return;
         }
-        if let Err(e) = write_private(path, body.as_bytes()) {
-            inner.last_written.clear();
+        if let Err(e) = write_private(path, body.as_bytes(), sync) {
+            last_written.clear();
             tracing::warn!("spent set snapshot write failed: {e}");
             return;
         }
-        inner.last_written = body;
+        *last_written = body;
     }
 
-    pub(crate) async fn flush_periodically(&self) {
+    pub(crate) async fn flush(self: &Arc<Self>) {
+        let spent = Arc::clone(self);
+        if let Err(e) = tokio::task::spawn_blocking(move || spent.flush_with(File::sync_all)).await
+        {
+            tracing::warn!("spent set flush worker failed: {e}");
+        }
+    }
+
+    pub(crate) async fn flush_periodically(self: Arc<Self>) {
         loop {
             tokio::time::sleep(FLUSH_INTERVAL).await;
-            self.flush();
+            self.flush().await;
         }
     }
 }
 
-fn write_private(path: &Path, body: &[u8]) -> std::io::Result<()> {
+fn write_private(
+    path: &Path,
+    body: &[u8],
+    mut sync: impl FnMut(&File) -> io::Result<()>,
+) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".spent-")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
     tmp.write_all(body)?;
-    tmp.as_file().sync_all()?;
+    sync(tmp.as_file())?;
     tmp.persist(path)?;
     // On Unix, the directory sync commits the rename after the contents reach disk.
     #[cfg(unix)]
-    std::fs::File::open(parent)?.sync_all()?;
+    sync(&File::open(parent)?)?;
     Ok(())
 }
 
@@ -413,18 +432,67 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn sync_failures_release_admission_and_leave_the_snapshot_dirty() {
+        for failure in ["file", "directory"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("spent-set.json");
+            let set = set_for_test(120, Duration::ZERO, Some(path.clone()));
+            set.flush_with(File::sync_all);
+            let previous = std::fs::read(&path).unwrap();
+            set.admit("11", share("1"), None);
+
+            let mut calls = Vec::new();
+            set.flush_with(|fd| {
+                assert!(
+                    set.inner.try_lock().is_ok(),
+                    "disk I/O held the admission lock"
+                );
+                let stage = if fd.metadata()?.is_dir() {
+                    "directory"
+                } else {
+                    "file"
+                };
+                calls.push(stage);
+                if stage == failure {
+                    return Err(io::Error::other("injected sync failure"));
+                }
+                fd.sync_all()
+            });
+
+            let installed = std::fs::read(&path).unwrap();
+            if failure == "file" {
+                assert_eq!(calls, ["file"]);
+                assert_eq!(installed, previous);
+                // The changed state must be retried even without a new admission.
+                set.flush_with(File::sync_all);
+                assert_ne!(std::fs::read(&path).unwrap(), previous);
+            } else {
+                assert_eq!(calls, ["file", "directory"]);
+                assert_ne!(installed, previous, "rename must precede directory sync");
+                // Expire the new entry. The desired state now matches the last successful
+                // flush, but the rename installed different bytes before the sync failed.
+                SpentSet::sweep(&mut set.inner.lock().unwrap(), u64::MAX);
+                set.flush_with(File::sync_all);
+                assert_eq!(std::fs::read(&path).unwrap(), previous);
+            }
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
     #[test]
     fn failed_snapshot_replacement_cleans_up_and_retries() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spent-set.json");
         let set = set_for_test(120, Duration::ZERO, Some(path.clone()));
         std::fs::create_dir(&path).unwrap();
-        set.flush();
+        set.flush_with(File::sync_all);
         assert!(path.is_dir());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 
         std::fs::remove_dir(&path).unwrap();
-        set.flush();
+        set.flush_with(File::sync_all);
         let snapshot: Snapshot = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(snapshot.version, 1);
         #[cfg(unix)]
@@ -444,7 +512,7 @@ mod tests {
             set.admit("11", share("1"), Some("a")),
             Admission::First
         ));
-        set.flush();
+        set.flush_with(File::sync_all);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("{\"version\":1,\"entries\":[{\"n\":\"11\",\"xs\":[\"1\"],\"first\":{\"x\":\"1\",\"y\":\"9\"},\"slashed\":false,\"at\":"));
         assert!(text.contains("\"envs\":[[\"11|1|a\","));

@@ -63,6 +63,13 @@ No contract source and no deployed bytecode changes.
   keyless endpoints, one 13 minute window with 3 Tor exits per endpoint. Through Tor one endpoint
   served everything a client reads.
 
+### Durable spent-state snapshots (#502)
+
+Both node runtimes sync the snapshot file before replacement and sync the parent directory
+afterward on Unix. The Rust node writes on a blocking worker and releases the admission lock
+before disk I/O. Operators can follow the [recovery procedure](docs/INCIDENT.md#recovering-an-unreadable-spent-snapshot)
+when the node rejects a snapshot at startup.
+
 ### Dependencies: GHSA-w7p6-25gg-jppr, GHSA-rx28-c24h-x234
 
 - `ws` override 8.23.1 -> 8.23.2, the override and its one lock entry only. Clears
@@ -84,9 +91,8 @@ No contract source and no deployed bytecode changes.
   repeats a snapshot field (for example a second `entries`), or holds an invalid live or slashed entry. Before, they logged a
   warning and started with an empty spent set. A missing file is still a first start. The error
   names the file.
-- Both runtimes sync a completed snapshot before replacing the previous file, then sync the
-  parent directory on Unix. The [recovery procedure](docs/INCIDENT.md#recovering-an-unreadable-spent-snapshot)
-  covers restoring service with an unreadable snapshot.
+- Recovery: keep the rejected snapshot file. Moving it aside or deleting it lets the node start,
+  but reopens every live member budget for up to two epochs; do that only if you accept it.
 - Tunnel and session proofs whose public signals are not canonical decimal strings (`01`,
   `0x..`, surrounding whitespace, JSON numbers) are refused with `invalid-proof` before pairing.
   Before, they reached admission. A client that sends those spellings must switch to canonical
