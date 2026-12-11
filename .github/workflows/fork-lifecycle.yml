@@ -99,13 +99,18 @@ jobs:
         run: |
           if [ -n "$MAINNET_FORK_RPC_URL" ]; then
             # The runner masks the secret as a whole. Its host and its path are not masked by
-            # that, and either can carry a key, so each is masked on its own. The script shows
-            # this endpoint as "source 0" and never by URL.
-            rest="${MAINNET_FORK_RPC_URL#*://}"
-            host="${rest%%/*}"
-            path="${rest#"$host"}"
-            echo "::add-mask::${host}"
-            if [ "${#path}" -gt 1 ]; then echo "::add-mask::${path#/}"; fi
+            # that, and either can carry a key, so each is masked on its own, for every entry
+            # of a comma-separated list. The script shows such an endpoint as "source N" and
+            # never by URL.
+            IFS=',' read -ra entries <<< "$MAINNET_FORK_RPC_URL"
+            for entry in "${entries[@]}"; do
+              entry="${entry//[[:space:]]/}"
+              rest="${entry#*://}"
+              host="${rest%%/*}"
+              path="${rest#"$host"}"
+              if [ -n "$host" ]; then echo "::add-mask::${host}"; fi
+              if [ "${#path}" -gt 1 ]; then echo "::add-mask::${path#/}"; fi
+            done
             echo "fork source: MAINNET_FORK_RPC_URL, then the public endpoints"
           else
             echo "fork source: the public endpoints (MAINNET_FORK_RPC_URL is not set for this run)"
