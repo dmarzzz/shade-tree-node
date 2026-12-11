@@ -309,8 +309,9 @@ ok(gasGate({ balanceWei: DEPLOY_GAS * GWEI * GAS_PRICE_HEADROOM, gasPriceWei: GW
 // All six creations. Measured on a chain id 1 Anvil, 2026-12-11 (what
 // deploy-contracts.anvil.selftest.mjs prints, locally and in CI): PoseidonT2 2,323,240 +
 // PoseidonT3 3,612,854 = 5,936,094 for the libraries, 3,733,497 for the four contracts,
-// 9,669,591 together. A mainnet fork measured up to 72 less for the four contracts that day; the
-// comment at DEPLOY_GAS says why. The old gate budgeted 5,000,000 for a deploy that needs that.
+// 9,669,591 together. docs/audit/gas-snapshot.json pins 12 less (3,733,485 and 9,669,579, from
+// another deployer) and a mainnet fork measured 72 less that day; the comment at DEPLOY_GAS says
+// why. The old gate budgeted 5,000,000 for a deploy that needs that.
 const MEASURED_LIBRARIES = 5_936_094n;
 const MEASURED_SIX = 9_669_591n;
 ok(DEPLOY_GAS < MEASURED_SIX, "the four-contract budget alone does not cover a chain that still needs its libraries");
