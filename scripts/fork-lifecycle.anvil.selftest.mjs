@@ -15,7 +15,7 @@
 //
 //   node scripts/fork-lifecycle.anvil.selftest.mjs      (needs anvil, forge and cast)
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -137,12 +137,40 @@ try {
 
   console.log("the fork driver against a stand-in for mainnet:");
   const forkDir = join(work, "run", "fork");
+  // The driver writes one file of its own, template.json in its work directory, and never
+  // through a name that is already there. Before each of the two runs below that name is made
+  // a link to a file elsewhere: a symbolic link, then a hard link. After each, the other file
+  // has the bytes and the inode it had, and template.json is a regular file of its own.
+  const templatePath = join(work, "run", "template.json");
+  mkdirSync(join(work, "run"));
+  const plant = (kind, make) => {
+    const victim = join(work, `somebody-elses-file-${kind}`);
+    writeFileSync(victim, "somebody else's file\n");
+    rmSync(templatePath, { force: true });
+    make(victim, templatePath);
+    return { victim, ino: statSync(victim).ino };
+  };
+  const kept = ({ victim, ino }) => readFileSync(victim, "utf8") === "somebody else's file\n" && statSync(victim).ino === ino && statSync(victim).nlink === 1;
+  const own = ({ ino }) => { const entry = lstatSync(templatePath); return entry.isFile() && entry.nlink === 1 && entry.ino !== ino && JSON.parse(readFileSync(templatePath, "utf8")).network === "mainnet"; };
+
+  // First a run whose command fails, into a work directory that holds nothing but the link.
+  const symbolic = plant("symbolic", symlinkSync);
+  const failing = await drive(["--work", join(work, "run"), "--", process.execPath, probePath, "7"]);
+  ok(failing.status === 1 && /FAIL: the command exited 7/.test(failing.out) && !/FORK SOURCE UNAVAILABLE/.test(failing.out), `a command that fails makes the run fail as a lifecycle failure, exit 1 (status ${failing.status})${failing.status === 1 ? "" : `\n${failing.out.split("\n").filter((line) => !/^\s*\[/.test(line)).slice(-30).join("\n")}`}`);
+  ok(/FAIL: the command exited 7/.test(failing.out) && kept(symbolic) && own(symbolic), "with template.json a symbolic link to a file elsewhere, that file is as it was and template.json is a regular file with this run's template");
+  const firstRun = { url: JSON.parse(readFileSync(join(forkDir, "probe.json"), "utf8")).env.url, inodes: ["deployment.json", "contracts-deploy.json", "libraries.json"].map((name) => statSync(join(forkDir, name)).ino) };
+
+  // Then the run the rest of this suite reads: a second run into the same work directory, which
+  // now holds the first run's files, with template.json a hard link to a file elsewhere.
+  const hard = plant("hard", linkSync);
   const run = await drive(["--work", join(work, "run"), "--", process.execPath, probePath]);
   ok(run.status === 0 && /the command exited 0 \(a command of the caller's: the five lifecycle steps were not checked\)/.test(run.out), `the driver ran the command on the kept fork and exits 0 (status ${run.status})${run.status === 0 ? "" : `\n${run.out.split("\n").filter((line) => !/^\s*\[/.test(line)).slice(-30).join("\n")}`}`);
   const pinned = /forking chain id 1 at finalized block (\d+) /.exec(run.out);
   ok(Boolean(pinned) && Number(pinned[1]) === Number(BigInt(finalized.number)) && Number(pinned[1]) < Number(BigInt(head)) && run.out.includes(finalized.hash), `the fork is taken at the source's finalized block (${Number(BigInt(finalized.number))}, as the source itself reports it), read once at the start`);
   const probe = existsSync(join(forkDir, "probe.json")) ? JSON.parse(readFileSync(join(forkDir, "probe.json"), "utf8")) : {};
   const record = existsSync(join(forkDir, "deployment.json")) ? JSON.parse(readFileSync(join(forkDir, "deployment.json"), "utf8")) : null;
+  ok(run.status === 0 && kept(hard) && own(hard), "with template.json a hard link to a file elsewhere, that file is as it was and template.json is a regular file with this run's template");
+  ok(run.status === 0 && probe.env?.url !== firstRun.url && record?.admission?.roots?.staked?.rpcUrl === probe.env?.url && ["deployment.json", "contracts-deploy.json", "libraries.json"].every((name, index) => { const entry = lstatSync(join(forkDir, name)); return entry.isFile() && entry.nlink === 1 && entry.ino !== firstRun.inodes[index]; }), "a second run into the same --work succeeds and leaves new files where the first run's were");
   ok(probe.network === "mainnet-fork" && probe.status === "live" && probe.chainId === 1 && probe.reported === "0x1" && probe.env?.chain === "1", "the record is mainnet-fork, live, on chain id 1, and the fork reports chain id 1");
   ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(probe.rpcUrl || "") && JSON.stringify(probe.rpcUrls) === JSON.stringify([probe.rpcUrl]) && probe.rpcUrl === probe.env?.url && !source.url.startsWith(probe.rpcUrl) && probe.rpcUrl !== chain, "its only endpoint is the fork deploy-contracts started on loopback, not the source and not the driver's own fork");
   ok(probe.setCode > 2 && probe.sent === "0x1", "the set has code on the fork and a transaction sent by the command landed there");
@@ -164,9 +192,6 @@ try {
   for (const name of ["deployment.json", "contracts-deploy.json", "libraries.json", "probe.json"]) ok(existsSync(join(forkDir, name)), `${name} is in the caller's directory`);
   ok(record?.note?.includes("is not a network") && record?.security?.scope === "disposable-research", "the record says it is a fork and not a network");
 
-  const failing = await drive(["--", process.execPath, probePath, "7"]);
-  ok(failing.status === 1 && /FAIL: the command exited 7/.test(failing.out) && !/FORK SOURCE UNAVAILABLE/.test(failing.out), `a command that fails makes the run fail as a lifecycle failure, exit 1 (status ${failing.status})`);
-  ok(![...source.methods.keys()].some((method) => classifyMethod(method) !== "read") && (await rpc(chain, "eth_blockNumber")) === head, "again the source was only read from");
 
   // A signal to the driver while the command runs: the command, the fork deploy-contracts
   // keeps up for it and the driver's own Anvil all end with it.

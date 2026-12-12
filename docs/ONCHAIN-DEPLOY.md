@@ -359,8 +359,12 @@ anything about what mainnet will have.
 `network/mainnet-fork`. The rule is applied to the path as written and to the path as the file
 system resolves it, so a symbolic link is judged by where it leads (the directory itself, one
 of its parents, or a link that leads back into the checkout), and it is applied again after the
-directory is made, right before the three files are written; a file name that is itself a link
-is refused. Its only RPC endpoint is `http://127.0.0.1:<port>`, which the fleet
+directory is made, right before the three files are written. No file of a fork run is written
+through a name that is already there: each of the three, and the `template.json` the driver puts
+in its work directory, goes to a new temp file in that directory and is renamed over its name.
+A file from an earlier run, a symbolic link or a hard link at that name is replaced, and what it
+pointed at is left as it was. So a `--work` or `--fork-out` directory can be used again, and a
+link left in one cannot turn a fork's record into a write somewhere else. Its only RPC endpoint is `http://127.0.0.1:<port>`, which the fleet
 preflight refuses in a record (`rpcUrl` must be credential-free https). `--fork-out` goes with
 `--fork` only: combined with `--broadcast` or `--from-broadcast` it is a usage error, so it is no
 way around the production gate or the launch approval.

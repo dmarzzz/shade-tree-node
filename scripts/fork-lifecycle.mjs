@@ -47,14 +47,14 @@
 // failure; SHADENET_REQUIRE_FOUNDRY=1 does the same for a missing anvil, forge or cast.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { pubkeyToOnion } from "../packages/node/lib/directory.mjs";
-import { forkOutProblem } from "./deploy-contracts.mjs";
+import { forkOutProblem, writeFileAtomic } from "./deploy-contracts.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 export const MAINNET_CHAIN_ID = 1;
@@ -407,7 +407,13 @@ async function main() {
 
     const templatePath = join(work, "template.json");
     const verificationKeySha256 = createHash("sha256").update(readFileSync(join(ROOT, "circuits/rln/verification_key.json"))).digest("hex");
-    writeFileSync(templatePath, JSON.stringify(forkTemplate({ gatewayRegistry: receipt.contractAddress, elder: standInElder(), verificationKeySha256, created: new Date().toISOString().slice(0, 10) }), null, 2) + "\n");
+    // The directory is looked at once more, and the template is not written through a name
+    // that is already there: a temp file renamed over it (deploy-contracts.mjs writeFileAtomic),
+    // so a link left at that name in a reused or shared work directory is replaced, and what
+    // it pointed at is left as it was.
+    const movedSince = workProblem(work);
+    if (movedSince) throw new Error(movedSince);
+    writeFileAtomic(templatePath, JSON.stringify(forkTemplate({ gatewayRegistry: receipt.contractAddress, elder: standInElder(), verificationKeySha256, created: new Date().toISOString().slice(0, 10) }), null, 2) + "\n");
 
     const custom = opts.command !== null;
     const command = opts.command ?? ["bash", join(ROOT, "crates/shadenet-rln/interop/member-lifecycle-run.sh"), "--record", join(forkOut, "deployment.json"), "--expect-chain", String(MAINNET_CHAIN_ID)];

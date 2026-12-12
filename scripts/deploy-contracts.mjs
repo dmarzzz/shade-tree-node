@@ -533,20 +533,6 @@ export function forkOutProblem(dir, { networkRoot, manifestPath, option = "--for
   return null;
 }
 
-// The last look before the fork's files are written: the directory exists by now, so the rule
-// above is asked again of what it has become, and no file about to be written may already be
-// there as a symbolic link (a write would follow it to wherever it points).
-export function forkWriteProblem(dir, files, places) {
-  const misplaced = forkOutProblem(dir, places);
-  if (misplaced) return misplaced;
-  for (const file of files) {
-    let link = false;
-    try { link = lstatSync(file).isSymbolicLink(); } catch { /* not there yet: the usual case */ }
-    if (link) return `${file} is a symbolic link; a fork's files are not written through one`;
-  }
-  return null;
-}
-
 // ---- the environment of the command a fork is kept up for -----------------------------------
 
 // What the command gets from this process's environment, and nothing else: where programs and
@@ -837,8 +823,11 @@ export async function adoptLibraryCheckpoint(checkpoint, { call, manifest, creat
   return { adopted, problems, outstanding };
 }
 
-// Every file the library stage writes (the checkpoint, the audit file, the manifest) goes through
-// this writer, so what is on disk is always a whole file. The text goes to a temp file beside the
+// Every file the library stage writes (the checkpoint, the audit file, the manifest) and every
+// file of a fork run (the three in --fork-out, and the template scripts/fork-lifecycle.mjs
+// writes into its work directory) goes through this writer, so what is on disk is always a whole
+// file and nothing is ever written through a name that already exists: the rename replaces the
+// directory entry, and what a symbolic link or a hard link at that name pointed at is untouched. The text goes to a temp file beside the
 // target, created exclusively (a stale temp is never reused) with the mode asked for; every byte
 // is written (a short write is continued from where it stopped), the file is fsynced and closed,
 // and it is renamed over the target. Any error before the rename removes the temp file and is
@@ -1409,15 +1398,19 @@ async function main() {
       const librariesPath = join(opts.forkOut, "libraries.json");
       // Asked again here, minutes after the first time and right before the writes: once before
       // the directory is made (nothing is created through a link that appeared meanwhile) and
-      // once after, of the directory and of each file about to be written.
+      // once after, of the directory as it now is.
       const before = forkOutProblem(opts.forkOut, opts);
       if (before) fail(before);
       mkdirSync(opts.forkOut, { recursive: true });
-      const moved = forkWriteProblem(opts.forkOut, [recordPath, auditPath, librariesPath], opts);
+      const moved = forkOutProblem(opts.forkOut, opts);
       if (moved) fail(moved);
-      writeFileSync(recordPath, JSON.stringify(forkRecord, null, 2) + "\n");
-      writeFileSync(auditPath, JSON.stringify({ ...audit, network: forkRecord.network, fork: { rpcUrl: url } }, null, 2) + "\n");
-      writeFileSync(librariesPath, JSON.stringify({ chainId, libraries: pinnedLibraries, note: "the Poseidon libraries the fork's contracts are linked against; the bytecode manifest was not changed" }, null, 2) + "\n");
+      // No file is written through a name that is already there. Each goes to a new temp file
+      // in this directory, opened exclusively, and is renamed over its name: the rename
+      // replaces the directory entry, so a file from an earlier run, a symbolic link or a hard
+      // link at that name is replaced and whatever it pointed at is left as it was.
+      writeFileAtomic(recordPath, JSON.stringify(forkRecord, null, 2) + "\n");
+      writeFileAtomic(auditPath, JSON.stringify({ ...audit, network: forkRecord.network, fork: { rpcUrl: url } }, null, 2) + "\n");
+      writeFileAtomic(librariesPath, JSON.stringify({ chainId, libraries: pinnedLibraries, note: "the Poseidon libraries the fork's contracts are linked against; the bytecode manifest was not changed" }, null, 2) + "\n");
       console.log(`  wrote the ${forkRecord.network} record, contracts-deploy.json and libraries.json into ${opts.forkOut}`);
       console.log(`deploy-contracts: the fork stays up at ${url} (chain ${chainId}) for: ${opts.forkCommand.join(" ")}`);
       // Not spawnSync: this process must stay able to take a signal while the command runs,

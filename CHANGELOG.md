@@ -28,8 +28,11 @@ No contract source and no deployed bytecode changes. Nothing is sent to mainnet 
   in or around `network/`, `deploy/` or the bytecode manifest, and the fork must be the loopback
   Anvil the script started. Neither gate changed, and there is no `network/mainnet-fork/`. The
   directory is judged as the file system resolves it, so a symbolic link into one of those places
-  is refused, and it is looked at again right before the files are written. SIGINT and SIGTERM
-  stop the fork and the command, in `deploy-contracts.mjs` and in the driver.
+  is refused, and it is looked at again right before the files are written. The three files, and
+  the driver's `template.json`, are written to a temp file and renamed over their names, so a
+  symbolic link or a hard link already at one of those names is replaced and the file it pointed
+  at is not written to. SIGINT and SIGTERM stop the fork and the command, in
+  `deploy-contracts.mjs` and in the driver.
 - The command of `--fork-out` does not inherit the caller's environment. It gets `PATH`, `HOME`,
   the temp directory, the locale, the Rust and Node toolchains' own variables, the four
   `SHADENET_FORK_*` names, and `SHADE_TREE_RPC_URL` and `SHADENET_RPC_URL` set to the fork. An

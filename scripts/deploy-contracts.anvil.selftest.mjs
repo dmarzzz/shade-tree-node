@@ -82,7 +82,7 @@
 //   node scripts/deploy-contracts.anvil.selftest.mjs
 
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -724,10 +724,37 @@ async function main() {
       const stillUp = await rpc(forkUrl, "eth_chainId").then(() => true, () => false);
       ok(!stillUp, "the fork was stopped when the command ended");
 
-      // The command's exit code is the run's.
-      rmSync(forkOut, { recursive: true, force: true });
+      // The three files are never written through a name that is already there. Before each
+      // of the next two runs the three names are made links to files elsewhere (the network's
+      // own record among them): symbolic links first, hard links later. What must hold after:
+      // each of those files has the bytes and the inode it had, and each name in --fork-out
+      // is a regular file of its own that holds this run's record, audit file or libraries.
+      const FORK_FILES = ["deployment.json", "contracts-deploy.json", "libraries.json"];
+      const elsewhere = join(work, "elsewhere");
+      mkdirSync(elsewhere);
+      const plant = (kind, make) => FORK_FILES.map((name, index) => {
+        const victim = index === 0 ? join(networkRoot, "mainnet", "deployment.json") : join(elsewhere, `${kind}-${name}`);
+        if (index !== 0) writeFileSync(victim, `somebody else's ${name}\n`);
+        rmSync(join(forkOut, name), { force: true });
+        make(victim, join(forkOut, name));
+        return { name, victim, bytes: readFileSync(victim, "utf8"), ino: statSync(victim).ino };
+      });
+      const untouched = (victims) => victims.filter(({ victim, bytes, ino }) => readFileSync(victim, "utf8") !== bytes || statSync(victim).ino !== ino || statSync(victim).nlink !== 1).map(({ name }) => name);
+      const fresh = (victims) => {
+        const url = JSON.parse(readFileSync(join(forkOut, "probe.json"), "utf8")).url;
+        const own = FORK_FILES.every((name) => { const entry = lstatSync(join(forkOut, name)); return entry.isFile() && entry.nlink === 1 && !victims.some(({ ino }) => ino === entry.ino); });
+        const read = (name) => JSON.parse(readFileSync(join(forkOut, name), "utf8"));
+        return own && read("deployment.json").network === "mainnet-fork" && read("deployment.json").admission.roots.staked.rpcUrl === url && read("contracts-deploy.json").fork?.rpcUrl === url && read("libraries.json").chainId === 1 && !readdirSync(forkOut).some((file) => file.endsWith(".tmp"));
+      };
+
+      // The command's exit code is the run's. This is also a second run into the directory the
+      // run above left its files in, with the three names now symbolic links.
+      const firstRunUrl = JSON.parse(readFileSync(join(forkOut, "probe.json"), "utf8")).url;
+      const symbolic = plant("symbolic", symlinkSync);
+      rmSync(join(forkOut, "probe.json"));
       const failing = await deployAsync([...forkArgs, "--fork-out", forkOut, "--", process.execPath, probePath, "7"]);
       ok(failing.status === 7 && /the command ended \(exit 7\); stopping the fork/.test(failing.out) && existsSync(join(forkOut, "probe.json")), `a command that exits 7 makes the run exit 7 (status ${failing.status})${failing.status === 7 ? "" : `\n${failing.out}`}`);
+      ok(failing.status === 7 && untouched(symbolic).length === 0 && fresh(symbolic) && JSON.parse(readFileSync(join(forkOut, "probe.json"), "utf8")).url !== firstRunUrl, `with the three names symbolic links to files elsewhere, those files are as they were and each name is a regular file with this run's content${untouched(symbolic).length ? ` (written through: ${untouched(symbolic).join(", ")})` : ""}`);
       ok(![...source.methods.keys()].some((method) => /^eth_send/.test(method)) && (await block()) === sourceHead && tree(networkRoot) === networkTree, "again nothing was sent to the source and nothing was written under the network directory");
 
       // A link put in the directory's place while the run is under way: the directory is
@@ -745,15 +772,18 @@ async function main() {
       ok(linked && swapped.status === 1 && /is inside the network directory[\s\S]*a fork writes nothing there/.test(swapped.out) && !/the fork stays up/.test(swapped.out) && tree(networkRoot) === networkTree, `a link to the network's directory put in --fork-out's place during the run is caught before the writes; nothing was written through it (status ${swapped.status})${swapped.status === 1 ? "" : `\n${swapped.out.split("\n").slice(-12).join("\n")}`}`);
       unlinkSync(forkOut);
 
-      // A directory of its own in which one of the three file names is already a link to the
-      // network's own record. The directory passes every look at it; the last look, at the
-      // file names, is the only thing between the fork's record and the network's.
-      const networkRecord = join(networkRoot, "mainnet", "deployment.json");
-      const networkRecordBytes = readFileSync(networkRecord, "utf8");
+      // A third run into the same directory, with the three names now hard links to files
+      // elsewhere. A hard link is not a link to look at: only the way the file is written
+      // (a new file renamed over the name) keeps the other file out of it.
       mkdirSync(forkOut);
-      symlinkSync(networkRecord, join(forkOut, "deployment.json"));
+      const hard = plant("hard", linkSync);
       const through = await deployAsync([...forkArgs, "--fork-out", forkOut, "--", process.execPath, probePath]);
-      ok(through.status === 1 && /deployment\.json is a symbolic link; a fork's files are not written through one/.test(through.out) && !/the fork stays up/.test(through.out) && tree(networkRoot) === networkTree && readFileSync(networkRecord, "utf8") === networkRecordBytes && readdirSync(forkOut).join() === "deployment.json", `a record file name that is a link to the network's record is refused right before the writes: the network's record is byte for byte the same and none of the three files is written (status ${through.status})${through.status === 1 ? "" : `\n${through.out.split("\n").slice(-12).join("\n")}`}`);
+      ok(through.status === 0 && untouched(hard).length === 0 && fresh(hard) && tree(networkRoot) === networkTree, `with the three names hard links to files elsewhere, the run succeeds, those files are as they were and each name is a regular file with this run's content (status ${through.status})${untouched(hard).length ? ` (written through: ${untouched(hard).join(", ")})` : ""}${through.status === 0 ? "" : `\n${through.out.split("\n").slice(-12).join("\n")}`}`);
+      // And once more as it is: a run into a directory that holds an earlier run's files.
+      const earlier = FORK_FILES.map((name) => statSync(join(forkOut, name)).ino);
+      const earlierUrl = JSON.parse(readFileSync(join(forkOut, "probe.json"), "utf8")).url;
+      const again = await deployAsync([...forkArgs, "--fork-out", forkOut, "--", process.execPath, probePath]);
+      ok(again.status === 0 && fresh([]) && JSON.parse(readFileSync(join(forkOut, "probe.json"), "utf8")).url !== earlierUrl && FORK_FILES.every((name, index) => statSync(join(forkOut, name)).ino !== earlier[index]), `a run into a directory that holds an earlier run's files succeeds and leaves new files there (status ${again.status})`);
       rmSync(forkOut, { recursive: true, force: true });
 
       // A signal while the command runs: the fork and the command both end with this process.

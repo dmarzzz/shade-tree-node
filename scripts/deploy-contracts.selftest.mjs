@@ -9,7 +9,7 @@
 //   node scripts/deploy-contracts.selftest.mjs
 
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -20,7 +20,7 @@ import {
   deployedFromBroadcast, draftRecordErrors, expectedChainId, gasGate, gatewayRegistryProblem, launchApprovalProblem, launchGate, CHECKPOINT_MODE, checkpointModeProblem, libraryCheckpointProblems, outstandingCreation, recordThenSubmit, writeFileAtomic,
   libraryDeployGas, parseArgs, productionGate, recordEndpointName, recordEndpointProblems, recordEndpointReadBack, recordRpcUrlsFor, registryAnswerProblem,
   sourcifyVerifyUrl, stakedRoot, templateProblems, validateEconomics,
-  FORK_ENV_KEPT, FORK_SUFFIX, forkCommandEnv, forkEnvProblem, forkOutProblem, forkRecordOf, forkRecordShapeErrors, forkWriteProblem, isLoopbackUrl, recordShapeErrors, resolvedPath,
+  FORK_ENV_KEPT, FORK_SUFFIX, forkCommandEnv, forkEnvProblem, forkOutProblem, forkRecordOf, forkRecordShapeErrors, isLoopbackUrl, recordShapeErrors, resolvedPath,
 } from "./deploy-contracts.mjs";
 import { validateDeploymentRecord as preflightRecord } from "../deploy/v4/preflight.mjs";
 
@@ -727,14 +727,38 @@ console.log("a fork kept up for a command (--fork-out):");
         ok(r.status === 1 && /a fork writes nothing there/.test(r.stderr) && repoNetwork() === before && !existsSync(join(ROOT, "network/mainnet-fork")) && !existsSync(join(ROOT, "network/mainnet/fork")), `the command refuses --fork-out ${dir.slice(tmp.length + 1)} and nothing appears under network/ or deploy/`);
       }
 
-      // The last look before the writes: the directory again, and each file's own name.
-      const files = ["deployment.json", "contracts-deploy.json", "libraries.json"].map((name) => join(tmp, "plain", name));
-      ok(forkWriteProblem(join(tmp, "plain"), files, own) === null, "a plain directory with none of the three files in it may be written");
-      writeFileSync(files[1], "{}\n");
-      ok(forkWriteProblem(join(tmp, "plain"), files, own) === null, "a file left there by an earlier run is overwritten");
-      symlinkSync(join(tmp, "network/mainnet/deployment.json"), files[0]);
-      ok(/deployment\.json is a symbolic link/.test(forkWriteProblem(join(tmp, "plain"), files, own) || ""), "a file name that is a symbolic link is refused: the write would land where it points");
-      ok(/is inside the network directory/.test(forkWriteProblem(join(tmp, "links/to-network"), [], own) || ""), "and a directory that has become a link into the network directory is refused at that point too");
+      // How a fork run's four files are written: never through a name that is already there.
+      // For each of them, the name is first a symbolic link and then a hard link to a file
+      // elsewhere. After the write that other file has the bytes and the inode it had, and
+      // the name is a regular file of its own with the new text.
+      mkdirSync(join(tmp, "elsewhere"));
+      for (const name of ["deployment.json", "contracts-deploy.json", "libraries.json", "template.json"]) {
+        const out = join(tmp, "plain", name);
+        for (const [kind, plant] of [["a symbolic link", symlinkSync], ["a hard link", linkSync]]) {
+          const victim = join(tmp, "elsewhere", `${name}.${kind.split(" ")[1]}`);
+          writeFileSync(victim, "somebody else's file\n");
+          const was = statSync(victim);
+          rmSync(out, { force: true });
+          plant(victim, out);
+          const text = JSON.stringify({ written: name, over: kind }) + "\n";
+          writeFileAtomic(out, text);
+          const is = statSync(victim);
+          const made = lstatSync(out);
+          ok(readFileSync(victim, "utf8") === "somebody else's file\n" && is.ino === was.ino && is.nlink === 1 && is.mtimeMs === was.mtimeMs
+            && made.isFile() && made.nlink === 1 && made.ino !== was.ino && readFileSync(out, "utf8") === text
+            && readdirSync(join(tmp, "plain")).every((file) => !file.endsWith(".tmp")),
+            `${name} written over ${kind} to a file elsewhere: that file keeps its bytes and its inode, and ${name} is a regular file of its own with the new text`);
+        }
+        // A second write into the same directory (a reused --work or --fork-out) replaces the first.
+        writeFileAtomic(out, "again\n");
+        ok(readFileSync(out, "utf8") === "again\n" && lstatSync(out).nlink === 1, `${name} is written again over the file an earlier run left`);
+      }
+      // The temp name itself, planted as a link: the exclusive open refuses it and nothing is written.
+      const planted = join(tmp, "elsewhere", "behind-the-temp-name");
+      writeFileSync(planted, "untouched\n");
+      symlinkSync(planted, `${join(tmp, "plain", "deployment.json")}.${process.pid}.tmp`);
+      ok(/EEXIST/.test(message(() => writeFileAtomic(join(tmp, "plain", "deployment.json"), "x\n"))) && readFileSync(planted, "utf8") === "untouched\n" && readFileSync(join(tmp, "plain", "deployment.json"), "utf8") === "again\n", "a link planted at the temp file's own name is not followed: the write fails and both files are as they were");
+      ok(/is inside the network directory/.test(forkOutProblem(join(tmp, "links/to-network"), own) || ""), "and a directory that has become a link into the network directory is refused when it is looked at again");
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -791,14 +815,14 @@ console.log("a fork kept up for a command (--fork-out):");
   const at = (needle) => mainText.indexOf(needle);
   ok(at("if ((opts.broadcast || opts.fromBroadcast) && isRealValueChain(chainId)) {") > 0 && !/forkOut[^\n]*launch|launch[^\n]*forkOut|forkOut[^\n]*productionGate/.test(SOURCE) && at("const gate = productionGate(opts, econ, lock, chainId);") < at("forkOutProblem(opts.forkOut, opts)"), "the launch approval and the production gate read nothing of the fork-out flags: they are asked as before, first");
   const forkBranch = mainText.slice(at("    if (fork) {\n      console.log(\"  fork rehearsal: running the staking smoke"), at("    mkdirSync(netDir, { recursive: true });"));
-  const writes = forkBranch.match(/writeFileSync\((recordPath|auditPath|librariesPath),/g) || [];
+  const writes = forkBranch.match(/\n      writeFileAtomic\((recordPath|auditPath|librariesPath), JSON\.stringify\(/g) || [];
   ok(forkBranch.includes('const auditPath = join(opts.forkOut, "contracts-deploy.json");') && forkBranch.includes('const librariesPath = join(opts.forkOut, "libraries.json");') && forkBranch.includes("if (!opts.forkOut) return;") && writes.length === 3 && (forkBranch.match(/writeFileSync\(|renameSync\(|writeFileAtomic\(/g) || []).length === 3 && forkBranch.includes('const recordPath = join(opts.forkOut, "deployment.json");') && !/netDir|manifestPath/.test(forkBranch.replace("nothing written under network/", "")), "a fork run writes three files, all into --fork-out, and the fork branch names neither the network directory nor the manifest");
   ok(/process\.exitCode = command\.status \?\? 1;\n      return;\n    \}\s*$/.test(forkBranch), "the fork branch always returns before the code that writes a network's record, and the command's exit code is the run's");
   ok(at("if (!isLoopbackUrl(url)) fail(") > at("const fork = opts.fork ? await startFork(rpcUrls[0]) : null;") && at("if (!isLoopbackUrl(url)) fail(") < at('spawnSync("forge", ["script"') && /spawn\("anvil", \["--fork-url", forkUrl, [^\n]*"--host", "127\.0\.0\.1", "--port", String\(port\)/.test(SOURCE) && /const url = `http:\/\/127\.0\.0\.1:\$\{port\}`;\n  const anvil = spawn\("anvil"/.test(SOURCE), "the fork is an Anvil this script starts on 127.0.0.1, and a --fork-out run checks that before forge is given its URL");
   const spawned = forkBranch.slice(forkBranch.indexOf("const child = spawn(opts.forkCommand[0]"));
   ok(/env: forkCommandEnv\(process\.env, \{ passed: opts\.forkEnv, dir: opts\.forkOut, recordPath, url, chainId \}\),/.test(spawned) && !/\.\.\.process\.env/.test(forkBranch.slice(forkBranch.indexOf("if (!opts.forkOut) return;"))) && at("const child = spawn(opts.forkCommand[0]") > at('if (smoke.status !== 0) fail("staking smoke failed on the fork");'), "the command runs after the smoke with a built environment: this process's own is not spread into it");
-  const lastLook = forkBranch.indexOf("const moved = forkWriteProblem(opts.forkOut, [recordPath, auditPath, librariesPath], opts);");
-  ok(forkBranch.indexOf("const before = forkOutProblem(opts.forkOut, opts);") > 0 && forkBranch.indexOf("const before = forkOutProblem(opts.forkOut, opts);") < forkBranch.indexOf("mkdirSync(opts.forkOut, { recursive: true });") && forkBranch.indexOf("mkdirSync(opts.forkOut, { recursive: true });") < lastLook && lastLook < forkBranch.indexOf("writeFileSync(recordPath") && forkBranch.includes("if (moved) fail(moved);") && forkBranch.includes("if (before) fail(before);"), "the directory is asked about again before it is made and once more, with the three file names, right before the writes");
+  const lastLook = forkBranch.indexOf("const moved = forkOutProblem(opts.forkOut, opts);");
+  ok(forkBranch.indexOf("const before = forkOutProblem(opts.forkOut, opts);") > 0 && forkBranch.indexOf("const before = forkOutProblem(opts.forkOut, opts);") < forkBranch.indexOf("mkdirSync(opts.forkOut, { recursive: true });") && forkBranch.indexOf("mkdirSync(opts.forkOut, { recursive: true });") < lastLook && lastLook < forkBranch.indexOf("writeFileAtomic(recordPath") && !/writeFileSync\(/.test(forkBranch) && forkBranch.includes("if (moved) fail(moved);") && forkBranch.includes("if (before) fail(before);"), "the directory is asked about again before it is made and once more right before the writes, and none of the three is written in place");
   ok(/process\.on\("SIGINT", onSignal\);\n  process\.on\("SIGTERM", onSignal\);/.test(SOURCE) && /const onSignal = \(signal\) => \{ fork\.child\?\.kill\(signal\); fork\.stop\(\); process\.exit\(/.test(SOURCE) && /fork\.child = child;/.test(forkBranch) && !/spawnSync\(opts\.forkCommand/.test(SOURCE), "while a fork is up SIGINT and SIGTERM stop it and the command, and the command is not run with spawnSync (which would hold the signal back)");
   ok(!existsSync(join(ROOT, "network/mainnet-fork")), "no network/mainnet-fork directory is committed: the name exists only in a fork's own directory");
 }
