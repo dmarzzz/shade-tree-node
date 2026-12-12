@@ -27,6 +27,10 @@ pub(crate) struct Knob {
     pub(crate) default: Option<&'static str>,
 }
 
+/// The largest `egress_jitter_ms` the node accepts (ten minutes). A knob above it is refused;
+/// an explicit `SHADE_TREE_EGRESS_JITTER_MS` above it is read as this.
+pub(crate) const MAX_EGRESS_JITTER_MS: u64 = 600_000;
+
 pub(crate) const KNOBS: &[Knob] = &[
     Knob { key: "record", env: "SHADENET_RECORD", what: "deployment record: https URL or file path (required)", default: None },
     Knob { key: "state", env: "SHADENET_STATE", what: "state directory: onion identity, Tor state, spent set, logs", default: Some("") },
@@ -414,9 +418,13 @@ pub(crate) fn resolve(
         ));
     }
     let egress_jitter = get("egress_jitter_ms");
-    if !egress_jitter.is_empty() && egress_jitter.parse::<u64>().map_or(true, |ms| ms > 600_000) {
+    if !egress_jitter.is_empty()
+        && egress_jitter
+            .parse::<u64>()
+            .map_or(true, |ms| ms > MAX_EGRESS_JITTER_MS)
+    {
         errors.push(format!(
-            "egress_jitter_ms: milliseconds 0..600000, 0 = off (got {egress_jitter})"
+            "egress_jitter_ms: milliseconds 0..{MAX_EGRESS_JITTER_MS}, 0 = off (got {egress_jitter})"
         ));
     }
     let canary = get("canary");

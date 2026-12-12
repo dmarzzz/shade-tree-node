@@ -80,6 +80,19 @@ No contract source and no deployed bytecode changes. Nothing is sent to mainnet 
   finalizes a new block), and any decision about mainnet: the economics are the placeholder's,
   the Elder in the fork's record is a stand-in and the GatewayRegistry is one made on the fork.
 
+### A random wait before each tunnel's first response bytes, off by default (#520)
+
+- `SHADENET_EGRESS_JITTER_MS` / `egress_jitter_ms` (`SHADE_TREE_EGRESS_JITTER_MS`) on the Rust
+  node: when set to N, each tunnel draws one wait between 0 and N ms from OS randomness and holds
+  its first response bytes for that long. Proof tunnels and session-book tunnels both wait, on top
+  of any session shaping or bandwidth-cap delay. The draw stays one second under the tunnel idle
+  timeout and the idle clock restarts when the wait begins, so a wait does not close the tunnel it
+  delays. A knob above 600000 is refused, and the variable is read as 600000 when larger.
+- The wait blurs the time between a request and the start of its answer. The timing of the rest of
+  the response passes through as the destination sent it, so a watermarked response still reaches
+  the client's side as one; the shaped return path of `docs/design/RESPONSE-TIMING-AND-COVER.md`
+  is not built. The client is not told that a node waits.
+
 ### Contract assurance prep for the mainnet review: Slither, behaviour pins, gas snapshot, audit scope (#478 MN3)
 
 No contract source and no deployed bytecode changes.

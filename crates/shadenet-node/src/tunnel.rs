@@ -256,34 +256,45 @@ impl Activity {
     }
 }
 
-/// Relay until a side ends, the idle timer fires, or the allowance runs out. `early` is the
-/// client data that arrived with the envelope and goes to the destination first.
-#[allow(clippy::too_many_arguments)]
-/// One random wait drawn per tunnel from `0..max`, the node's cover for the
-/// destination's own response timing. `max` is the operator's
-/// `SHADENET_EGRESS_JITTER_MS`; the wait never exceeds the idle timeout so a
-/// quiet draw cannot close the tunnel it delays.
-pub(crate) fn draw_response_jitter(max: Option<Duration>, idle_timeout: Option<Duration>) -> Duration {
-    let max = match max {
-        Some(max) if !max.is_zero() => max,
-        _ => return Duration::ZERO,
+/// One random wait per tunnel, drawn uniformly from zero up to `max` (the operator's
+/// `SHADENET_EGRESS_JITTER_MS`) and held before the tunnel's first response bytes return to the
+/// client. It moves the time to the first byte and nothing after it.
+///
+/// The bound is kept one second under the idle timeout, and the pump counts the start of the
+/// wait as activity, so a wait cannot idle out the tunnel it delays. An idle timeout of a second
+/// or less leaves no room and the tunnel gets no wait.
+pub(crate) fn draw_response_jitter(
+    max: Option<Duration>,
+    idle_timeout: Option<Duration>,
+) -> Duration {
+    let Some(max) = max.filter(|max| !max.is_zero()) else {
+        return Duration::ZERO;
+    };
+    let bound = match idle_timeout {
+        Some(limit) => match limit.checked_sub(Duration::from_secs(1)) {
+            Some(room) if !room.is_zero() => max.min(room),
+            _ => return Duration::ZERO,
+        },
+        None => max,
     };
     let mut bytes = [0_u8; 8];
     if getrandom::fill(&mut bytes).is_err() {
+        tracing::warn!("egress response jitter: OS randomness failed, this tunnel gets no wait");
         return Duration::ZERO;
     }
-    let max_ms = u64::try_from(max.as_millis()).unwrap_or(u64::MAX).max(1);
-    let draw = u64::from_le_bytes(bytes) % (max_ms + 1);
-    let drawn = Duration::from_millis(draw);
-    match idle_timeout {
-        // Keep a full idle window after the wait: clamp to the timeout minus
-        // one second when that leaves room, else skip the wait entirely.
-        Some(limit) if limit > Duration::from_secs(1) => drawn.min(limit - Duration::from_secs(1)),
-        Some(_) => Duration::ZERO,
-        None => drawn,
-    }
+    let random = u64::from_le_bytes(bytes);
+    let bound_ms = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX);
+    // `bound_ms + 1` outcomes; when that does not fit a u64, every u64 is already in range.
+    let draw = bound_ms
+        .checked_add(1)
+        .map_or(random, |outcomes| random % outcomes);
+    Duration::from_millis(draw)
 }
 
+/// Relay until a side ends, the idle timer fires, or the allowance runs out. `early` is the
+/// client data that arrived with the envelope and goes to the destination first. `pre_response`
+/// is the wait from [`draw_response_jitter`], held before the first bytes back to the client.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn relay(
     client: TcpStream,
     upstream: TcpStream,
@@ -386,12 +397,19 @@ async fn pump(
         if !pending.is_empty() {
             let (allowed, exhausted) = budget.take(&key, pending.len());
             if allowed > 0 {
-                let mut delay = std::mem::take(&mut pre_response);
+                let mut delay = Duration::ZERO;
                 if let Some(shaping) = &shaping {
                     delay = shaping.delay(direction, allowed);
                 }
                 if let Some(cap) = &cap {
                     delay = delay.max(cap.delay(allowed));
+                }
+                // The first-response wait goes on top of any shaping or cap delay, once. The
+                // response has arrived, so the idle clock restarts where the wait begins.
+                let wait = std::mem::take(&mut pre_response);
+                if !wait.is_zero() {
+                    delay = delay.saturating_add(wait);
+                    activity.touch();
                 }
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
@@ -474,27 +492,56 @@ mod tests {
         }
         // Zero (unset) and the clamps are exact.
         assert_eq!(draw_response_jitter(None, None), Duration::ZERO);
-        assert_eq!(draw_response_jitter(Some(Duration::ZERO), None), Duration::ZERO);
+        assert_eq!(
+            draw_response_jitter(Some(Duration::ZERO), None),
+            Duration::ZERO
+        );
         for _ in 0..64 {
-            let drawn =
-                draw_response_jitter(Some(Duration::from_millis(50)), Some(Duration::from_secs(1)));
+            let drawn = draw_response_jitter(
+                Some(Duration::from_millis(50)),
+                Some(Duration::from_secs(1)),
+            );
             assert!(drawn <= Duration::from_millis(50), "drawn {drawn:?}");
         }
         // With a roomy idle timeout the bound is the operator's max; with a tight
         // one every draw stays one second under it.
         for _ in 0..64 {
-            let drawn =
-                draw_response_jitter(Some(Duration::from_secs(90)), Some(Duration::from_secs(300)));
+            let drawn = draw_response_jitter(
+                Some(Duration::from_secs(90)),
+                Some(Duration::from_secs(300)),
+            );
             assert!(
                 drawn <= Duration::from_secs(299) && drawn <= Duration::from_secs(90),
                 "drawn {drawn:?}"
             );
         }
         assert_eq!(
-            draw_response_jitter(Some(Duration::from_secs(90)), Some(Duration::from_millis(500))),
+            draw_response_jitter(
+                Some(Duration::from_secs(90)),
+                Some(Duration::from_millis(500))
+            ),
             Duration::ZERO,
             "an idle timeout too short for jitter skips the wait"
         );
+        // A bound above the idle timeout is drawn from the room under the timeout, not drawn
+        // from the whole bound and then pinned onto the limit (which half of these would be).
+        let mut at_the_limit = 0;
+        for _ in 0..64 {
+            let drawn = draw_response_jitter(
+                Some(Duration::from_secs(600)),
+                Some(Duration::from_secs(300)),
+            );
+            assert!(drawn <= Duration::from_secs(299), "drawn {drawn:?}");
+            if drawn == Duration::from_secs(299) {
+                at_the_limit += 1;
+            }
+        }
+        assert!(
+            at_the_limit <= 8,
+            "{at_the_limit} of 64 draws sit on the limit"
+        );
+        // The largest value a variable can carry does not overflow the draw.
+        let _ = draw_response_jitter(Some(Duration::from_millis(u64::MAX)), None);
     }
 
     #[tokio::test]
@@ -518,7 +565,6 @@ mod tests {
             }
             got
         });
-        let (client, mut agent) = tokio::io::duplex(1024);
         let (client, mut agent) = tokio::io::duplex(1024);
         let client = {
             let agent_side = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -583,23 +629,35 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_response_jitter_delays_the_first_reply_but_delivers_it_whole() {
-        // Echo server: every request byte comes straight back.
+    /// One "ping" through a relay to a destination that answers `reply_after` later with the
+    /// same bytes. Returns how long the reply took to reach the agent; a tunnel that closes
+    /// before delivering it fails the read.
+    async fn first_reply_through_a_tunnel(
+        reply_after: Duration,
+        idle_timeout: Option<Duration>,
+        shaping: Option<Arc<Shaping>>,
+        pre_response: Duration,
+    ) -> Duration {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0_u8; 64];
             loop {
-                let Ok((socket, _)) = listener.accept().await else {
-                    return;
-                };
-                tokio::spawn(async move {
-                    let (mut r, mut w) = socket.into_split();
-                    let _ = tokio::io::copy(&mut r, &mut w).await;
-                });
+                match socket.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        tokio::time::sleep(reply_after).await;
+                        if socket.write_all(&buf[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                }
             }
         });
-        let (duplex_client, mut agent) = tokio::io::duplex(1024);
+        let (duplex_client, agent) = tokio::io::duplex(1024);
         let client = {
             let agent_side = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let side_addr = agent_side.local_addr().unwrap();
@@ -624,7 +682,8 @@ mod tests {
             server_end
         };
         let upstream = TcpStream::connect(addr).await.unwrap();
-        let budget = Arc::new(Budget::new(u64::MAX, u64::MAX));
+        // an unlimited allowance: this test is about timing
+        let budget = Arc::new(Budget::new(0, 1));
         let hold = budget.acquire(Budget::key("e", "n")).unwrap();
         let registry = Arc::new(shadenet_service::metrics::Registry::new(
             "node",
@@ -639,24 +698,59 @@ mod tests {
             upstream,
             Vec::new(),
             hold,
-            None,
-            None,
+            idle_timeout,
+            shaping,
             None,
             None,
             traffic,
-            Duration::from_millis(150),
+            pre_response,
         ));
         let (mut agent_read, mut agent_write) = tokio::io::split(agent);
         agent_write.write_all(b"ping").await.unwrap();
         let mut reply = [0_u8; 4];
-        agent_read.read_exact(&mut reply).await.unwrap();
+        agent_read
+            .read_exact(&mut reply)
+            .await
+            .expect("the tunnel delivers the reply");
         let elapsed = started.elapsed();
         assert_eq!(&reply, b"ping");
+        relay.abort();
+        elapsed
+    }
+
+    #[tokio::test]
+    async fn a_response_jitter_delays_the_first_reply_but_delivers_it_whole() {
+        let wait = Duration::from_millis(150);
+        let elapsed = first_reply_through_a_tunnel(Duration::ZERO, None, None, wait).await;
         assert!(
-            elapsed >= Duration::from_millis(150),
+            elapsed >= wait,
             "the first reply waits out the drawn jitter (took {elapsed:?})"
         );
         assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
-        relay.abort();
+    }
+
+    #[tokio::test]
+    async fn a_response_jitter_holds_on_a_session_book_tunnel_too() {
+        // A book's shaping with room to spare asks for no delay of its own; the wait still applies.
+        let shaping = Arc::new(Shaping::new(1 << 20, 1 << 20, 1 << 20, 1 << 20));
+        let wait = Duration::from_millis(150);
+        let elapsed = first_reply_through_a_tunnel(Duration::ZERO, None, Some(shaping), wait).await;
+        assert!(
+            elapsed >= wait,
+            "a shaped tunnel waits out the drawn jitter (took {elapsed:?})"
+        );
+        assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn a_response_jitter_does_not_idle_out_a_slow_destination() {
+        // The destination answers 1.5 s into a 2 s idle window and the tunnel then holds the
+        // reply for the longest wait that window allows (one second under it). The idle clock
+        // restarts when the wait begins, so the reply is delivered at about 2.5 s.
+        let idle = Duration::from_secs(2);
+        let wait = Duration::from_secs(1);
+        let elapsed =
+            first_reply_through_a_tunnel(Duration::from_millis(1500), Some(idle), None, wait).await;
+        assert!(elapsed >= Duration::from_millis(2500), "took {elapsed:?}");
     }
 }

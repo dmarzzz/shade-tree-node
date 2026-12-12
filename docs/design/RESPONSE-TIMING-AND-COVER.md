@@ -1,10 +1,12 @@
 # Response timing, shaped tunnels and cover traffic
 
-- **Status:** analysis, decision pending; ADR after staging measurements. Shipped so far: the
-  operator-side first-response jitter (`SHADENET_EGRESS_JITTER_MS` / `egress_jitter_ms`, the node
-  waits a random `0..N` ms once per tunnel before the first response bytes return), which blurs
-  one-off watermark probes but is not the shaped return path this page designs.
-- **Last updated:** 2026-10-23.
+- **Status:** analysis, decision pending; ADR after staging measurements. Nothing designed on this
+  page is shipped. One operator knob exists beside it: `SHADENET_EGRESS_JITTER_MS` /
+  `egress_jitter_ms` makes a node wait a random `0..N` ms once per tunnel before the first response
+  bytes return. That blurs the time between a request and the start of its answer. It leaves the
+  rest of the response's timing as the destination sent it, so it does not answer the watermark of
+  §1 and it is not the shaped return path of §3.
+- **Last updated:** 2026-12-12 (the status line; the analysis is of 2026-10-23).
 - **Tracking:** roadmap [#369](https://github.com/dmarzzz/shade-tree-node/issues/369) (M0 records
   the threat, M2 builds shaped return timing and cover); related
   [#379](https://github.com/dmarzzz/shade-tree-node/issues/379) (session-book expiry cuts long

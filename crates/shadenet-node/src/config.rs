@@ -744,7 +744,7 @@ impl Config {
                 })?;
         }
         let bandwidth = env_int("BANDWIDTH_BYTES_PER_SECOND", 0)?;
-        let egress_jitter = env_int("EGRESS_JITTER_MS", 0)?;
+        let egress_jitter = env_int("EGRESS_JITTER_MS", 0)?.min(knobs::MAX_EGRESS_JITTER_MS);
         let canary_interval =
             env_int("CANARY_INTERVAL_SECONDS", canary::DEFAULT_INTERVAL_SECS)?.max(60);
         let canary_urls: Vec<String> = non_empty(env_str("CANARY_URLS")?)
