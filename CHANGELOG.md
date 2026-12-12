@@ -4,6 +4,82 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### The member lifecycle on a fork of mainnet, in CI (#478 MN1, the last exit criterion)
+
+No contract source and no deployed bytecode changes. Nothing is sent to mainnet by anything here.
+
+- `scripts/fork-lifecycle.mjs` runs stake, prove, slash, exit and withdraw on an Anvil fork of
+  Ethereum mainnet with chain id 1 kept, from a record called `mainnet-fork`, with the Rust client
+  (`shadenet --network <record>` on every call) and the Rust node. The mainnet endpoint is read
+  through a loopback gate that passes on a fixed list of read methods, pins the chain at one
+  finalized block and refuses and counts everything else. Any refused method fails the run,
+  except three exact names a fork is known to ask and that change nothing (`anvil_metadata`,
+  `anvil_nodeInfo`, `eth_getBlockAccessList`). `--work` is held to the rule of `--fork-out`. The
+  endpoint is `MAINNET_FORK_RPC_URL`, or with `SHADENET_REQUIRE_FORK=1` also the keyless public
+  endpoints `eth.drpc.org`, `eth-mainnet.public.blastapi.io` and `mainnet.gateway.tenderly.co`,
+  each of which must report chain id 1 and serve state 1024 blocks behind its finalized block.
+  With none named the run prints `SKIP`. Exit code 3 and `FORK SOURCE UNAVAILABLE` mean the
+  endpoint, exit code 1 means the deploy or a step.
+- `scripts/deploy-contracts.mjs --fork` takes `--fork-out <dir> -- <command>`: after the deploy,
+  the read-back and the smoke it writes the record a real deploy would have written into `<dir>`
+  (network `<name>-fork`, the fork's loopback URL as its only endpoint, with the audit file and
+  the fork's library addresses), runs the command while the fork is up and exits with its code.
+  The flags are a usage error with `--broadcast` or `--from-broadcast`, the directory may not lie
+  in or around `network/`, `deploy/` or the bytecode manifest, and the fork must be the loopback
+  Anvil the script started. Neither gate changed, and there is no `network/mainnet-fork/`. The
+  directory is judged as the file system resolves it, so a symbolic link into one of those places
+  is refused, and it is looked at again right before the files are written. The three files, and
+  the driver's `template.json`, are written to a temp file and renamed over their names, so a
+  symbolic link or a hard link already at one of those names is replaced and the file it pointed
+  at is not written to. SIGINT and SIGTERM stop the fork and the command, in
+  `deploy-contracts.mjs` and in the driver.
+- The command of `--fork-out` does not inherit the caller's environment. It gets `PATH`, `HOME`,
+  the temp directory, the locale, the Rust and Node toolchains' own variables, the four
+  `SHADENET_FORK_*` names, and `SHADE_TREE_RPC_URL` and `SHADENET_RPC_URL` set to the fork. An
+  endpoint, a key, a network name, a record or a contract exported in the caller's shell does not
+  reach it: the Rust client prefers `SHADE_TREE_RPC_URL` to the record's endpoint, so an
+  inherited one would have let a command sign for the chain the caller had named. `--fork-env
+  NAME` hands one more variable on and refuses a name that can carry any of those; a value given
+  on purpose goes in the command (`-- env NAME=value <command>`).
+- `crates/shadenet-rln/interop/member-lifecycle-run.sh --record <deployment.json>` is the same
+  lifecycle script the required Rust job runs on a plain Anvil, now also able to run from a
+  record: it adds a second member, a Rust node that admits a real proof and relays a payload,
+  an over-spend that the node slashes on chain (checked against the record's slash split from
+  the `SlashPayout` event and two balances), and the withdrawal after the record's unbonding
+  period. On the record's chain it also checks that the client offers a funding wallet and
+  never Anvil's published key when no key is named. The run fails if any text file under its work
+  directory names Sepolia or its chain id (11155111 or 0xaa36a7): its whole output, the node's log, the output of
+  every client call, the identities, the node's settings and the client's config, state and
+  cache. With `SHADENET_REQUIRE_NETNS=1` it runs in a network namespace with loopback only
+  (`loopback-only.sh`), where a client with no record given must fail, and a run that does not
+  end in such a namespace fails. The two proofs of the over-spend start at the beginning of an
+  epoch, which leaves them 115 of the 120 seconds the node takes that epoch for.
+- The Rust node reads `SHADE_TREE_CHAIN_ID` when it is started without a deployment record: every
+  RPC endpoint must report that chain before it serves a block, a log or a slash. Before, only a
+  node started from `SHADENET_RECORD` (which also starts Tor) was bound to a chain; a node given
+  `SHADE_TREE_GROUP_CONTRACT` and `SHADE_TREE_RPC_URL` read whichever chain the RPC served and
+  signed slashes for it. With a record the record's chain is used, as before, and a
+  `SHADE_TREE_CHAIN_ID` that names another chain is now a startup error that names both.
+  What this changes for an existing setup: `shade-tree node` with `SHADE_TREE_NETWORK` set gets
+  `SHADE_TREE_CHAIN_ID` from that record and is now bound to its chain, so a node whose
+  `SHADE_TREE_RPC_URL` or `SHADE_TREE_GROUP_CONTRACT` was overridden to another chain refuses its
+  endpoints where it used to run; set `SHADE_TREE_CHAIN_ID` to the chain you mean. The units
+  `bootstrap.sh` and the ansible role write never set the variable and are not affected. The
+  node's on-chain test names the chain of its Anvil and checks both ways: the node says it is
+  held to chain 31337, and the same node told chain 1 refuses the endpoint and stops before it
+  listens. The log lines say "the chain this node is bound to" where they said "the record's
+  chain", since the chain can now come from the variable.
+- A new workflow, `mainnet fork lifecycle`, runs it on pull requests that touch its inputs, on
+  main, daily and by hand, with the repository secret `MAINNET_FORK_RPC_URL` when there is one. It
+  is not a required check: an outage of a mainnet endpoint must not block a merge. What needs no
+  outside endpoint is in required checks: `scripts/fork-lifecycle.selftest.mjs` in the Node suite
+  and `scripts/fork-lifecycle.anvil.selftest.mjs` (the driver against a local Anvil standing in
+  for mainnet) in the Foundry job.
+- Not covered: the onion path, Elder Trees and session tickets (the client dials the node over
+  plain TCP), the node's own record reader (it starts Tor), finalized reads (an Anvil fork never
+  finalizes a new block), and any decision about mainnet: the economics are the placeholder's,
+  the Elder in the fork's record is a stand-in and the GatewayRegistry is one made on the fork.
+
 ### Contract assurance prep for the mainnet review: Slither, behaviour pins, gas snapshot, audit scope (#478 MN3)
 
 No contract source and no deployed bytecode changes.

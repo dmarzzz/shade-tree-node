@@ -197,9 +197,17 @@ impl ShadeNode {
                         message,
                     })?
                     // the root reader, the light provider and the slasher share this client:
-                    // each endpoint must report the chain the record names before it serves any
-                    .bind_chain(config.operator().and_then(|op| op.record.chain_id)),
+                    // each endpoint must report the chain the record names (or, with no
+                    // record, the one SHADE_TREE_CHAIN_ID names) before it serves any
+                    .bind_chain(config.bound_chain()),
                 );
+                if let Some((chain, source)) = config.bound_chain_and_source() {
+                    tracing::info!(
+                        chain,
+                        source,
+                        "RPC endpoints are bound to one chain: each must report it before it serves anything"
+                    );
+                }
                 rpc = Some(Arc::clone(&client));
                 let provider = match &chain_config.provider {
                     ProviderConfig::Node => Provider::Node,

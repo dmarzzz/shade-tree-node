@@ -7,7 +7,8 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -216,45 +217,107 @@ fn envelope(built: &BuiltEnvelope) -> Vec<u8> {
     bytes
 }
 
+/// The line the root reader logs once every endpoint has shown the chain the node is bound to.
+const ENDPOINTS_ON_CHAIN: &str = "every RPC endpoint reports the chain this node is bound to";
+
+/// One directory for each node this test starts, holding the one thing a node here keeps on
+/// disk (its spent set), so two nodes never share a path.
+fn node_dir(work: &Path) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = work.join(format!("node-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A node for the set on `url`, with no record: `chain_id` is what `SHADE_TREE_CHAIN_ID` names.
+fn node_command(url: &str, set: &str, sink: &str, chain_id: &str, dir: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_shadenet-node"));
+    command
+        .env_remove("SHADENET_LOG")
+        .env_remove("SHADENET_RECORD")
+        .env_remove("SHADENET_CHAIN_ID")
+        .env("SHADE_TREE_GATEWAY_PORT", "0")
+        .env("SHADE_TREE_LOG_FORMAT", "text")
+        .env("SHADE_TREE_LOG_LEVEL", "debug")
+        .env("SHADE_TREE_ADMIT", "staked")
+        .env("SHADE_TREE_GROUP_CONTRACT", set)
+        .env("SHADE_TREE_RPC_URL", url)
+        // no record here: the variable names the chain, so the reader and the slasher are
+        // bound to it for the whole test
+        .env("SHADE_TREE_CHAIN_ID", chain_id)
+        .env("SHADE_TREE_FROM_BLOCK", "0")
+        // Anvil never advances `finalized`; read one block behind the head instead.
+        .env("SHADE_TREE_CONFIRMATIONS", "1")
+        .env("SHADE_TREE_ROOT_FRESHNESS_SECONDS", "60")
+        .env("SHADE_TREE_SLASH_KEY", SLASHER_KEY)
+        .env("SHADE_TREE_SLASH_RECEIVER", RECEIVER)
+        .env("SHADE_TREE_EGRESS_ALLOW", sink)
+        .env("SHADE_TREE_ALLOW_PRIVATE_TARGETS", "1")
+        .env("SHADE_TREE_EPOCH_SECONDS", EPOCH_SECONDS.to_string())
+        .env("SHADE_TREE_SPENT_STATE_FILE", dir.join("spent.json"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    command
+}
+
+/// Run a node that is expected to stop on its own: its exit status, or `None` when it was
+/// still running after `limit` and had to be killed, and every line it logged.
+fn run_to_exit(mut command: Command, limit: Duration) -> (Option<ExitStatus>, Vec<String>) {
+    let mut child = command.spawn().expect("spawn shadenet-node");
+    let stderr = child.stderr.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut log = Vec::new();
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            eprintln!("[node on another chain] {line}");
+            log.push(line);
+        }
+        log
+    });
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for the node") {
+            break Some(status);
+        }
+        if started.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    (status, reader.join().expect("read the node's log"))
+}
+
 struct Node {
     child: Child,
     port: u16,
+    /// Every line the node logged up to and including the one that announced its port.
+    startup: Vec<String>,
 }
 
 impl Node {
-    fn spawn(url: &str, set: &str, sink: &str) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_shadenet-node"))
-            .env_remove("SHADENET_LOG")
-            .env("SHADE_TREE_GATEWAY_PORT", "0")
-            .env("SHADE_TREE_LOG_FORMAT", "text")
-            .env("SHADE_TREE_LOG_LEVEL", "debug")
-            .env("SHADE_TREE_ADMIT", "staked")
-            .env("SHADE_TREE_GROUP_CONTRACT", set)
-            .env("SHADE_TREE_RPC_URL", url)
-            .env("SHADE_TREE_FROM_BLOCK", "0")
-            // Anvil never advances `finalized`; read one block behind the head instead.
-            .env("SHADE_TREE_CONFIRMATIONS", "1")
-            .env("SHADE_TREE_ROOT_FRESHNESS_SECONDS", "60")
-            .env("SHADE_TREE_SLASH_KEY", SLASHER_KEY)
-            .env("SHADE_TREE_SLASH_RECEIVER", RECEIVER)
-            .env("SHADE_TREE_EGRESS_ALLOW", sink)
-            .env("SHADE_TREE_ALLOW_PRIVATE_TARGETS", "1")
-            .env("SHADE_TREE_EPOCH_SECONDS", EPOCH_SECONDS.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+    fn spawn(url: &str, set: &str, sink: &str, work: &Path) -> Self {
+        // Anvil's own chain id: the node is bound to the chain it is really on
+        let mut child = node_command(url, set, sink, "31337", &node_dir(work))
             .spawn()
             .expect("spawn shadenet-node");
         let stderr = child.stderr.take().unwrap();
         let mut lines = BufReader::new(stderr).lines();
+        let mut startup = Vec::new();
         let port = loop {
             let line = lines
                 .next()
                 .expect("node exited before announcing its port")
                 .expect("read stderr");
             eprintln!("[node] {line}");
-            if let Some(rest) = line.split("gateway up on 127.0.0.1:").nth(1) {
-                break rest.trim().parse().expect("port");
+            let port = line
+                .split("gateway up on 127.0.0.1:")
+                .nth(1)
+                .map(|rest| rest.trim().parse::<u16>().expect("port"));
+            startup.push(line);
+            if let Some(port) = port {
+                break port;
             }
         };
         std::thread::spawn(move || {
@@ -262,7 +325,11 @@ impl Node {
                 eprintln!("[node] {line}");
             }
         });
-        Self { child, port }
+        Self {
+            child,
+            port,
+            startup,
+        }
     }
 
     fn open(&self, bytes: &[u8]) -> (String, BufReader<TcpStream>) {
@@ -345,7 +412,71 @@ fn staked_members_are_admitted_and_an_over_spender_is_slashed_on_chain() {
     cast(&url, &["rpc", "evm_mine"]).expect("mine");
     let members = vec![leaf_a.clone(), leaf_b.clone()];
     let sink = echo_sink();
-    let node = Node::spawn(&url, &set, &sink);
+    let node = Node::spawn(&url, &set, &sink, &work);
+
+    // #478 MN1: a node with no record is bound to the chain SHADE_TREE_CHAIN_ID names. Two
+    // nodes on the same Anvil (chain 31337), the same set and the same endpoint, apart only in
+    // the chain the variable names. Both are looked at before either is judged, so a node that
+    // stopped reading the variable shows up in both.
+    let mut problems: Vec<String> = Vec::new();
+    // The one above names 31337: it says so, once every endpoint has reported that chain.
+    let on_chain: Vec<&String> = node
+        .startup
+        .iter()
+        .filter(|line| line.contains(ENDPOINTS_ON_CHAIN))
+        .collect();
+    if on_chain.is_empty()
+        || !on_chain
+            .iter()
+            .all(|line| line.split_whitespace().any(|word| word == "chain=31337"))
+    {
+        problems.push(format!(
+            "the node did not say that its endpoints report chain 31337 before it listened: {on_chain:?}"
+        ));
+    }
+    if node
+        .startup
+        .iter()
+        .any(|line| line.contains("not bound to a chain"))
+    {
+        problems.push("the node runs unbound although SHADE_TREE_CHAIN_ID names a chain".into());
+    }
+    // The other names mainnet: it refuses the endpoint, reads no root from it and stops
+    // before it listens.
+    let (status, log) = run_to_exit(
+        node_command(&url, &set, &sink, "1", &node_dir(&work)),
+        Duration::from_secs(60),
+    );
+    let said = |text: &str| log.iter().any(|line| line.contains(text));
+    match status {
+        None => problems.push(
+            "a node bound to chain 1 was still running after 60 s on an endpoint that reports chain 31337".into(),
+        ),
+        Some(status) if status.success() => {
+            problems.push("a node bound to chain 1 exited as if nothing was wrong".into());
+        }
+        Some(_) => {}
+    }
+    for expected in [
+        "RPC endpoint 0 is on chain 31337, not chain 1",
+        "1 of 1 RPC endpoints did not show chain 1, the one this node is bound to",
+        "every on-chain root source failed its first read",
+    ] {
+        if !said(expected) {
+            problems.push(format!("a node bound to chain 1 did not log {expected:?}"));
+        }
+    }
+    for unexpected in ["gateway up on", ENDPOINTS_ON_CHAIN, "not bound to a chain"] {
+        if said(unexpected) {
+            problems.push(format!("a node bound to chain 1 logged {unexpected:?}"));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "the chain SHADE_TREE_CHAIN_ID names must bind the node:\n{}",
+        problems.join("\n")
+    );
+
     // one epoch for every proof: the two over-spend proofs must share a nullifier even when a
     // 120 s boundary passes between them, and the node accepts the previous epoch
     let epoch = epoch_now();

@@ -103,7 +103,11 @@ impl Anchor {
             named.push((id, "SHADE_TREE_HELIOS_CHAIN_ID"));
         }
         if let Some(id) = upstream.bound_chain() {
-            named.push((id, "the deployment record"));
+            // the chain the node is bound to: `Config::bound_chain`
+            named.push((
+                id,
+                "the deployment record, or SHADE_TREE_CHAIN_ID where no record names a chain",
+            ));
         }
         if named.is_empty() {
             let id = hex_u64(&upstream.call("eth_chainId", json!([])).await?).ok_or_else(|| {
@@ -369,7 +373,7 @@ mod tests {
         let (mainnet_url, mainnet_log) = stub_rpc(on_chain("0x1")).await;
         let (helios_sepolia, _) = stub_rpc(on_chain("0xaa36a7")).await;
         let bound = upstream(mainnet_url, Some(1));
-        let from_record = "helios chainId mismatch: helios reports 11155111 but the configured chain is 1 (from the deployment record)";
+        let from_record = "helios chainId mismatch: helios reports 11155111 but the configured chain is 1 (from the deployment record, or SHADE_TREE_CHAIN_ID where no record names a chain)";
         let anchor = Anchor::new(helios_sepolia.clone(), None).unwrap();
         let error = anchor.check_chain(&bound).await.unwrap_err().to_string();
         assert!(error.contains(from_record), "{error}");

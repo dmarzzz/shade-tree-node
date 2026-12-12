@@ -142,14 +142,14 @@ impl Slasher {
             .ok()
             .and_then(|v| U256::from_quantity(v.as_str()?)?.as_u64())
             .ok_or_else(|| "eth_chainId: no answer from any RPC endpoint".to_string())?;
-        // The key signs for the chain the deployment record names (the client is bound to it),
-        // never for whichever chain the RPC says it is: a signature for another chain's id is
-        // valid there, and the calldata carries the member's secret. Only a node with no
-        // record, which names no chain, signs for the RPC's answer as before.
+        // The key signs for the chain the node is bound to (the deployment record's, or the
+        // one SHADE_TREE_CHAIN_ID names with no record), never for whichever chain the RPC says
+        // it is: a signature for another chain's id is valid there, and the calldata carries
+        // the member's secret. Only a node that names no chain signs for the RPC's answer.
         let chain_id = match rpc.bound_chain() {
             Some(bound) if bound != reported => {
                 return Err(format!(
-                    "the RPC reports chain {reported} but the deployment record names chain {bound}; refusing to sign slashes for another chain"
+                    "the RPC reports chain {reported} but this node is bound to chain {bound} (the deployment record's, or SHADE_TREE_CHAIN_ID where no record names a chain); refusing to sign slashes for another chain"
                 ))
             }
             Some(bound) => bound,
@@ -687,8 +687,7 @@ mod tests {
             panic!("a slasher was armed for a chain the record does not name");
         };
         assert!(
-            error
-                .contains("the RPC reports chain 11155111 but the deployment record names chain 1"),
+            error.contains("the RPC reports chain 11155111 but this node is bound to chain 1 ("),
             "{error}"
         );
         assert_eq!(asked(&log), ["eth_chainId", "eth_chainId"]);

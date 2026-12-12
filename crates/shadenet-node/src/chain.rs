@@ -4,8 +4,9 @@
 //! time-bounded set of recent roots so a proof against a just-superseded root still verifies.
 //!
 //! Which chain the events come from is settled before the first read: the client is bound to
-//! the chain the deployment record names (`shadenet_service::rpc` `bind_chain`), and an endpoint
-//! that reports another chain is refused. No block, log page or counter is taken from it.
+//! the chain the deployment record names, or the one `SHADE_TREE_CHAIN_ID` names for a node
+//! with no record (`shadenet_service::rpc` `bind_chain`), and an endpoint that reports another
+//! chain is refused. No block, log page or counter is taken from it.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -276,7 +277,7 @@ impl ChainSource {
         let Some(chain) = self.rpc.bound_chain() else {
             tracing::warn!(
                 endpoints,
-                "RPC endpoints are not bound to a chain: no deployment record names one, so the roots are read from whichever chain the endpoints serve"
+                "RPC endpoints are not bound to a chain: no deployment record names one and SHADE_TREE_CHAIN_ID is unset, so the roots are read from whichever chain the endpoints serve"
             );
             return;
         };
@@ -299,14 +300,14 @@ impl ChainSource {
             tracing::info!(
                 chain,
                 endpoints,
-                "every RPC endpoint reports the record's chain"
+                "every RPC endpoint reports the chain this node is bound to"
             );
         } else {
             tracing::warn!(
                 chain,
                 endpoints,
                 on_chain,
-                "{} of {endpoints} RPC endpoints did not show the record's chain {chain}; they serve nothing until they do",
+                "{} of {endpoints} RPC endpoints did not show chain {chain}, the one this node is bound to; they serve nothing until they do",
                 endpoints - on_chain
             );
         }
