@@ -6,17 +6,17 @@
 //
 //   node scripts/fork-lifecycle.selftest.mjs
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   EXIT_NO_SOURCE, FORK_NETWORK, LIFECYCLE_OK, MAINNET_CHAIN_ID, PUBLIC_SOURCES, READ_METHODS, STATE_DEPTH_BLOCKS,
-  SOURCE_PROBES, chooseSources, classifyMethod, failureOf, forkTemplate, pinParams, probeSource, sourceList, standInElder, startGate, verdict,
+  COMMAND_ENV, KNOWN_REFUSALS, chooseSources, classifyMethod, failureOf, forkTemplate, pinParams, probeSource, sourceList, standInElder, startGate, verdict,
 } from "./fork-lifecycle.mjs";
-import { buildRecord, forkRecordOf, forkRecordShapeErrors, stakedRoot, templateProblems, withEconomicsFlags } from "./deploy-contracts.mjs";
+import { buildRecord, forkEnvProblem, forkRecordOf, forkRecordShapeErrors, stakedRoot, templateProblems, withEconomicsFlags } from "./deploy-contracts.mjs";
 import { envDefaultsFromRecords } from "../packages/node/lib/network-record.mjs";
 import { isOnion } from "../packages/node/lib/config.mjs";
 import { skipLines } from "./suite-skips.mjs";
@@ -133,20 +133,34 @@ console.log("the gate:");
     if (reply.error?.code === -32601 && /is not passed on to the fork source/.test(reply.error.message) && reply.result === undefined) refused++;
   }
   ok(refused === writes.length && upstream.seen.length === before, `${writes.length} write and node control methods are refused by the gate and none reaches the source`);
-  ok(writes.every((method) => classifyMethod(method) === "write") && [...READ_METHODS].every((method) => classifyMethod(method) === "read") && ![...READ_METHODS].some((method) => /send|sign|submit|personal|anvil_|evm_/i.test(method)), "the read list holds no method that sends, signs or drives a node");
-  const unknown = await one("foo_bar");
-  ok(unknown.error?.code === -32601 && classifyMethod("foo_bar") === "other" && classifyMethod(undefined) === "other" && classifyMethod("eth_newFilter") === "other" && upstream.seen.length === before, "a method that is neither is refused too, and counted apart");
-  // Anvil's own two questions about its source: refused like any other, never passed on, and
-  // not a write (a run is failed by a refused write, and a newer Anvil asks these every time).
-  const probes = [];
-  for (const method of SOURCE_PROBES) probes.push(await one(method, []));
-  ok([...SOURCE_PROBES].sort().join() === "anvil_metadata,anvil_nodeInfo" && probes.every((reply) => reply.error?.code === -32601) && [...SOURCE_PROBES].every((method) => classifyMethod(method) === "other") && classifyMethod("anvil_setBalance") === "write" && classifyMethod("anvil_reset") === "write" && upstream.seen.length === before, "Anvil's two probes of its source are refused, not passed on and not counted as writes; every other anvil_ method is a write");
+  ok(writes.every((method) => classifyMethod(method) === "refused") && [...READ_METHODS].every((method) => classifyMethod(method) === "read") && ![...READ_METHODS].some((method) => /send|sign|submit|personal|anvil_|evm_/i.test(method)), "the read list holds no method that sends, signs or drives a node");
+  // Refused is everything that is not, letter for letter, a read or a known refusal: a write
+  // spelled in capitals or with a space in front, a relay's bundle method, a method no list
+  // has, a request with no method name at all.
+  const odd = ["ETH_SENDRAWTRANSACTION", " eth_sendRawTransaction", "eth_sendRawTransaction ", "mev_sendBundle", "eth_sendBundle", "foo_bar", "eth_newFilter", "Eth_getBalance"];
+  let oddRefused = 0;
+  for (const method of odd) { const reply = await one(method, ["0x00"]); if (reply.error?.code === -32601 && reply.result === undefined) oddRefused++; }
+  const nameless = await ask({ jsonrpc: "2.0", id: 9, params: [] });
+  const numeric = await ask({ jsonrpc: "2.0", id: 9, method: 7, params: [] });
+  ok(oddRefused === odd.length && nameless.error?.code === -32601 && numeric.error?.code === -32601 && odd.every((method) => classifyMethod(method) === "refused") && classifyMethod(undefined) === "refused" && classifyMethod(7) === "refused" && upstream.seen.length === before, `${odd.length} methods that are not on the read list letter for letter are refused and none reaches the source: ${odd.map((method) => JSON.stringify(method)).join(", ")}, a request with no method and one whose method is a number`);
+  for (const method of ["ETH_SENDRAWTRANSACTION", " eth_sendRawTransaction", "mev_sendBundle"]) {
+    const stats = { refused: new Map([[method, 1]]), refusedKnown: new Map(), unanswered: 0 };
+    const read = verdict({ status: 0, output: LIFECYCLE_OK, custom: false, stats });
+    ok(read.code === 1 && read.line.includes(JSON.stringify(method)) && /^FAIL: the gate refused /.test(read.line) && verdict({ status: 0, output: "", custom: true, stats }).code === 1, `a run in which the gate refused ${JSON.stringify(method)} fails, the lifecycle's and a caller's command alike`);
+  }
+  // The three methods a fork is known to ask besides reads: refused like any other, never
+  // passed on, and the only refusals that do not fail a run.
+  const known = [];
+  for (const method of KNOWN_REFUSALS) known.push(await one(method, []));
+  ok([...KNOWN_REFUSALS].sort().join() === "anvil_metadata,anvil_nodeInfo,eth_getBlockAccessList" && known.every((reply) => reply.error?.code === -32601) && [...KNOWN_REFUSALS].every((method) => classifyMethod(method) === "known") && classifyMethod("anvil_setBalance") === "refused" && classifyMethod("anvil_reset") === "refused" && classifyMethod("ANVIL_NODEINFO") === "refused" && upstream.seen.length === before, "the three known refusals are exact names, refused and not passed on; every other anvil_ method, and the same names spelled another way, are not among them");
+  const onlyKnown = { refused: new Map(), refusedKnown: new Map([...KNOWN_REFUSALS].map((method) => [method, 2])), unanswered: 0 };
+  ok(verdict({ status: 0, output: LIFECYCLE_OK, custom: false, stats: onlyKnown }).code === 0, "a run in which the gate refused only those three passes");
   const batch = await ask([{ jsonrpc: "2.0", id: 1, method: "eth_getStorageAt", params: [] }, { jsonrpc: "2.0", id: 2, method: "eth_sendRawTransaction", params: ["0x00"] }, { jsonrpc: "2.0", id: 3, method: "eth_chainId" }]);
   ok(Array.isArray(batch) && batch[0].result === "0x01" && batch[1].error?.code === -32601 && batch[2].result === "0x1" && !upstream.seen.includes("eth_sendRawTransaction"), "in a batch each call is judged on its own");
   const info = await one("eth_getAccountInfo", ["0x" + "11".repeat(20), "latest"]);
   ok(info.error?.code === -32601 && gate.stats.sourceFailures === 0, "a source's own 'no such method' is passed back as it is, not counted as an outage");
-  ok(gate.stats.refusedWrites.size === writes.length && gate.stats.refusedWrites.get("eth_sendRawTransaction") === 2 && gate.stats.refusedOther.get("foo_bar") === 1 && gate.stats.passed.get("eth_getCode") === 1 && gate.stats.passed.get("eth_blockNumber") === 1 && gate.stats.unanswered === 0, "every method is counted: passed, refused write, refused other");
-  ok(verdict({ status: 0, output: LIFECYCLE_OK, custom: false, stats: gate.stats }).code === 1 && /a write was sent towards the fork source and refused by the gate: .*eth_sendRawTransaction/.test(verdict({ status: 0, output: LIFECYCLE_OK, custom: false, stats: gate.stats }).line), "one refused write fails the run, whatever else passed");
+  ok(gate.stats.refused.size === writes.length + odd.length + 2 && gate.stats.refused.get("eth_sendRawTransaction") === 2 && gate.stats.refused.get("foo_bar") === 1 && gate.stats.refused.get(" eth_sendRawTransaction") === 1 && [...gate.stats.refused.keys()].filter((name) => name.startsWith("(not a method name")).length === 2 && gate.stats.refusedKnown.size === KNOWN_REFUSALS.size && gate.stats.passed.get("eth_getCode") === 1 && gate.stats.passed.get("eth_blockNumber") === 1 && gate.stats.unanswered === 0, "every method is counted: passed, refused, refused and known");
+  ok(verdict({ status: 0, output: LIFECYCLE_OK, custom: false, stats: gate.stats }).code === 1 && /^FAIL: the gate refused .*"eth_sendRawTransaction"/.test(verdict({ status: 0, output: LIFECYCLE_OK, custom: false, stats: gate.stats }).line), "one refused write fails the run, whatever else passed");
   await gate.stop();
   await upstream.stop();
 
@@ -175,7 +189,7 @@ console.log("the gate:");
 
 console.log("how a run's outcome is read:");
 {
-  const stats = { refusedWrites: new Map(), refusedOther: new Map(), unanswered: 0 };
+  const stats = { refused: new Map(), refusedKnown: new Map(), unanswered: 0 };
   const read = (status, output, custom = false) => verdict({ status, output, custom, stats });
   ok(LIFECYCLE_OK === "MEMBER LIFECYCLE OK on mainnet-fork (chain id 1): stake, prove, slash, exit, withdraw" && FORK_NETWORK === "mainnet-fork" && MAINNET_CHAIN_ID === 1, "the lifecycle's last line names the record, chain id 1 and the five steps");
   const pass = read(0, `noise\n== ${LIFECYCLE_OK}, all from the record ==\n`);
@@ -241,6 +255,30 @@ console.log("the command line:");
   const bad = drive({ MAINNET_FORK_RPC_URL: "not a url" });
   ok(bad.status === 1 && /is not an http\(s\) URL/.test(bad.stdout), "a source that is not a URL is a failure");
   ok(drive({}, ["--broadcast"]).status === 2 && drive({}, ["--"]).status === 2, "an unknown option or an empty command is a usage error");
+
+  // --work is held to the rule of --fork-out before anything is looked up or created, with a
+  // source named so that a run that got past the rule would go on (and fail with exit 3).
+  const tmp = realpathSync(mkdtempSync(join(tmpdir(), "shadenet-fork-work-")));
+  const tracked = () => spawnSync("git", ["status", "--porcelain", "--untracked-files=all", "network", "deploy"], { cwd: ROOT, encoding: "utf8" }).stdout;
+  const before = tracked();
+  try {
+    symlinkSync(join(ROOT, "network/mainnet"), join(tmp, "to-network"));
+    symlinkSync(join(ROOT, "deploy"), join(tmp, "to-deploy"));
+    symlinkSync(tmp, join(tmp, "again"));
+    symlinkSync(dirname(ROOT), join(tmp, "repo-parent"));
+    for (const [what, dir] of [
+      ["network/mainnet-fork", join(ROOT, "network/mainnet-fork")], ["a link to network/mainnet", join(tmp, "to-network")], ["a link to deploy/", join(tmp, "to-deploy")],
+      ["a link whose parent is a link", join(tmp, "again/to-network")], ["a path through a link to the checkout's parent", join(tmp, "repo-parent", basename(ROOT), "network/mainnet-fork")],
+      ["a new directory below a link to network/mainnet", join(tmp, "to-network/work")], ["the checkout itself", ROOT],
+    ]) {
+      const r = drive({ MAINNET_FORK_RPC_URL: deadUrl }, ["--work", dir]);
+      ok(r.status === 2 && /fork-lifecycle: --work .* a fork writes nothing there/.test(r.stderr) && !/looking for a mainnet endpoint/.test(r.stdout) && tracked() === before && !existsSync(join(ROOT, "network/mainnet-fork")) && !existsSync(join(ROOT, "network/mainnet/work")) && !existsSync(join(ROOT, "network/mainnet/template.json")), `--work as ${what} is a usage error before any endpoint is asked, and nothing is created`);
+    }
+    const fine = drive({ MAINNET_FORK_RPC_URL: deadUrl }, ["--work", join(tmp, "work")]);
+    ok(fine.status === EXIT_NO_SOURCE && !existsSync(join(tmp, "work")), "a directory of its own gets past the rule (and this run then stops for want of a source, before creating it)");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 }
 
 console.log("what the driver, the lifecycle script and the workflow promise:");
@@ -250,6 +288,8 @@ console.log("what the driver, the lifecycle script and the workflow promise:");
   ok(/spawn\("anvil", \["--fork-url", gate\.url, "--chain-id", String\(MAINNET_CHAIN_ID\), "--no-storage-caching", "--host", "127\.0\.0\.1"/.test(driver) && (driver.match(/spawn\("anvil"/g) || []).length === 1, "its Anvil forks the gate, never a source, keeps chain id 1 and listens on 127.0.0.1");
   ok(/for \(const name of \["MAINNET_FORK_RPC_URL", "SHADE_TREE_RPC_URL", "SHADENET_RPC_URL", "SHADE_TREE_DEPLOYER_KEY"\]\) delete env\[name\];/.test(driver) && (driver.match(/process\.env\b/g) || []).length === (driver.match(/process\.env\.SHADENET_REQUIRE_FO|sourceList\(process\.env\)|\{ \.\.\.process\.env \}/g) || []).length, "no child gets the source's URL: it is dropped from the environment every child is started with");
   ok(/if \(forkedAt !== pinned\.number\) throw/.test(driver), "the fork must stand at the pinned block");
+  ok(/const onSignal = \(signal\) => \{ deploy\?\.kill\(signal\); anvil\?\.kill\(\); process\.exit\(signal === "SIGINT" \? 130 : 143\); \};\n  process\.on\("SIGINT", onSignal\);\n  process\.on\("SIGTERM", onSignal\);/.test(driver) && /\n    deploy = spawn\(process\.execPath, \[/.test(driver), "SIGINT and SIGTERM are handed to deploy-contracts and stop the driver's own Anvil");
+  ok(COMMAND_ENV.join() === "SHADE_TREE_RUST_BIN,SHADE_TREE_GATEWAY_CMD,SHADENET_REQUIRE_FOUNDRY,SHADENET_REQUIRE_NETNS" && COMMAND_ENV.every((name) => forkEnvProblem(name) === null) && /\.\.\.COMMAND_ENV\.flatMap\(\(name\) => \["--fork-env", name\]\),/.test(driver), "the lifecycle is handed four names from the caller's environment on top of deploy-contracts' short list, none of which can carry an endpoint, a key or a network");
 
   const lifecycle = readFileSync(join(ROOT, "crates/shadenet-rln/interop/member-lifecycle-run.sh"), "utf8");
   // The binary is named directly in three places only: the two CLIENT definitions, the plain
@@ -263,6 +303,10 @@ console.log("what the driver, the lifecycle script and the workflow promise:");
   ok(/SHADE_TREE_\*\|SHADENET_\*\) unset "\$name"/.test(lifecycle) && /export XDG_CONFIG_HOME=/.test(lifecycle), "it clears the caller's ShadeNet settings and config directory before the first client call");
   ok(/case "\$URL" in\n\s+http:\/\/127\.0\.0\.1:\*\) ;;/.test(lifecycle), "it refuses a record whose RPC is not a local chain before it moves a clock or funds an account");
   ok(/if \[ "\$\{SHADENET_REQUIRE_NETNS:-\}" = 1 \] && ! bash "\$HERE\/loopback-only\.sh" --check; then\n\s+exec bash "\$HERE\/loopback-only\.sh"/.test(lifecycle), "with SHADENET_REQUIRE_NETNS=1 it runs where only loopback exists, or not at all");
+  const ending = lifecycle.slice(lifecycle.indexOf('echo "== nothing but the record:'));
+  ok(/if bash "\$HERE\/loopback-only\.sh" --check 2>\/dev\/null; then[\s\S]*\nelif \[ "\$\{SHADENET_REQUIRE_NETNS:-\}" = 1 \]; then\n[\s\S]*?echo "FAIL: SHADENET_REQUIRE_NETNS=1 and this run did not end in a namespace with a loopback interface only"; exit 1\nelse\n\s+echo "NOTE: /.test(ending), "and with that setting a run that does not end in such a namespace fails: the note is for runs that did not ask");
+  ok(ending.includes(`SEPOLIA=(-e sepolia -e '(^|[^0-9A-Za-z])11155111([^0-9A-Za-z]|$)' -e '(^|[^0-9A-Za-z])0xaa36a7([^0-9A-Za-z]|$)')`) && ending.includes('NAMED="$(grep -rIilE "${SEPOLIA[@]}" "$WORK" || true)"') && /if \[ -n "\$NAMED" \]; then[\s\S]*?echo "FAIL: a step named Sepolia or its chain id"; exit 1/.test(ending) && ending.indexOf('NAMED="$(grep') < ending.indexOf('> "$WORK/control.txt"'), "it reads every text file the run wrote under its work directory for Sepolia and its chain id, before the control that is meant to name them");
+  ok(/SLASH_LEAD=\$\(\( EPOCH_SECONDS \/ 12 \)\)/.test(lifecycle) && /if \[ "\$into" -ge "\$SLASH_LEAD" \]; then sleep \$\(\( EPOCH_SECONDS - into \)\); fi/.test(lifecycle) && /SLASH_WINDOW=\$\(\( \(EPOCH \+ 2\) \* EPOCH_SECONDS - SLASH_STARTED \)\)/.test(lifecycle), "the over-spend pair starts at the beginning of an epoch, so it has nearly two epochs to reach the node");
 
   const workflow = readFileSync(join(ROOT, ".github/workflows/fork-lifecycle.yml"), "utf8");
   ok(/pull_request:\n\s+paths:/.test(workflow) && /push:\n\s+branches: \[main\]/.test(workflow) && /schedule:\n\s+- cron:/.test(workflow) && /workflow_dispatch:/.test(workflow), "the workflow runs on pull requests that touch its inputs, on main, daily and by hand");

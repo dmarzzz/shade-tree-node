@@ -233,8 +233,8 @@ if [ -n "$RECORD" ]; then
   # The node says once which chain its endpoints are held to. Without that line it would read
   # whatever chain the RPC serves.
   if grep -q "not bound to a chain" "$LOGS/node.log"; then echo "FAIL: the node runs unbound: it names no chain"; exit 1; fi
-  node "$HERE/wait-log.mjs" "$LOGS/node.log" "every RPC endpoint reports the record's chain" 60000
-  grep "every RPC endpoint reports the record's chain" "$LOGS/node.log" | grep -Eq "chain=${CHAIN_ID}( |\$)" || { echo "FAIL: the node did not report its RPC endpoints bound to chain $CHAIN_ID"; exit 1; }
+  node "$HERE/wait-log.mjs" "$LOGS/node.log" "every RPC endpoint reports the chain this node is bound to" 60000
+  grep "every RPC endpoint reports the chain this node is bound to" "$LOGS/node.log" | grep -Eq "chain=${CHAIN_ID}( |\$)" || { echo "FAIL: the node did not report its RPC endpoints bound to chain $CHAIN_ID"; exit 1; }
   echo "node up on $GATEWAY, every RPC endpoint held to chain $CHAIN_ID"
 
   # --plain-tcp is the client's debug-build way to reach a node without Tor. --contract names
@@ -249,20 +249,33 @@ if [ -n "$RECORD" ]; then
   echo "admitted; the sink's answer came back through the node: $(cat "$WORK/payload.out")"
 
   echo "== SLASH: the second member spends slot 0 twice in one epoch =="
-  # One epoch for both proofs, with room left in it: the node accepts this epoch and the one
-  # before, and the two proofs must share a nullifier.
-  while [ $(( $(date +%s) % EPOCH_SECONDS )) -gt $(( EPOCH_SECONDS / 2 )) ]; do sleep 1; done
-  EPOCH=$(( $(date +%s) / EPOCH_SECONDS ))
+  # Both proofs name one epoch (they must share a nullifier) and both must reach the node
+  # while it still takes that epoch: the node accepts the current epoch and the one before,
+  # so an epoch is good until the end of the one after it. The pair starts in the first
+  # SLASH_LEAD seconds of an epoch, or waits for the next one, which leaves it at least
+  # 2 * EPOCH_SECONDS - SLASH_LEAD seconds (115 of 120 with the record's 60 s epochs). Each
+  # proof took about 20 s on a hosted runner with debug builds.
+  SLASH_LEAD=$(( EPOCH_SECONDS / 12 )); [ "$SLASH_LEAD" -ge 2 ] || SLASH_LEAD=2
+  into=$(( $(date +%s) % EPOCH_SECONDS ))
+  if [ "$into" -ge "$SLASH_LEAD" ]; then sleep $(( EPOCH_SECONDS - into )); fi
+  SLASH_STARTED=$(date +%s)
+  EPOCH=$(( SLASH_STARTED / EPOCH_SECONDS ))
+  SLASH_WINDOW=$(( (EPOCH + 2) * EPOCH_SECONDS - SLASH_STARTED ))
   OVERSPEND=("${EGRESS[@]}" --identity "$WORK/identity-b.json" --epoch "$EPOCH" --slot 0 --unsafe-allow-slot-reuse-for-slashing-tests)
   "${OVERSPEND[@]}" --nonce 00112233445566778899aabbccddeeff > "$LOGS/spend-1.out" 2>&1 || { cat "$LOGS/spend-1.out"; echo "FAIL: the second member's first proof was not admitted"; exit 1; }
   SET_BEFORE="$(balance "$SET")"
   SLASH_FROM="$(rpc eth_blockNumber '[]' | field result)"
   code=0
   "${OVERSPEND[@]}" --nonce ffeeddccbbaa99887766554433221100 > "$LOGS/spend-2.out" 2>&1 || code=$?
+  SLASH_TOOK=$(( $(date +%s) - SLASH_STARTED ))
   if [ "$code" -eq 0 ] || ! grep -q "over-spend-slashed" "$LOGS/spend-2.out"; then
-    cat "$LOGS/spend-2.out"; echo "FAIL: the second spend of slot 0 was not refused as over-spend-slashed (exit $code)"; exit 1
+    cat "$LOGS/spend-2.out" 2>/dev/null || true
+    if [ "$SLASH_TOOK" -ge "$SLASH_WINDOW" ]; then
+      echo "FAIL: the two proofs took $SLASH_TOOK s and the node takes their epoch for $SLASH_WINDOW s from the start of the pair: this machine was too slow for the over-spend, which says nothing about the slash"; exit 1
+    fi
+    echo "FAIL: the second spend of slot 0 was not refused as over-spend-slashed (exit $code)"; exit 1
   fi
-  echo "the node refused the second spend: over-spend-slashed"
+  echo "the node refused the second spend: over-spend-slashed (the pair took $SLASH_TOOK s of the $SLASH_WINDOW s the node takes epoch $EPOCH for; $(( SLASH_WINDOW - SLASH_TOOK )) s to spare)"
   status=active
   for _ in $(seq 1 90); do
     "${CLIENT[@]}" member-status --identity "$WORK/identity-b.json" --json > "$WORK/b2.json"
@@ -367,13 +380,19 @@ fi
 echo "== nothing but the record: no other chain, no other network's record, no other endpoint =="
 # Every client call above was given the record and nothing else (the environment was cleared
 # of SHADE_TREE_* and SHADENET_* settings first), and the node was given the record's values.
-# What they printed (this run's whole output, the node's log, each refusal) must not name
-# Sepolia or its chain id, which is what the bundled record and every default endpoint are on.
-if grep -rIil -e sepolia -e 11155111 "$LOGS" "$WORK/node.env" > "$WORK/named.txt"; then
-  while read -r file; do echo "--- ${file#"$WORK"/}"; grep -i -e sepolia -e 11155111 "$file" | head -5; done < "$WORK/named.txt"
+# Everything this run wrote must not name Sepolia or its chain id, which is what the bundled
+# record and every default endpoint are on: every text file under the work directory, which
+# holds this run's whole output, the node's log, the output of every client call (enroll,
+# member-status, egress, the refusals), the identities, the node's settings and whatever the
+# client and the node wrote as state. The chain id counts as a number of its own, in decimal
+# or as 0xaa36a7, not as the same digits inside a longer number or a hex string.
+SEPOLIA=(-e sepolia -e '(^|[^0-9A-Za-z])11155111([^0-9A-Za-z]|$)' -e '(^|[^0-9A-Za-z])0xaa36a7([^0-9A-Za-z]|$)')
+NAMED="$(grep -rIilE "${SEPOLIA[@]}" "$WORK" || true)"
+if [ -n "$NAMED" ]; then
+  while read -r file; do echo "--- ${file#"$WORK"/}"; grep -m 5 -iE "${SEPOLIA[@]}" "$file" | cut -c1-400; done <<< "$NAMED"
   echo "FAIL: a step named Sepolia or its chain id"; exit 1
 fi
-echo "no process named Sepolia or chain id 11155111: $(cat "$LOGS"/* | wc -l | tr -d ' ') lines read"
+echo "nothing this run wrote names Sepolia or chain id 11155111: $(find "$WORK" -type f | wc -l | tr -d ' ') files read, $(cat "$LOGS"/* | wc -l | tr -d ' ') lines of output among them"
 if bash "$HERE/loopback-only.sh" --check 2>/dev/null; then
   # The same binary with no record given falls back to the record it ships with, which is on
   # Sepolia. Here that cannot work: there is no network to reach its endpoints through. So a
@@ -383,6 +402,10 @@ if bash "$HERE/loopback-only.sh" --check 2>/dev/null; then
   [ "$code" -ne 0 ] || { cat "$WORK/control.txt"; echo "FAIL: with no record given the client still got an answer, so this run could have reached a network other than the record's"; exit 1; }
   echo "control: the client with no record given cannot answer here (exit $code): $(head -c 200 "$WORK/control.txt" | head -1)"
   echo "outbound network: none. Every process of this run was in a namespace with a loopback interface only"
+elif [ "${SHADENET_REQUIRE_NETNS:-}" = 1 ]; then
+  # Asked for and not there at the end of the run: the run was not what it says it was.
+  bash "$HERE/loopback-only.sh" --check || true
+  echo "FAIL: SHADENET_REQUIRE_NETNS=1 and this run did not end in a namespace with a loopback interface only"; exit 1
 else
   echo "NOTE: outbound network was not blocked in this run (SHADENET_REQUIRE_NETNS=1 on Linux does that); the checks above still hold"
 fi

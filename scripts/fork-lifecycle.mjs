@@ -10,7 +10,10 @@
 //   node scripts/fork-lifecycle.mjs -- <command> [args]
 //       the same fork and record, kept up for a command of your own. The command gets
 //       SHADENET_FORK_DIR, SHADENET_FORK_RECORD, SHADENET_FORK_RPC_URL and
-//       SHADENET_FORK_CHAIN_ID (scripts/deploy-contracts.mjs --fork-out sets them).
+//       SHADENET_FORK_CHAIN_ID (scripts/deploy-contracts.mjs --fork-out sets them) and not
+//       the caller's environment: deploy-contracts hands on a short list (PATH, HOME, the
+//       temp directory, the locale, the toolchains' own variables) plus the four names in
+//       COMMAND_ENV below. A value of your own goes in the command: -- env NAME=value <cmd>.
 //
 // In order:
 //   1. Fork source. MAINNET_FORK_RPC_URL names one (or several, comma-separated). With
@@ -24,7 +27,8 @@
 //   3. The gate. A loopback HTTP server between Anvil and the sources. It passes on the read
 //      methods in READ_METHODS and refuses everything else, counts every method, and is the
 //      only process that holds a source's URL (a source named by MAINNET_FORK_RPC_URL is
-//      shown as "source 0", never by URL). A write refused by the gate fails the run. The
+//      shown as "source 0", never by URL). A refused method fails the run unless it is one
+//      of the few in KNOWN_REFUSALS, which a fork is known to ask and which change nothing. The
 //      gate is also what pins the block: it answers eth_blockNumber with the pinned number
 //      and reads "latest", "pending", "safe" and "finalized" as that block, so behind it the
 //      chain ends there.
@@ -36,7 +40,7 @@
 //      network/mainnet/economics.json, reads back, runs the staking smoke, writes the
 //      "mainnet-fork" record into <dir> and runs the command while its fork is up.
 //   6. The verdict. A pass needs the command to exit 0, the lifecycle's last line to name all
-//      five steps, and the gate to have refused no write.
+//      five steps, and the gate to have refused nothing outside KNOWN_REFUSALS.
 //
 // Exit codes: 0 pass (or SKIP), 1 the lifecycle or the deploy failed, 3 no fork source
 // answered (before or during the run). SHADENET_REQUIRE_FORK=1 turns every SKIP into a
@@ -50,6 +54,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { pubkeyToOnion } from "../packages/node/lib/directory.mjs";
+import { forkOutProblem } from "./deploy-contracts.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 export const MAINNET_CHAIN_ID = 1;
@@ -71,18 +76,17 @@ export const READ_METHODS = new Set([
   "eth_getStorageAt", "eth_getProof", "eth_getAccount", "eth_getAccountInfo", "eth_getTransactionByHash", "eth_getTransactionReceipt",
   "eth_getLogs", "eth_call",
 ]);
-// Methods that change a chain, sign with a node's key or drive a node. One of these at the
-// gate means something tried to write to the source.
-const WRITE_METHOD = /^(eth_send|eth_sign|eth_submit|personal_|wallet_|anvil_|evm_|hardhat_|engine_|admin_|miner_|txpool_|debug_)/;
-// Anvil (1.10 and later) asks its fork source these two, to learn whether the source is itself
-// an Anvil. They change nothing. The gate does not pass them on (mainnet is not an Anvil, and
-// a "method not found" is what a mainnet endpoint answers), and they are not writes.
-export const SOURCE_PROBES = new Set(["anvil_metadata", "anvil_nodeInfo"]);
+// What a fork is known to ask of its source besides reads, each refused here and none passed
+// on. anvil_metadata and anvil_nodeInfo: Anvil (1.10 and later) asking whether its source is
+// itself an Anvil. eth_getBlockAccessList: Anvil 1.10 asking for a block's access list, which
+// it does without. Mainnet endpoints answer all three with "method not found", as the gate
+// does. Any OTHER refused method fails the run (verdict): the list is exact names, so a
+// write spelled another way, or a method nobody has looked at, is never waved through.
+export const KNOWN_REFUSALS = new Set(["anvil_metadata", "anvil_nodeInfo", "eth_getBlockAccessList"]);
 export function classifyMethod(method) {
   if (typeof method === "string" && READ_METHODS.has(method)) return "read";
-  if (typeof method === "string" && SOURCE_PROBES.has(method)) return "other";
-  if (typeof method === "string" && WRITE_METHOD.test(method)) return "write";
-  return "other";
+  if (typeof method === "string" && KNOWN_REFUSALS.has(method)) return "known";
+  return "refused";
 }
 
 // How far behind the pinned block a source must still serve state: about three and a half
@@ -190,7 +194,7 @@ export function pinParams(params, pinnedNumber) {
 // block or older state); anything else is refused here and counted.
 export async function startGate(sources, { pinned, rounds = 3, waitMs = 1500, timeoutMs = 30_000, fetchImpl = fetch } = {}) {
   if (!Number.isSafeInteger(pinned?.number) || pinned.number < 0) throw new Error("the gate needs the pinned block");
-  const stats = { passed: new Map(), refusedWrites: new Map(), refusedOther: new Map(), perSource: sources.map(() => 0), sourceFailures: 0, unanswered: 0 };
+  const stats = { passed: new Map(), refused: new Map(), refusedKnown: new Map(), perSource: sources.map(() => 0), sourceFailures: 0, unanswered: 0 };
   const bump = (map, key) => map.set(key, (map.get(key) || 0) + 1);
   let preferred = 0;
   async function forward(request) {
@@ -217,7 +221,7 @@ export async function startGate(sources, { pinned, rounds = 3, waitMs = 1500, ti
     const method = request?.method;
     const kind = classifyMethod(method);
     if (kind !== "read") {
-      bump(kind === "write" ? stats.refusedWrites : stats.refusedOther, String(method));
+      bump(kind === "known" ? stats.refusedKnown : stats.refused, typeof method === "string" ? method : `(not a method name: ${JSON.stringify(method) ?? "none"})`);
       return { jsonrpc: "2.0", id, error: { code: -32601, message: `fork gate: ${method} is not passed on to the fork source (reads only)` } };
     }
     bump(stats.passed, method);
@@ -281,8 +285,8 @@ export const LIFECYCLE_OK = `MEMBER LIFECYCLE OK on ${FORK_NETWORK} (chain id ${
 
 // What the run amounts to, from the command's exit code, its output and the gate's counters.
 export function verdict({ status, output, custom, stats }) {
-  const writes = [...stats.refusedWrites.keys()];
-  if (writes.length) return { code: 1, line: `FAIL: a write was sent towards the fork source and refused by the gate: ${writes.join(", ")}. The source was not changed, but nothing in this run may try.` };
+  const refused = [...stats.refused.keys()];
+  if (refused.length) return { code: 1, line: `FAIL: the gate refused ${refused.map((method) => JSON.stringify(method)).join(", ")} on the way to the fork source. Nothing reached the source, but a run asks it for reads only (and the ${KNOWN_REFUSALS.size} methods in KNOWN_REFUSALS, which a fork is known to ask); anything else is treated as an attempt to write.` };
   if (status !== 0) {
     if (stats.unanswered > 0) return { code: EXIT_NO_SOURCE, line: `FORK SOURCE UNAVAILABLE: the run stopped (exit ${status}) after the fork source left ${stats.unanswered} request${stats.unanswered === 1 ? "" : "s"} unanswered. This is the mainnet endpoint failing, not a lifecycle failure.` };
     return { code: 1, line: `FAIL: ${custom ? "the command" : "the fork lifecycle"} exited ${status ?? "on a signal"}` };
@@ -295,6 +299,11 @@ export function verdict({ status, output, custom, stats }) {
 }
 
 const freePort = () => new Promise((done) => { const s = createServer(); s.listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => done(port)); }); });
+
+// What the lifecycle is handed from the caller's environment on top of deploy-contracts' own
+// short list: where the two Rust binaries are, and the two settings that turn a SKIP inside
+// the lifecycle into a failure. None of them names an endpoint, a key or a network.
+export const COMMAND_ENV = ["SHADE_TREE_RUST_BIN", "SHADE_TREE_GATEWAY_CMD", "SHADENET_REQUIRE_FOUNDRY", "SHADENET_REQUIRE_NETNS"];
 
 function parseArgs(argv) {
   const opts = { work: null, command: null };
@@ -312,6 +321,13 @@ async function main() {
   let opts;
   try { opts = parseArgs(process.argv.slice(2)); } catch (error) { console.error(`fork-lifecycle: ${error.message}\nusage: node scripts/fork-lifecycle.mjs [--work <dir>] [-- <command> [args]]`); process.exit(2); }
   if (opts.help) { console.log("usage: node scripts/fork-lifecycle.mjs [--work <dir>] [-- <command> [args]]\nMAINNET_FORK_RPC_URL names the mainnet endpoint to fork; SHADENET_REQUIRE_FORK=1 also tries the public ones and turns a SKIP into a failure."); return; }
+  // The work directory is held to the rule of deploy-contracts --fork-out, before anything
+  // is looked up or created: the template and the fork's record are written under it.
+  const workProblem = (dir) => forkOutProblem(dir, { networkRoot: join(ROOT, "network"), manifestPath: join(ROOT, "deploy/v4/public-stake-v1-bytecode.json"), option: "--work" });
+  if (opts.work) {
+    const misplaced = workProblem(opts.work);
+    if (misplaced) { console.error(`fork-lifecycle: ${misplaced}`); process.exit(2); }
+  }
   const required = process.env.SHADENET_REQUIRE_FORK === "1";
   const skip = (reason) => {
     if (required) { console.log(`FAIL: SHADENET_REQUIRE_FORK=1 and the fork lifecycle cannot run: ${reason}`); process.exit(1); }
@@ -335,7 +351,10 @@ async function main() {
   }
   console.log(`fork-lifecycle: forking chain id ${MAINNET_CHAIN_ID} at finalized block ${pinned.number} (${pinned.hash}), read through ${usable.map((s) => s.label.split(" (")[0]).join(", ")}`);
 
+  // Asked again now, after the minutes the source checks can take, and of a temp directory too.
   const work = opts.work ?? mkdtempSync(join(tmpdir(), "shadenet-fork-lifecycle-"));
+  const misplacedNow = workProblem(work);
+  if (misplacedNow) { console.error(`fork-lifecycle: ${misplacedNow}`); process.exit(2); }
   mkdirSync(work, { recursive: true });
   const forkOut = join(work, "fork");
   // No child of this run gets a source's URL or a deploy RPC from the caller's environment.
@@ -344,7 +363,14 @@ async function main() {
 
   const gate = await startGate(usable, { pinned });
   let anvil = null;
+  let deploy = null;
   let code = 1;
+  // A signal ends the run and leaves nothing running: deploy-contracts is handed the signal
+  // (it stops its own fork and the command), this script's Anvil is stopped, and the gate
+  // goes with this process.
+  const onSignal = (signal) => { deploy?.kill(signal); anvil?.kill(); process.exit(signal === "SIGINT" ? 130 : 143); };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
   try {
     const port = await freePort();
     const outer = `http://127.0.0.1:${port}`;
@@ -385,18 +411,20 @@ async function main() {
 
     const custom = opts.command !== null;
     const command = opts.command ?? ["bash", join(ROOT, "crates/shadenet-rln/interop/member-lifecycle-run.sh"), "--record", join(forkOut, "deployment.json"), "--expect-chain", String(MAINNET_CHAIN_ID)];
-    const deploy = spawn(process.execPath, [
+    deploy = spawn(process.execPath, [
       join(ROOT, "scripts/deploy-contracts.mjs"), "--network", "mainnet", "--rpc-url", outer, "--fork", "--fork-out", forkOut,
+      ...COMMAND_ENV.flatMap((name) => ["--fork-env", name]),
       "--record-template", templatePath, "--gateway-registry", receipt.contractAddress, "--", ...command,
     ], { cwd: ROOT, env, stdio: ["ignore", "pipe", "inherit"] });
     let output = "";
     deploy.stdout.on("data", (chunk) => { process.stdout.write(chunk); output = (output + chunk.toString("utf8")).slice(-4_000_000); });
     const status = await new Promise((done) => deploy.on("close", (exit) => done(exit)));
+    deploy = null;
 
     const { stats } = gate;
     const list = (map) => [...map].sort(([a], [b]) => a.localeCompare(b)).map(([method, n]) => `${method} x${n}`).join(", ") || "none";
     console.log(`fork-lifecycle: the fork source was asked: ${list(stats.passed)}`);
-    console.log(`fork-lifecycle: refused by the gate: writes: ${list(stats.refusedWrites)}; other methods: ${list(stats.refusedOther)}`);
+    console.log(`fork-lifecycle: refused by the gate: ${list(stats.refused)}; refused and known to be harmless: ${list(stats.refusedKnown)}`);
     console.log(`fork-lifecycle: answered by ${usable.map((s, i) => `${s.label.split(" (")[0]} x${stats.perSource[i]}`).join(", ")}; ${stats.sourceFailures} failed attempt${stats.sourceFailures === 1 ? "" : "s"}, ${stats.unanswered} request${stats.unanswered === 1 ? "" : "s"} left unanswered`);
     if (existsSync(join(forkOut, "deployment.json"))) {
       const record = JSON.parse(readFileSync(join(forkOut, "deployment.json"), "utf8"));
