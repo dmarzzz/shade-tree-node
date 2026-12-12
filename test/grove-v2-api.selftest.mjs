@@ -56,6 +56,11 @@ const onchain = {
     paid: { status: "available", finalizedSlashes: 5 },
   },
 };
+const chainOne = { ...onchain, source: { ...onchain.source, chainId: 1 } };
+for (const network of ["sepolia", "unknown"]) {
+  assert.throws(() => buildPublicGroveSnapshot({ directory, observedAt: NOW, network, relay, onchain: chainOne }), /invalid public onchain aggregate/);
+}
+assert.equal(buildPublicGroveSnapshot({ directory, observedAt: NOW, network: "mainnet", relay, onchain: chainOne }).onchain.source.chainId, 1);
 const unsigned = buildPublicGroveSnapshot({ directory, observedAt: NOW, network: "sepolia", relay, onchain });
 const snapshot = attestPublicGroveSnapshot(unsigned, privateKey);
 
@@ -71,6 +76,7 @@ assert.equal(validGroveV2Snapshot(staleRelay, { now: NOW.getTime() }), false, "s
 assert.equal(verifyGroveV2Snapshot({ ...snapshot, relay: { ...relay, minimumCohort: 6 } }, publicKey), false, "relay metadata is signed");
 assert.equal(verifyGroveV2Snapshot({ ...snapshot, onchain: { ...onchain, delayHours: 7 } }, publicKey), false, "onchain metadata is signed");
 assert.equal(validGroveV2Snapshot({ ...snapshot, onchain: { ...onchain, payer: "forbidden" } }, { now: NOW.getTime() }), false, "onchain exact keys reject identity metadata");
+assert.equal(validGroveV2Snapshot({ ...snapshot, onchain: chainOne }, { now: NOW.getTime() }), false, "the Sepolia route refuses a chain-1 observation");
 const relayOnly = attestPublicGroveSnapshot(buildPublicGroveSnapshot({ directory, observedAt: NOW, network: "sepolia", relay }), privateKey);
 assert.equal(validGroveV2Snapshot(relayOnly, { now: NOW.getTime() }), true, "relay-only v2 remains compatible");
 assert.equal(JSON.stringify(snapshot).includes("nodeId"), false);

@@ -1,3 +1,5 @@
+import { matchesGroveChain } from "../grove/onchain.js";
+
 const U64_MAX = (1n << 64n) - 1n;
 const UINT256_MAX = (1n << 256n) - 1n;
 const HASH = /^0x[0-9a-f]{64}$/;
@@ -28,7 +30,7 @@ function validCountMetric(value, key, minimumCohort) {
     && value.status === "suppressed" && value.suppressionReason === "minimum-cohort";
 }
 
-export function validPublicOnchain(value, observedAt) {
+export function validPublicOnchain(value, observedAt, expectedChainId) {
   const generatedAt = isoMillis(value?.generatedAt);
   const finalizedAt = isoMillis(value?.source?.finalizedBlockTime);
   if (!exactKeys(value, ["definition", "generatedAt", "delayHours", "minimumCohort", "source", "membership", "settlements", "enforcement"])
@@ -37,7 +39,7 @@ export function validPublicOnchain(value, observedAt) {
     || !Number.isInteger(value.delayHours) || value.delayHours < 6
     || !Number.isInteger(value.minimumCohort) || value.minimumCohort < 5
     || !exactKeys(value.source, ["chainId", "finalizedBlock", "finalizedBlockHash", "finalizedBlockTime", "finalityConfirmations"])
-    || value.source.chainId !== 11155111
+    || !matchesGroveChain(value.source.chainId, expectedChainId)
     || decimalU64(value.source.finalizedBlock) === null || !HASH.test(value.source.finalizedBlockHash)
     || !Number.isFinite(finalizedAt) || finalizedAt > generatedAt - value.delayHours * 60 * 60_000
     || !Number.isInteger(value.source.finalityConfirmations) || value.source.finalityConfirmations < 1

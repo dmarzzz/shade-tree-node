@@ -30,8 +30,8 @@ export const STAKE_PROFILE_CHAINS = freeze({
 //     the keys are decided, not that anyone decided to spend real ETH.
 // A chain with no row, or a row that does not say `realValue: false`, counts as real value.
 export const STAKE_CHAINS = freeze({
-  11155111: { name: "Sepolia", realValue: false },
-  1: { name: "Ethereum mainnet", realValue: true },
+  11155111: { network: "sepolia", name: "Sepolia", realValue: false },
+  1: { network: "mainnet", name: "Ethereum mainnet", realValue: true },
 });
 
 // Chains where a network may be marked as a rehearsal. Testnets only: on a chain where the bond
