@@ -138,7 +138,8 @@ The knobs, all optional except the record (`shadenet-node help` lists them; the 
 [CONFIG.md](CONFIG.md#operator-front-door-shadenet-node)): `SHADENET_ADMIT` (staked, invited,staked, staked,paid),
 `SHADENET_MEMBERS_FILE`, `SHADENET_ALLOW` / `SHADENET_DENY` / `SHADENET_DENY_FILE` (egress policy and a
 blocklist file), `SHADENET_WEIGHT` (how much traffic lands here), `SHADENET_CONNS` / `SHADENET_SESSIONS` /
-`SHADENET_BANDWIDTH` (concurrent tunnels, live session books, bytes per second), `SHADENET_CANARY` (drain
+`SHADENET_BANDWIDTH` (concurrent tunnels, live session books, bytes per second), `SHADENET_EGRESS_JITTER_MS`
+(a random wait before each tunnel's first response bytes, off unless set), `SHADENET_CANARY` (drain
 while probes from this address are challenged), `SHADENET_PROFILE` (`home` presets those five for a
 residential connection; see [HOME-NODE.md](HOME-NODE.md)), `SHADENET_REGION`, `SHADENET_METRICS` (loopback port or off), `SHADENET_LOG`,
 `SHADENET_OPERATOR_KEY_FILE` or `SHADENET_OPERATOR` + `SHADENET_OPERATOR_SIG`, `SHADENET_POW`. The same
