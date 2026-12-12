@@ -248,6 +248,12 @@ SHADENET_REQUIRE_FORK=1 node scripts/fork-lifecycle.mjs
 node scripts/fork-lifecycle.mjs -- <command> [args]
 ```
 
+A command of your own gets `SHADENET_FORK_DIR`, `SHADENET_FORK_RECORD`, `SHADENET_FORK_RPC_URL`
+and `SHADENET_FORK_CHAIN_ID`, and not your shell's environment (see "What the command is given"
+below). `--work <dir>` names the directory the run writes into; it is held to the rule of
+`--fork-out` and refused, before anything is created, when it lies in or leads into `network/`,
+`deploy/` or the checkout.
+
 It needs `anvil`, `forge`, `cast`, Node and a Rust toolchain (the lifecycle builds `shadenet`
 and `shadenet-node` unless `SHADE_TREE_RUST_BIN` and `SHADE_TREE_GATEWAY_CMD` name them). With no
 endpoint named and no `SHADENET_REQUIRE_FORK`, it prints `SKIP` and exits 0.
@@ -261,8 +267,11 @@ What happens, in order:
 2. **The gate.** A loopback server between Anvil and the endpoints. It passes on a fixed list
    of read methods, answers `eth_blockNumber` with the pinned block and reads `latest`,
    `pending`, `safe` and `finalized` as that block. Every other method is refused there and
-   counted; one refused write fails the run. It is the only process that holds an endpoint's
-   URL.
+   counted, and a refused method fails the run, whatever its name and however it is spelled.
+   The only exceptions are three exact names a fork is known to ask its source and that change
+   nothing: `anvil_metadata`, `anvil_nodeInfo` and `eth_getBlockAccessList` (`KNOWN_REFUSALS` in
+   the script). They are refused too and listed apart. The gate is the only process that holds
+   an endpoint's URL.
 3. **The fork.** An Anvil that forks the gate, on 127.0.0.1, chain id 1. A real
    GatewayRegistry is created on it from this checkout's build.
 4. **Deploy and record.** `scripts/deploy-contracts.mjs --network mainnet --fork --fork-out
@@ -271,7 +280,8 @@ What happens, in order:
    writes into `<dir>` what a real deploy would have written under `network/`: `deployment.json`
    (network `mainnet-fork`, the fork's own loopback URL as its only endpoint),
    `contracts-deploy.json` and `libraries.json`. The command runs while that fork is up and the
-   fork is stopped when it ends.
+   fork is stopped when it ends, or when the run is interrupted: SIGINT or SIGTERM to the
+   driver or to `deploy-contracts.mjs` stops the command and every Anvil the run started.
 5. **The lifecycle.** `crates/shadenet-rln/interop/member-lifecycle-run.sh --record
    <dir>/deployment.json --expect-chain 1`. Every client call is `shadenet --network <record>`;
    the node gets the record's set, chain id, RPC, deploy block and rate policy.
@@ -288,15 +298,51 @@ Then, still on chain id 1: `register-member` with no key named must offer a fund
 own (exit 4) and must not pick Anvil's published account, which the client uses by itself on
 chain id 31337 only; `exit-member` with no key must ask for one.
 
+The two proofs of the slash step name one epoch, and the node takes an epoch until the end of
+the one after it. The pair therefore starts in the first five seconds of an epoch (the script
+waits for the next one otherwise), which leaves it 115 of the 120 seconds; each proof took about
+20 seconds on a hosted runner. The run prints how long the pair took and what was left.
+
 **No Sepolia path.** Every client call is given the record and nothing else: the script clears
 the caller's `SHADE_TREE_*` and `SHADENET_*` settings and points the config directories at an
-empty one. Everything the run and the node print is kept, and the run fails if any of it names
-Sepolia or chain id 11155111. In CI (`SHADENET_REQUIRE_NETNS=1`) the lifecycle also runs in a
-network namespace whose only live interface is loopback
-(`crates/shadenet-rln/interop/loopback-only.sh`), with one relay to the fork's RPC port, so the
-client and the node cannot reach the bundled record's endpoints or any other host; a client
-started there with no record must fail, as a control. On a machine without that (macOS, or Linux
-without passwordless `sudo`) the run says the network was not blocked.
+empty one. Everything the run writes goes under one work directory: its whole output, the node's
+log, the output of every client call (enroll, member-status, egress, the refused withdrawal),
+the identities, the node's settings and whatever the client keeps as config, state or cache.
+Before the run ends every text file there is read, and the run fails if one names Sepolia or
+its chain id, written as 11155111 or as 0xaa36a7 (as a number of its own, not as the same
+digits inside a longer number or a hex string). In CI
+(`SHADENET_REQUIRE_NETNS=1`) the lifecycle also runs in a network namespace whose only live
+interface is loopback (`crates/shadenet-rln/interop/loopback-only.sh`), with one relay to the
+fork's RPC port, so the client and the node cannot reach the bundled record's endpoints or any
+other host; a client started there with no record must fail, as a control. With that setting a
+run that cannot enter such a namespace, or does not end in one, fails. Without it, on a machine
+that cannot do this (macOS, or Linux without passwordless `sudo`), the run says the network was
+not blocked.
+
+**What the command is given.** The command of `--fork-out` (the lifecycle, or one of your own)
+does not inherit the environment of the shell that started the run. `deploy-contracts.mjs`
+builds it: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, the temp directory, the locale (`LANG`,
+`LANGUAGE`, `LC_*`), `TERM`, `TZ`, `NO_COLOR`, `FORCE_COLOR`, `CI`, the Rust and Node toolchains'
+own variables (`CARGO_HOME`, `RUSTUP_HOME`, `RUSTUP_TOOLCHAIN`, `CARGO_TARGET_DIR`,
+`CARGO_INCREMENTAL`, `CARGO_BUILD_JOBS`, `CARGO_TERM_COLOR`, `RUSTFLAGS`, `NODE_OPTIONS`,
+`NODE_PATH`), `SSL_CERT_FILE` and `SSL_CERT_DIR`, then the four `SHADENET_FORK_*` names, and `SHADE_TREE_RPC_URL` and `SHADENET_RPC_URL` set to the fork's URL. So an endpoint, a
+deploy or signing key, a network name, a record or a contract address exported in your shell
+(`SHADE_TREE_RPC_URL`, `SHADE_TREE_DEPLOYER_KEY`, `ETH_RPC_URL`, `FOUNDRY_*` and the like) does
+not reach the command, and a tool of this repository that falls back to the environment for its
+RPC lands on the fork. The Rust client prefers `SHADE_TREE_RPC_URL` to the record's endpoint,
+which is why inheriting it would let a command send to the chain the caller had exported.
+
+To hand one more variable on, name it: `--fork-env NAME` (repeatable, `--fork-out` only). A name
+that can carry an endpoint, a key, a network, a record, a chain or a contract is refused
+(anything with `RPC`, `URL`, `ENDPOINT`, `HOST`, `KEY`, `SECRET`, `MNEMONIC`, `SEED`, `PASSWORD`,
+`TOKEN`, `CREDENTIAL`, `NETWORK`, `RECORD`, `CHAIN`, `CONTRACT` or `PROXY` in it, and the
+`FOUNDRY_`, `ETH_`, `SHADENET_FORK_`, `ETHERSCAN`, `SOPS_`, `AWS_` and `DAPP_` families). The
+driver passes four names this way: `SHADE_TREE_RUST_BIN`, `SHADE_TREE_GATEWAY_CMD`,
+`SHADENET_REQUIRE_FOUNDRY` and `SHADENET_REQUIRE_NETNS`. A value the rule refuses, or any other
+value, can still be given on purpose in the command itself: `-- env NAME=value <command>`. What
+this does not cover: files. A config file in your `HOME` is still there for a command of your
+own to read (the lifecycle points the client's config, state and cache directories at empty
+ones).
 
 What this does not show: the client dials the node over plain TCP (`--plain-tcp`, debug builds
 only), so no onion service, Elder Tree, directory or heartbeat is involved, and session tickets
@@ -310,7 +356,11 @@ anything about what mainnet will have.
 **Why a fork record cannot become a network.** It is never written under `network/`: the name
 `mainnet-fork` exists only in the file in `<dir>`, `--fork-out` refuses a directory in or around
 `network/`, `deploy/` or the bytecode manifest, and nothing in the repository is called
-`network/mainnet-fork`. Its only RPC endpoint is `http://127.0.0.1:<port>`, which the fleet
+`network/mainnet-fork`. The rule is applied to the path as written and to the path as the file
+system resolves it, so a symbolic link is judged by where it leads (the directory itself, one
+of its parents, or a link that leads back into the checkout), and it is applied again after the
+directory is made, right before the three files are written; a file name that is itself a link
+is refused. Its only RPC endpoint is `http://127.0.0.1:<port>`, which the fleet
 preflight refuses in a record (`rpcUrl` must be credential-free https). `--fork-out` goes with
 `--fork` only: combined with `--broadcast` or `--from-broadcast` it is a usage error, so it is no
 way around the production gate or the launch approval.

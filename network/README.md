@@ -88,7 +88,9 @@ That forks Ethereum mainnet on an Anvil it starts on 127.0.0.1 (chain id 1 kept,
 endpoint only read from), deploys the staking contracts there, writes the `mainnet-fork` record
 with the fork's own loopback URL as its only endpoint, and runs stake, prove, slash, exit and
 withdraw with the Rust client and the Rust node, each given that record. With no endpoint named
-it prints `SKIP`. A `mainnet-fork` record can be read by a client or a node on the machine that
+it prints `SKIP`. The directory the record goes into is checked as the file system resolves it,
+so a symbolic link that leads into `network/` or `deploy/` is refused like the directory itself.
+A `mainnet-fork` record can be read by a client or a node on the machine that
 made it and nowhere else: its endpoint is a loopback `http` URL, which the fleet preflight refuses,
 and the chain it describes is gone when the run ends. What the run proves and what it leaves
 out is in [`docs/ONCHAIN-DEPLOY.md`](../docs/ONCHAIN-DEPLOY.md), "The lifecycle on a mainnet

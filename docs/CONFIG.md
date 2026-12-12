@@ -50,8 +50,31 @@ nothing is read from it and no transaction is sent to it, the log names it once 
 endpoint; with none on the record's chain the on-chain root source fails as it does when every
 endpoint is down. An endpoint that gives no chain id serves nothing either and is asked again the
 next time it is tried. An explicit `SHADE_TREE_RPC_URL` is held to the same chain. No variable
-turns this off. A node run without a record (the advanced layer alone) names no chain, is not
-bound, and says so in a startup warning.
+turns this off. A node run without a record (the advanced layer alone) is bound to the chain
+`SHADE_TREE_CHAIN_ID` names; with that unset too it names no chain, is not bound, and says so in
+a startup warning. A node started from a record with `SHADE_TREE_CHAIN_ID` (or
+`SHADENET_CHAIN_ID`) set to another chain than the record's does not start: the error names both
+chains and both sources. The record supplies the variable itself, so this happens only when the
+operator set it.
+
+Which setups this changes, since the node did not read the variable before:
+
+- `shade-tree node` with `SHADE_TREE_NETWORK` set. The router fills `SHADE_TREE_CHAIN_ID` from
+  that network's record and starts the Rust node, which is now bound to that chain. With the
+  record's own RPC and set nothing changes. With `SHADE_TREE_RPC_URL` overridden to an endpoint
+  on another chain (for a set of your own there, named with `SHADE_TREE_GROUP_CONTRACT`), the
+  node used to run and read that chain; now it refuses every endpoint, and with no member file
+  it stops at startup with `every on-chain root source failed its first read`. To run it on
+  the other chain, say so: set `SHADE_TREE_CHAIN_ID` to that chain (an explicit value is kept,
+  the record does not replace it).
+- A node whose environment already carried `SHADE_TREE_CHAIN_ID` for the registration commands
+  (`register-member`, `register-gateway`) is bound to it too.
+- A node started from `SHADENET_RECORD` in an environment where `SHADE_TREE_CHAIN_ID` or
+  `SHADENET_CHAIN_ID` names another chain than the record's used to start, bound to the record's
+  chain. Now it does not start, and the error says which two chains were named. Unset the
+  variable, or point `SHADENET_RECORD` at the record of the chain you mean.
+- The units `bootstrap.sh` and the ansible role write never set the variable. Nothing changes
+  for them, and a Rust node started from such an environment without a record stays unbound.
 
 Fixed inside the image: the node listens on `127.0.0.1:8443`, Tor's SOCKS on `127.0.0.1:9050`,
 no inbound ports (the node is an onion service). `node.toml` is a flat file of `key = "value"`
@@ -205,7 +228,7 @@ Read by `packages/node/lib/gateway-registry.mjs` (StakeVerifier), `packages/node
 | `SHADE_TREE_GATEWAY_REGISTRY` | (unset; falls back to `network/<SHADE_TREE_NETWORK>/contracts.json` `contracts.gatewayRegistry`, then `deployed.local.json`) | `GatewayRegistry` contract address (required for `onchain` stake mode and `register-gateway`). | gateway-registry, register-gateway | `--gateway-registry` |
 | `SHADE_TREE_STAKE_ALLOWLIST` | (unset → everyone staked) | Comma-separated operator addresses treated as staked in `mock` mode; empty means open dev (all staked). | gateway-registry (mock) | `--stake-allowlist` |
 | `SHADE_TREE_STAKE_CACHE_MS` | `15000` | TTL of the on-chain `isStaked` result cache (keeps heartbeat storms cheap). | gateway-registry (onchain) | (none) |
-| `SHADE_TREE_CHAIN_ID` | the network record's staking chain | Expected chain for `register-member` and `register-gateway`. Both refuse to sign, before a key is chosen, if the RPC's `eth_chainId` differs. Unset, the chain comes from the `SHADE_TREE_NETWORK` record, then from a local `contracts/deployed.local.json`; with none of those a loopback RPC that reports chain id 31337 (a local development chain) is accepted as it is, and any other RPC must report the bundled network's chain. A `SHADE_TREE_NETWORK` whose record names no chain (a typo, a retired record, one not live yet) never falls back to the bundled network's chain: set this variable. So a custom contract and RPC on another chain needs this set (`packages/node/lib/registration-chain.mjs`). The Rust node reads it too when it is started without a deployment record (the advanced layer): every RPC endpoint must then report this chain before it serves a block, a log or a slash, exactly as a record's chain binds a node started from `SHADENET_RECORD`. With a record the record's chain is used and this variable does not replace it. Unset and with no record, the node is not bound and says so once at startup. | member registration, register-gateway, the Rust node without a record | (none) |
+| `SHADE_TREE_CHAIN_ID` | the network record's staking chain | Expected chain for `register-member` and `register-gateway`. Both refuse to sign, before a key is chosen, if the RPC's `eth_chainId` differs. Unset, the chain comes from the `SHADE_TREE_NETWORK` record, then from a local `contracts/deployed.local.json`; with none of those a loopback RPC that reports chain id 31337 (a local development chain) is accepted as it is, and any other RPC must report the bundled network's chain. A `SHADE_TREE_NETWORK` whose record names no chain (a typo, a retired record, one not live yet) never falls back to the bundled network's chain: set this variable. So a custom contract and RPC on another chain needs this set (`packages/node/lib/registration-chain.mjs`). The Rust node reads it too when it is started without a deployment record (the advanced layer): every RPC endpoint must then report this chain before it serves a block, a log or a slash, exactly as a record's chain binds a node started from `SHADENET_RECORD`. With a record the record's chain is used; this variable does not replace it, and a value that names another chain is a startup error that names both. Unset and with no record, the node is not bound and says so once at startup. `shade-tree node` with `SHADE_TREE_NETWORK` fills it from the record, so that node is bound (see "Which setups this changes" above). | member registration, register-gateway, the Rust node without a record | (none) |
 | `SHADE_TREE_STAKE_PROFILE` | bundled public profile or unset | Selects protocol-specific client safety defaults. `public-stake-v1` pins on-chain leaf discovery to `finalized`; generic `shade-tree leaves` retains its explicit-tooling `latest` default. | client, member registration | (none) |
 | `SHADE_TREE_FRESHNESS_ROOTS` | unset | Optional legacy cap on accepted roots inside the freshness window, including current. Unset retains every root the provider observes for the full wall-clock window; setting a finite cap can evict a still-fresh proof during rapid churn. | root-provider | (none) |
 | `SHADE_TREE_ROOT_FRESHNESS_SECONDS` | `SHADE_TREE_EPOCH_SECONDS` | Hard wall-clock lifetime for superseded roots and last-known-good RPC snapshots. Expiry progresses even when the set is otherwise idle. Must fit inside the deployed set's unbonding safety margin. | root-provider | (none) |
