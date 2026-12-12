@@ -69,7 +69,16 @@
 //                            fork's library addresses (libraries.json) are written. It must lie
 //                            outside the network directory and the manifest's directory. The
 //                            command gets SHADENET_FORK_DIR, SHADENET_FORK_RECORD,
-//                            SHADENET_FORK_RPC_URL and SHADENET_FORK_CHAIN_ID.
+//                            SHADENET_FORK_RPC_URL and SHADENET_FORK_CHAIN_ID. It does NOT get
+//                            this process's environment: only the names in FORK_ENV_KEPT below
+//                            (PATH, HOME, the temp directory, the locale, the Rust and Node
+//                            toolchain's own variables) are handed on, and SHADE_TREE_RPC_URL and
+//                            SHADENET_RPC_URL are set to the fork. No RPC endpoint, key or
+//                            network selector of the caller's reaches the command.
+//   --fork-env <NAME>        with --fork-out, repeatable: hand the caller's NAME on to the
+//                            command as well. A name that can carry an endpoint, a key or a
+//                            network selector is refused (forkEnvProblem). For a value of the
+//                            command's own, write it in the command: -- env NAME=value <command>.
 //   --deploy-libraries       deploy the two Poseidon libraries (with --fork or --broadcast)
 //   --verify                 after --broadcast or --from-broadcast: source-verify on Sourcify, and
 //                            on Etherscan when ETHERSCAN_API_KEY is set
@@ -98,9 +107,9 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { createServer } from "node:net";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Interface, JsonRpcProvider, Transaction, Wallet, getAddress } from "ethers";
 import { validateDeploymentRecord as validateClientRecord } from "../packages/node/lib/network-record.mjs";
@@ -143,7 +152,7 @@ export function parseArgs(argv, env = process.env) {
     network: null, chainId: null, rpcUrls: env.SHADE_TREE_RPC_URL ? rpcList(env.SHADE_TREE_RPC_URL) : null, recordRpcUrls: null,
     recordTemplate: null, gatewayRegistry: null, deployLibraries: false, fork: false, broadcast: false, fromBroadcast: null,
     verify: false, keyFromSops: null, networkRoot: join(ROOT, "network"), manifestPath: join(ROOT, "deploy/v4/public-stake-v1-bytecode.json"),
-    forkOut: null, forkCommand: null,
+    forkOut: null, forkCommand: null, forkEnv: [],
   };
   // Everything after a bare "--" is the command a --fork-out run keeps the fork up for.
   const split = argv.indexOf("--");
@@ -163,6 +172,7 @@ export function parseArgs(argv, env = process.env) {
     else if (arg === "--deploy-libraries") opts.deployLibraries = true;
     else if (arg === "--fork") opts.fork = true;
     else if (arg === "--fork-out") opts.forkOut = resolve(value());
+    else if (arg === "--fork-env") opts.forkEnv.push(value());
     else if (arg === "--broadcast") opts.broadcast = true;
     else if (arg === "--from-broadcast") opts.fromBroadcast = value();
     else if (arg === "--verify") opts.verify = true;
@@ -175,6 +185,8 @@ export function parseArgs(argv, env = process.env) {
   // The fork-out mode exists on a fork only. With --broadcast or --from-broadcast these flags are
   // a usage error, so nothing here is a second way to send to a chain.
   if (!opts.fork && (opts.forkOut !== null || opts.forkCommand !== null)) throw new Error("--fork-out and a command after -- apply to --fork only");
+  if (opts.forkEnv.length && opts.forkOut === null) throw new Error("--fork-env names a variable for the command of a --fork-out run; it applies with --fork-out only");
+  for (const name of opts.forkEnv) { const problem = forkEnvProblem(name); if (problem) throw new Error(problem); }
   if (opts.forkOut !== null && opts.deployLibraries) throw new Error("--fork-out writes the record of a contract deploy; it does not go with --deploy-libraries");
   if (opts.forkOut !== null && !opts.forkCommand?.length) throw new Error("--fork-out needs the command to run while the fork is up: --fork-out <dir> -- <command> [args]");
   if (opts.forkCommand !== null && opts.forkOut === null) throw new Error("a command after -- needs --fork-out <dir>: the command reads the fork's record from there");
@@ -480,18 +492,98 @@ export function draftRecordErrors(template, econ, { chainId, recordRpcUrls, gate
 
 const within = (dir, path) => { const rel = relative(dir, path); return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel)); };
 
+// A path as the file system resolves it, for a path that may not exist yet: the real path of
+// its nearest existing ancestor (symbolic links followed) with the missing rest appended. A
+// link that points nowhere throws: nothing may be created through it.
+export function resolvedPath(path) {
+  let current = resolve(path);
+  const rest = [];
+  for (;;) {
+    let exists = true;
+    try { lstatSync(current); } catch { exists = false; }
+    if (exists) return join(realpathSync(current), ...rest);
+    const parent = dirname(current);
+    if (parent === current) return join(current, ...rest);
+    rest.unshift(basename(current));
+    current = parent;
+  }
+}
+
 // Where a fork may write. Never in or around the network directory (the committed one or the
 // one this run reads), never in the repository's deploy directory and never the directory that
 // holds the bytecode manifest: a fork's record and addresses describe a chain that stops
-// existing when the run ends.
-export function forkOutProblem(dir, { networkRoot, manifestPath }) {
+// existing when the run ends. The test is made on the paths as written and again on the paths
+// as the file system resolves them, so a symbolic link (the directory itself, one of its
+// parents, or a link that leads back into the checkout) is judged by where it leads.
+export function forkOutProblem(dir, { networkRoot, manifestPath, option = "--fork-out" }) {
   const own = "Name a directory of its own, for example one from mktemp -d";
+  let real;
+  try { real = resolvedPath(dir); } catch (error) { return `${option} ${dir} cannot be resolved (${error.code || error.message}); nothing is created through a link that leads nowhere. ${own}`; }
+  const resolved = (path) => { try { return resolvedPath(path); } catch { return resolve(path); } };
+  const named = real === resolve(dir) ? dir : `${dir} (which is ${real})`;
   for (const [kept, what] of [[networkRoot, "the network directory"], [join(ROOT, "network"), "the repository's network directory"], [join(ROOT, "deploy"), "the repository's deploy directory"]]) {
-    if (within(kept, dir)) return `--fork-out ${dir} is inside ${what} (${kept}); a fork writes nothing there. ${own}`;
-    if (within(dir, kept)) return `--fork-out ${dir} holds ${what} (${kept}); a fork writes nothing there. ${own}`;
+    for (const [at, keptAt] of [[resolve(dir), resolve(kept)], [real, resolved(kept)]]) {
+      if (within(keptAt, at)) return `${option} ${named} is inside ${what} (${kept}); a fork writes nothing there. ${own}`;
+      if (within(at, keptAt)) return `${option} ${named} holds ${what} (${kept}); a fork writes nothing there. ${own}`;
+    }
   }
-  if (within(dir, manifestPath)) return `--fork-out ${dir} holds the bytecode manifest (${manifestPath}); a fork writes nothing there. ${own}`;
+  for (const [at, manifestAt] of [[resolve(dir), resolve(manifestPath)], [real, resolved(manifestPath)]]) {
+    if (within(at, manifestAt)) return `${option} ${named} holds the bytecode manifest (${manifestPath}); a fork writes nothing there. ${own}`;
+  }
   return null;
+}
+
+// The last look before the fork's files are written: the directory exists by now, so the rule
+// above is asked again of what it has become, and no file about to be written may already be
+// there as a symbolic link (a write would follow it to wherever it points).
+export function forkWriteProblem(dir, files, places) {
+  const misplaced = forkOutProblem(dir, places);
+  if (misplaced) return misplaced;
+  for (const file of files) {
+    let link = false;
+    try { link = lstatSync(file).isSymbolicLink(); } catch { /* not there yet: the usual case */ }
+    if (link) return `${file} is a symbolic link; a fork's files are not written through one`;
+  }
+  return null;
+}
+
+// ---- the environment of the command a fork is kept up for -----------------------------------
+
+// What the command gets from this process's environment, and nothing else: where programs and
+// the home directory are, the temp directory, the locale and terminal, and the variables the
+// Rust and Node toolchains read to find themselves. No RPC endpoint, no key and no network
+// selector is on this list, so none of the caller's can reach the command by being exported:
+// a client that prefers SHADE_TREE_RPC_URL over the record would otherwise sign for whatever
+// chain the caller had named as the fork's source.
+export const FORK_ENV_KEPT = [
+  "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TMP", "TEMP", "LANG", "LANGUAGE", "TERM", "TZ", "NO_COLOR", "FORCE_COLOR", "CI",
+  "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_TARGET_DIR", "CARGO_INCREMENTAL", "CARGO_BUILD_JOBS", "CARGO_TERM_COLOR", "RUSTFLAGS",
+  "NODE_OPTIONS", "NODE_PATH", "SSL_CERT_FILE", "SSL_CERT_DIR",
+];
+const FORK_ENV_KEPT_PREFIX = /^LC_[A-Z]+$/;
+// Names --fork-env will not hand on, whatever the caller says: anything that reads as an
+// endpoint, a key or secret, or a choice of network, chain, record or contract, and the
+// families that configure where a tool sends (FOUNDRY_*, ETH_*) or that this script sets.
+const FORK_ENV_REFUSED = /RPC|URL|ENDPOINT|HOST|KEY|SECRET|MNEMONIC|SEED|PASSWORD|PASSPHRASE|TOKEN|CREDENTIAL|NETWORK|RECORD|CHAIN|CONTRACT|PROXY/i;
+const FORK_ENV_REFUSED_FAMILY = /^(FOUNDRY_|ETH_|SHADENET_FORK_|ETHERSCAN|SOPS_|AWS_|DAPP_)/i;
+export function forkEnvProblem(name) {
+  if (typeof name !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return `--fork-env ${name}: not a variable name`;
+  if (FORK_ENV_REFUSED.test(name) || FORK_ENV_REFUSED_FAMILY.test(name)) return `--fork-env ${name}: a variable that can name an endpoint, a key or a network is not handed to the command of a fork. The fork's own endpoint and record are in SHADENET_FORK_RPC_URL and SHADENET_FORK_RECORD`;
+  return null;
+}
+// The command's whole environment. SHADE_TREE_RPC_URL and its SHADENET_ twin are set to the
+// fork, so a tool of this repository that falls back to the environment lands on the fork.
+export function forkCommandEnv(env, { passed = [], dir, recordPath, url, chainId }) {
+  const out = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (value === undefined) continue;
+    if (FORK_ENV_KEPT.includes(name) || FORK_ENV_KEPT_PREFIX.test(name)) out[name] = value;
+  }
+  for (const name of passed) {
+    if (forkEnvProblem(name)) continue;
+    if (env[name] !== undefined) out[name] = env[name];
+  }
+  return { ...out, SHADENET_FORK_DIR: dir, SHADENET_FORK_RECORD: recordPath, SHADENET_FORK_RPC_URL: url, SHADENET_FORK_CHAIN_ID: String(chainId), SHADE_TREE_RPC_URL: url, SHADENET_RPC_URL: url };
 }
 
 // The record of a fork: the record this deploy built, under the name "<network>-fork" and with
@@ -817,7 +909,15 @@ async function startFork(forkUrl) {
   const port = await freePort();
   const url = `http://127.0.0.1:${port}`;
   const anvil = spawn("anvil", ["--fork-url", forkUrl, "--host", "127.0.0.1", "--port", String(port), "--silent"], { stdio: "ignore" });
-  const fork = { url, stop: () => { anvil.kill(); if (activeFork === fork) activeFork = null; } };
+  // A signal must not leave the fork running either. While the fork is up, SIGINT and SIGTERM
+  // stop it (and the command it is kept up for, when one is running) and end this process.
+  const onSignal = (signal) => { fork.child?.kill(signal); fork.stop(); process.exit(signal === "SIGINT" ? 130 : 143); };
+  const fork = {
+    url, child: null,
+    stop: () => { anvil.kill(); process.off("SIGINT", onSignal); process.off("SIGTERM", onSignal); if (activeFork === fork) activeFork = null; },
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
   activeFork = fork;
   for (let i = 0; i < 300; i++) {
     try { await rpc(url, "eth_chainId"); return fork; } catch { await new Promise((r) => setTimeout(r, 200)); }
@@ -1305,16 +1405,33 @@ async function main() {
       // network/ goes to the caller's directory instead, pointed at the fork.
       const forkRecord = forkRecordOf(record, { forkUrl: url });
       const recordPath = join(opts.forkOut, "deployment.json");
+      const auditPath = join(opts.forkOut, "contracts-deploy.json");
+      const librariesPath = join(opts.forkOut, "libraries.json");
+      // Asked again here, minutes after the first time and right before the writes: once before
+      // the directory is made (nothing is created through a link that appeared meanwhile) and
+      // once after, of the directory and of each file about to be written.
+      const before = forkOutProblem(opts.forkOut, opts);
+      if (before) fail(before);
       mkdirSync(opts.forkOut, { recursive: true });
+      const moved = forkWriteProblem(opts.forkOut, [recordPath, auditPath, librariesPath], opts);
+      if (moved) fail(moved);
       writeFileSync(recordPath, JSON.stringify(forkRecord, null, 2) + "\n");
-      writeFileSync(join(opts.forkOut, "contracts-deploy.json"), JSON.stringify({ ...audit, network: forkRecord.network, fork: { rpcUrl: url } }, null, 2) + "\n");
-      writeFileSync(join(opts.forkOut, "libraries.json"), JSON.stringify({ chainId, libraries: pinnedLibraries, note: "the Poseidon libraries the fork's contracts are linked against; the bytecode manifest was not changed" }, null, 2) + "\n");
+      writeFileSync(auditPath, JSON.stringify({ ...audit, network: forkRecord.network, fork: { rpcUrl: url } }, null, 2) + "\n");
+      writeFileSync(librariesPath, JSON.stringify({ chainId, libraries: pinnedLibraries, note: "the Poseidon libraries the fork's contracts are linked against; the bytecode manifest was not changed" }, null, 2) + "\n");
       console.log(`  wrote the ${forkRecord.network} record, contracts-deploy.json and libraries.json into ${opts.forkOut}`);
       console.log(`deploy-contracts: the fork stays up at ${url} (chain ${chainId}) for: ${opts.forkCommand.join(" ")}`);
-      const command = spawnSync(opts.forkCommand[0], opts.forkCommand.slice(1), {
-        stdio: "inherit",
-        env: { ...process.env, SHADENET_FORK_DIR: opts.forkOut, SHADENET_FORK_RECORD: recordPath, SHADENET_FORK_RPC_URL: url, SHADENET_FORK_CHAIN_ID: String(chainId) },
+      // Not spawnSync: this process must stay able to take a signal while the command runs,
+      // or the fork would outlive it. The command gets a built environment, not this one.
+      const command = await new Promise((done) => {
+        const child = spawn(opts.forkCommand[0], opts.forkCommand.slice(1), {
+          stdio: "inherit",
+          env: forkCommandEnv(process.env, { passed: opts.forkEnv, dir: opts.forkOut, recordPath, url, chainId }),
+        });
+        fork.child = child;
+        child.once("error", (error) => done({ error }));
+        child.once("exit", (status, signal) => done({ status, signal }));
       });
+      fork.child = null;
       if (command.error) fail(`could not run ${opts.forkCommand[0]}: ${command.error.message}`);
       console.log(`deploy-contracts: the command ended (${command.signal ? `signal ${command.signal}` : `exit ${command.status}`}); stopping the fork`);
       process.exitCode = command.status ?? 1;

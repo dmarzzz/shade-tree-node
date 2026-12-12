@@ -9,10 +9,10 @@
 //   node scripts/deploy-contracts.selftest.mjs
 
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, fsyncSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Transaction, Wallet } from "ethers";
 import {
@@ -20,7 +20,7 @@ import {
   deployedFromBroadcast, draftRecordErrors, expectedChainId, gasGate, gatewayRegistryProblem, launchApprovalProblem, launchGate, CHECKPOINT_MODE, checkpointModeProblem, libraryCheckpointProblems, outstandingCreation, recordThenSubmit, writeFileAtomic,
   libraryDeployGas, parseArgs, productionGate, recordEndpointName, recordEndpointProblems, recordEndpointReadBack, recordRpcUrlsFor, registryAnswerProblem,
   sourcifyVerifyUrl, stakedRoot, templateProblems, validateEconomics,
-  FORK_SUFFIX, forkOutProblem, forkRecordOf, forkRecordShapeErrors, isLoopbackUrl, recordShapeErrors,
+  FORK_ENV_KEPT, FORK_SUFFIX, forkCommandEnv, forkEnvProblem, forkOutProblem, forkRecordOf, forkRecordShapeErrors, forkWriteProblem, isLoopbackUrl, recordShapeErrors, resolvedPath,
 } from "./deploy-contracts.mjs";
 import { validateDeploymentRecord as preflightRecord } from "../deploy/v4/preflight.mjs";
 
@@ -657,6 +657,7 @@ ok(libraryDeployGas([16_569_787n, 25_864_500n]) === (16_569_787n * 13n) / 10n + 
 console.log("a fork kept up for a command (--fork-out):");
 {
   const forkArgs = (...extra) => parseArgs(["--network", "mainnet", "--fork", ...extra], {});
+  const forkUrlOf = (port) => `http://127.0.0.1:${port}`;
   const kept = forkArgs("--fork-out", "/tmp/fork-out", "--", "bash", "run.sh", "--flag");
   ok(kept.forkOut === "/tmp/fork-out" && JSON.stringify(kept.forkCommand) === JSON.stringify(["bash", "run.sh", "--flag"]) && kept.fork && !kept.broadcast && kept.fromBroadcast === null, "--fork-out <dir> -- <command> parses; everything after -- is the command, flags included");
   ok(forkArgs().forkOut === null && forkArgs().forkCommand === null, "a plain --fork run has neither");
@@ -679,7 +680,95 @@ console.log("a fork kept up for a command (--fork-out):");
   ok(/holds the network directory/.test(forkOutProblem(ROOT, places) || "") && /holds the network directory/.test(forkOutProblem("/tmp/rehearsal", elsewhere) || "") && /holds/.test(forkOutProblem("/", places) || ""), "a directory that contains the network directory or the manifest is refused too: the checkout itself, a rehearsal's own root, the file system root");
   ok(forkOutProblem("/tmp/fork-out", places) === null && forkOutProblem(join(ROOT, "cache/fork"), places) === null && forkOutProblem(join(ROOT, "network-fork"), places) === null && forkOutProblem("/tmp/rehearsal/fork-out", elsewhere) === null, "a directory of its own is accepted: a sibling whose name only starts like the network directory, and a sibling of a rehearsal's network directory and manifest");
 
-  const forkUrl = "http://127.0.0.1:49152";
+  // The same rule on the paths as the file system resolves them: a symbolic link is judged by
+  // where it leads. Each case is asked of the function and of the command itself, and the
+  // repository's network directory is compared before and after.
+  {
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), "shadenet-fork-out-")));
+    const repoNetwork = () => spawnSync("git", ["status", "--porcelain", "--untracked-files=all", "network", "deploy"], { cwd: ROOT, encoding: "utf8" }).stdout;
+    const before = repoNetwork();
+    try {
+      const own = { networkRoot: join(tmp, "network"), manifestPath: join(tmp, "manifest/pins.json") };
+      mkdirSync(join(tmp, "network/mainnet"), { recursive: true });
+      mkdirSync(join(tmp, "manifest"));
+      mkdirSync(join(tmp, "plain"));
+      mkdirSync(join(tmp, "links"));
+      symlinkSync(join(tmp, "network/mainnet"), join(tmp, "links/to-network"));
+      symlinkSync(join(ROOT, "network/mainnet"), join(tmp, "links/to-repo-network"));
+      symlinkSync(join(ROOT, "deploy"), join(tmp, "links/to-repo-deploy"));
+      symlinkSync(join(tmp, "links"), join(tmp, "links-again"));
+      symlinkSync(dirname(ROOT), join(tmp, "repo-parent"));
+      symlinkSync(join(tmp, "manifest"), join(tmp, "links/to-manifest-dir"));
+      symlinkSync(join(tmp, "nowhere"), join(tmp, "links/dangling"));
+      symlinkSync(join(tmp, "plain"), join(tmp, "links/to-plain"));
+      const cases = [
+        ["a link to the run's network directory", join(tmp, "links/to-network"), /is inside the network directory/],
+        ["a new directory below such a link", join(tmp, "links/to-network/fork"), /is inside the network directory/],
+        ["a link to the repository's network/mainnet", join(tmp, "links/to-repo-network"), /is inside the repository's network directory/],
+        ["a link to the repository's deploy directory", join(tmp, "links/to-repo-deploy"), /is inside the repository's deploy directory/],
+        ["a link whose parent is itself a link", join(tmp, "links-again/to-network"), /is inside the network directory/],
+        ["a path through a link to the checkout's parent", join(tmp, "repo-parent", basename(ROOT), "network/mainnet-fork"), /is inside the repository's network directory/],
+        ["a link to the directory that holds the manifest", join(tmp, "links/to-manifest-dir"), /holds the bytecode manifest/],
+        ["a link that leads nowhere", join(tmp, "links/dangling"), /cannot be resolved/],
+      ];
+      for (const [what, dir, pattern] of cases) {
+        const problem = forkOutProblem(dir, own) || "";
+        ok(pattern.test(problem) && /Name a directory of its own/.test(problem), `--fork-out as ${what} is refused`);
+      }
+      ok(forkOutProblem(join(tmp, "links/to-plain"), own) === null && forkOutProblem(join(tmp, "links/to-plain/new/deeper"), own) === null && forkOutProblem(join(tmp, "plain"), own) === null, "a link to a directory of its own is accepted, and so is a path that does not exist yet below it");
+      ok(resolvedPath(join(tmp, "links-again/to-network/a/b")) === join(tmp, "network/mainnet/a/b") && resolvedPath(join(tmp, "plain/x")) === join(tmp, "plain/x"), "a path that does not exist yet resolves through its nearest existing ancestor");
+      ok(/--work .* is inside the repository's network directory/.test(forkOutProblem(join(tmp, "links/to-repo-network"), { ...own, option: "--work" }) || ""), "the message names the option it was asked for");
+
+      // The command itself, asked with each link that leads into this checkout: refused before
+      // any RPC call (the endpoint named here does not exist), nothing created.
+      const run = (dir) => spawnSync(process.execPath, [join(ROOT, "scripts/deploy-contracts.mjs"), "--network", "mainnet", "--rpc-url", "http://127.0.0.1:1", "--fork", "--fork-out", dir, "--", "true"], { cwd: ROOT, encoding: "utf8" });
+      for (const dir of [join(tmp, "links/to-repo-network"), join(tmp, "links/to-repo-deploy"), join(tmp, "links-again/to-repo-network"), join(tmp, "repo-parent", basename(ROOT), "network/mainnet-fork"), join(tmp, "links/to-repo-network/fork")]) {
+        const r = run(dir);
+        ok(r.status === 1 && /a fork writes nothing there/.test(r.stderr) && repoNetwork() === before && !existsSync(join(ROOT, "network/mainnet-fork")) && !existsSync(join(ROOT, "network/mainnet/fork")), `the command refuses --fork-out ${dir.slice(tmp.length + 1)} and nothing appears under network/ or deploy/`);
+      }
+
+      // The last look before the writes: the directory again, and each file's own name.
+      const files = ["deployment.json", "contracts-deploy.json", "libraries.json"].map((name) => join(tmp, "plain", name));
+      ok(forkWriteProblem(join(tmp, "plain"), files, own) === null, "a plain directory with none of the three files in it may be written");
+      writeFileSync(files[1], "{}\n");
+      ok(forkWriteProblem(join(tmp, "plain"), files, own) === null, "a file left there by an earlier run is overwritten");
+      symlinkSync(join(tmp, "network/mainnet/deployment.json"), files[0]);
+      ok(/deployment\.json is a symbolic link/.test(forkWriteProblem(join(tmp, "plain"), files, own) || ""), "a file name that is a symbolic link is refused: the write would land where it points");
+      ok(/is inside the network directory/.test(forkWriteProblem(join(tmp, "links/to-network"), [], own) || ""), "and a directory that has become a link into the network directory is refused at that point too");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+
+  // The command's environment is built, not inherited.
+  {
+    const caller = {
+      PATH: "/usr/bin:/bin", HOME: "/home/op", TMPDIR: "/tmp/x", LANG: "en_US.UTF-8", LC_ALL: "C", TERM: "xterm", CARGO_HOME: "/home/op/.cargo", NODE_OPTIONS: "--max-old-space-size=4096",
+      SHADE_TREE_RPC_URL: "https://mainnet.example.test/key", SHADENET_RPC_URL: "https://mainnet.example.test/key", MAINNET_FORK_RPC_URL: "https://mainnet.example.test/key",
+      ETH_RPC_URL: "https://eth.example.test/key", FOUNDRY_ETH_RPC_URL: "https://foundry.example.test/key", HTTPS_PROXY: "http://proxy.example.test:3128",
+      SHADE_TREE_DEPLOYER_KEY: "0x" + "aa".repeat(32), SHADE_TREE_SMOKE_KEY: "0x" + "bb".repeat(32), SHADENET_REGISTER_KEY: "0x" + "cc".repeat(32), SHADE_TREE_SLASH_KEY: "0x" + "dd".repeat(32),
+      ETHERSCAN_API_KEY: "etherscan", SOPS_AGE_KEY_FILE: "/home/op/keys.txt", SHADE_TREE_NETWORK: "sepolia", SHADENET_RECORD: "/etc/shadenet/deployment.json", SHADE_TREE_GROUP_CONTRACT: "0x" + "ee".repeat(20),
+      SHADE_TREE_CHAIN_ID: "11155111", SHADE_TREE_RUST_BIN: "/opt/shadenet", SHADENET_FORK_RPC_URL: "https://stale.example.test", SOMETHING_ELSE: "x",
+    };
+    const fork = { dir: "/tmp/fork-out", recordPath: "/tmp/fork-out/deployment.json", url: forkUrlOf(49152), chainId: 1 };
+    const built = forkCommandEnv(caller, fork);
+    const callerValues = new Set(Object.entries(caller).filter(([name]) => !FORK_ENV_KEPT.includes(name) && name !== "LC_ALL").map(([, value]) => value));
+    ok(!Object.values(built).some((value) => callerValues.has(value)), "nothing the caller exported beyond the short list reaches the command: no endpoint, key, proxy, network, record or contract");
+    ok(Object.keys(built).filter((name) => /RPC|URL/.test(name)).sort().join() === "SHADENET_FORK_RPC_URL,SHADENET_RPC_URL,SHADE_TREE_RPC_URL" && built.SHADE_TREE_RPC_URL === fork.url && built.SHADENET_RPC_URL === fork.url && built.SHADENET_FORK_RPC_URL === fork.url, "SHADE_TREE_RPC_URL and SHADENET_RPC_URL are set to the fork, so a tool that falls back to the environment lands there");
+    ok(built.SHADENET_FORK_DIR === fork.dir && built.SHADENET_FORK_RECORD === fork.recordPath && built.SHADENET_FORK_CHAIN_ID === "1", "the fork's directory, record and chain id are named");
+    ok(built.PATH === caller.PATH && built.HOME === caller.HOME && built.TMPDIR === caller.TMPDIR && built.LANG === caller.LANG && built.LC_ALL === "C" && built.CARGO_HOME === caller.CARGO_HOME && built.NODE_OPTIONS === caller.NODE_OPTIONS, "PATH, HOME, the temp directory, the locale and the toolchains' own variables are kept");
+    ok(Object.keys(built).sort().join() === ["CARGO_HOME", "HOME", "LANG", "LC_ALL", "NODE_OPTIONS", "PATH", "SHADENET_FORK_CHAIN_ID", "SHADENET_FORK_DIR", "SHADENET_FORK_RECORD", "SHADENET_FORK_RPC_URL", "SHADENET_RPC_URL", "SHADE_TREE_RPC_URL", "TERM", "TMPDIR"].join(), "and that is the whole of it");
+    ok(!FORK_ENV_KEPT.some((name) => /SHADE|ETH|FOUNDRY|RPC|URL|ENDPOINT|KEY|SECRET|TOKEN|PASSWORD|NETWORK|RECORD|CONTRACT|PROXY/.test(name)) && FORK_ENV_KEPT.length === 27 && new Set(FORK_ENV_KEPT).size === 27, "the short list holds 27 names and none that can carry an endpoint, a key or a network");
+    const passed = forkCommandEnv(caller, { ...fork, passed: ["SHADE_TREE_RUST_BIN", "SOMETHING_ELSE", "NOT_SET", "SHADE_TREE_RPC_URL", "SHADE_TREE_DEPLOYER_KEY"] });
+    ok(passed.SHADE_TREE_RUST_BIN === "/opt/shadenet" && passed.SOMETHING_ELSE === "x" && !("NOT_SET" in passed) && passed.SHADE_TREE_RPC_URL === fork.url && !("SHADE_TREE_DEPLOYER_KEY" in passed), "a name passed with --fork-env is handed on when it is set; an endpoint or key name is not, even if it got this far");
+    for (const name of ["SHADE_TREE_RPC_URL", "SHADENET_RPC_URL", "MAINNET_FORK_RPC_URL", "ETH_RPC_URL", "FOUNDRY_PROFILE", "SHADE_TREE_DEPLOYER_KEY", "SHADE_TREE_SMOKE_KEY", "SHADENET_REGISTER_KEY", "ETHERSCAN_API_KEY", "SOPS_AGE_KEY_FILE", "SHADE_TREE_NETWORK", "SHADENET_NETWORK", "SHADENET_RECORD", "SHADE_TREE_GROUP_CONTRACT", "SHADE_TREE_CHAIN_ID", "HTTPS_PROXY", "shade_tree_rpc_url", "SHADENET_FORK_DIR", "MNEMONIC", "A B", ""]) {
+      ok(forkEnvProblem(name) !== null && /apply|not handed|not a variable name/.test(message(() => forkArgs("--fork-out", "/tmp/fork-out", "--fork-env", name, "--", "true")) || "x"), `--fork-env ${JSON.stringify(name)} is refused`);
+    }
+    for (const name of ["SHADE_TREE_RUST_BIN", "SHADE_TREE_GATEWAY_CMD", "SHADENET_REQUIRE_FOUNDRY", "SHADENET_REQUIRE_NETNS", "MY_FLAG"]) ok(forkEnvProblem(name) === null, `--fork-env ${name} is accepted`);
+    ok(JSON.stringify(forkArgs("--fork-out", "/tmp/fork-out", "--fork-env", "A", "--fork-env", "B", "--", "true").forkEnv) === JSON.stringify(["A", "B"]) && /applies with --fork-out only/.test(message(() => forkArgs("--fork-env", "A"))) && /needs a value/.test(message(() => forkArgs("--fork-out", "/tmp/fork-out", "--fork-env", "--", "true"))), "--fork-env repeats, and it is a usage error without --fork-out");
+  }
+
+  const forkUrl = forkUrlOf(49152);
   const public_ = buildRecord(pending, { staked: root(["https://rpc.example.test"]), gatewayRegistry: REGISTRY, commit: "a".repeat(40), version: "9.9.9" });
   const onFork = buildRecord(pending, { staked: root([forkUrl]), gatewayRegistry: REGISTRY, commit: "a".repeat(40), version: "9.9.9" });
   const forkRecord = forkRecordOf(onFork, { forkUrl });
@@ -702,11 +791,15 @@ console.log("a fork kept up for a command (--fork-out):");
   const at = (needle) => mainText.indexOf(needle);
   ok(at("if ((opts.broadcast || opts.fromBroadcast) && isRealValueChain(chainId)) {") > 0 && !/forkOut[^\n]*launch|launch[^\n]*forkOut|forkOut[^\n]*productionGate/.test(SOURCE) && at("const gate = productionGate(opts, econ, lock, chainId);") < at("forkOutProblem(opts.forkOut, opts)"), "the launch approval and the production gate read nothing of the fork-out flags: they are asked as before, first");
   const forkBranch = mainText.slice(at("    if (fork) {\n      console.log(\"  fork rehearsal: running the staking smoke"), at("    mkdirSync(netDir, { recursive: true });"));
-  const writes = forkBranch.match(/writeFileSync\((recordPath|join\(opts\.forkOut, "[a-z-]+\.json"\)),/g) || [];
-  ok(forkBranch.includes("if (!opts.forkOut) return;") && writes.length === 3 && (forkBranch.match(/writeFileSync\(|renameSync\(|writeFileAtomic\(/g) || []).length === 3 && forkBranch.includes('const recordPath = join(opts.forkOut, "deployment.json");') && !/netDir|manifestPath/.test(forkBranch.replace("nothing written under network/", "")), "a fork run writes three files, all into --fork-out, and the fork branch names neither the network directory nor the manifest");
+  const writes = forkBranch.match(/writeFileSync\((recordPath|auditPath|librariesPath),/g) || [];
+  ok(forkBranch.includes('const auditPath = join(opts.forkOut, "contracts-deploy.json");') && forkBranch.includes('const librariesPath = join(opts.forkOut, "libraries.json");') && forkBranch.includes("if (!opts.forkOut) return;") && writes.length === 3 && (forkBranch.match(/writeFileSync\(|renameSync\(|writeFileAtomic\(/g) || []).length === 3 && forkBranch.includes('const recordPath = join(opts.forkOut, "deployment.json");') && !/netDir|manifestPath/.test(forkBranch.replace("nothing written under network/", "")), "a fork run writes three files, all into --fork-out, and the fork branch names neither the network directory nor the manifest");
   ok(/process\.exitCode = command\.status \?\? 1;\n      return;\n    \}\s*$/.test(forkBranch), "the fork branch always returns before the code that writes a network's record, and the command's exit code is the run's");
   ok(at("if (!isLoopbackUrl(url)) fail(") > at("const fork = opts.fork ? await startFork(rpcUrls[0]) : null;") && at("if (!isLoopbackUrl(url)) fail(") < at('spawnSync("forge", ["script"') && /spawn\("anvil", \["--fork-url", forkUrl, [^\n]*"--host", "127\.0\.0\.1", "--port", String\(port\)/.test(SOURCE) && /const url = `http:\/\/127\.0\.0\.1:\$\{port\}`;\n  const anvil = spawn\("anvil"/.test(SOURCE), "the fork is an Anvil this script starts on 127.0.0.1, and a --fork-out run checks that before forge is given its URL");
-  ok(/SHADENET_FORK_DIR: opts\.forkOut, SHADENET_FORK_RECORD: recordPath, SHADENET_FORK_RPC_URL: url, SHADENET_FORK_CHAIN_ID: String\(chainId\)/.test(forkBranch) && at("const command = spawnSync(opts.forkCommand[0]") > at('if (smoke.status !== 0) fail("staking smoke failed on the fork");'), "the command runs after the smoke with the fork's directory, record, URL and chain id in its environment");
+  const spawned = forkBranch.slice(forkBranch.indexOf("const child = spawn(opts.forkCommand[0]"));
+  ok(/env: forkCommandEnv\(process\.env, \{ passed: opts\.forkEnv, dir: opts\.forkOut, recordPath, url, chainId \}\),/.test(spawned) && !/\.\.\.process\.env/.test(forkBranch.slice(forkBranch.indexOf("if (!opts.forkOut) return;"))) && at("const child = spawn(opts.forkCommand[0]") > at('if (smoke.status !== 0) fail("staking smoke failed on the fork");'), "the command runs after the smoke with a built environment: this process's own is not spread into it");
+  const lastLook = forkBranch.indexOf("const moved = forkWriteProblem(opts.forkOut, [recordPath, auditPath, librariesPath], opts);");
+  ok(forkBranch.indexOf("const before = forkOutProblem(opts.forkOut, opts);") > 0 && forkBranch.indexOf("const before = forkOutProblem(opts.forkOut, opts);") < forkBranch.indexOf("mkdirSync(opts.forkOut, { recursive: true });") && forkBranch.indexOf("mkdirSync(opts.forkOut, { recursive: true });") < lastLook && lastLook < forkBranch.indexOf("writeFileSync(recordPath") && forkBranch.includes("if (moved) fail(moved);") && forkBranch.includes("if (before) fail(before);"), "the directory is asked about again before it is made and once more, with the three file names, right before the writes");
+  ok(/process\.on\("SIGINT", onSignal\);\n  process\.on\("SIGTERM", onSignal\);/.test(SOURCE) && /const onSignal = \(signal\) => \{ fork\.child\?\.kill\(signal\); fork\.stop\(\); process\.exit\(/.test(SOURCE) && /fork\.child = child;/.test(forkBranch) && !/spawnSync\(opts\.forkCommand/.test(SOURCE), "while a fork is up SIGINT and SIGTERM stop it and the command, and the command is not run with spawnSync (which would hold the signal back)");
   ok(!existsSync(join(ROOT, "network/mainnet-fork")), "no network/mainnet-fork directory is committed: the name exists only in a fork's own directory");
 }
 
