@@ -25,11 +25,6 @@ function validMetric(value, key, minimumCohort) {
     && value.status === "suppressed" && value.suppressionReason === "minimum-cohort";
 }
 
-// The site ships without the node package. The Grove selftest compares these IDs with the stake profile.
-export function matchesGroveChain(chainId, expectedChainId) {
-  return (chainId === 11155111 || chainId === 1) && (expectedChainId === undefined || chainId === expectedChainId);
-}
-
 export function validPublicOnchain(value, observedAt, expectedChainId) {
   const generatedAt = isoMillis(value?.generatedAt);
   const finalizedAt = isoMillis(value?.source?.finalizedBlockTime);
@@ -39,7 +34,8 @@ export function validPublicOnchain(value, observedAt, expectedChainId) {
     || !Number.isInteger(value.delayHours) || value.delayHours < 6
     || !Number.isInteger(value.minimumCohort) || value.minimumCohort < 5
     || !exactKeys(value.source, ["chainId", "finalizedBlock", "finalizedBlockHash", "finalizedBlockTime", "finalityConfirmations"])
-    || !matchesGroveChain(value.source.chainId, expectedChainId) || decimalU64(value.source.finalizedBlock) === null
+    || ![11155111, 1].includes(value.source.chainId)
+    || (expectedChainId !== undefined && value.source.chainId !== expectedChainId) || decimalU64(value.source.finalizedBlock) === null
     || !/^0x[0-9a-f]{64}$/.test(value.source.finalizedBlockHash) || !Number.isFinite(finalizedAt)
     || finalizedAt > generatedAt - value.delayHours * 60 * 60_000
     || !Number.isInteger(value.source.finalityConfirmations) || value.source.finalityConfirmations < 1

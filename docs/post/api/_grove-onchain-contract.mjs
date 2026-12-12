@@ -1,5 +1,3 @@
-import { matchesGroveChain } from "../grove/onchain.js";
-
 const U64_MAX = (1n << 64n) - 1n;
 const UINT256_MAX = (1n << 256n) - 1n;
 const HASH = /^0x[0-9a-f]{64}$/;
@@ -39,7 +37,8 @@ export function validPublicOnchain(value, observedAt, expectedChainId) {
     || !Number.isInteger(value.delayHours) || value.delayHours < 6
     || !Number.isInteger(value.minimumCohort) || value.minimumCohort < 5
     || !exactKeys(value.source, ["chainId", "finalizedBlock", "finalizedBlockHash", "finalizedBlockTime", "finalityConfirmations"])
-    || !matchesGroveChain(value.source.chainId, expectedChainId)
+    || ![11155111, 1].includes(value.source.chainId)
+    || (expectedChainId !== undefined && value.source.chainId !== expectedChainId)
     || decimalU64(value.source.finalizedBlock) === null || !HASH.test(value.source.finalizedBlockHash)
     || !Number.isFinite(finalizedAt) || finalizedAt > generatedAt - value.delayHours * 60 * 60_000
     || !Number.isInteger(value.source.finalityConfirmations) || value.source.finalityConfirmations < 1
