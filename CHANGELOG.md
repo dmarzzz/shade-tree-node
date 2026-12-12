@@ -145,6 +145,11 @@ countdown against a controlled clock.
   keyless endpoints, one 13 minute window with 3 Tor exits per endpoint. Through Tor one endpoint
   served everything a client reads.
 
+### Grove on-chain activity for mainnet and Sepolia (#478 MN1)
+
+The observer verifies the chain ID of every RPC before reading history and reads counters
+at the same delayed block as its logs. A Sepolia snapshot can only include Sepolia activity.
+
 ### Durable spent-state snapshots (#502)
 
 Both node runtimes sync the snapshot file before replacement and sync the parent directory

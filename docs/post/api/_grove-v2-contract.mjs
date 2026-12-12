@@ -106,7 +106,7 @@ export function validGroveV2Snapshot(value, { now = Date.now(), maxAgeMs = 60 * 
     && value.privacy.stablePositions === false && value.privacy.futureSharedStatsMinReportingNodes === 5
     && historyValid && isoMillis(history.at(-1).at) === observedAt
     && validRelay(value.relay, observedAt)
-    && (!hasOnchain || validPublicOnchain(value.onchain, observedAt))
+    && (!hasOnchain || validPublicOnchain(value.onchain, observedAt, 11155111))
     && exactKeys(value.attestation, ["algorithm", "keyId", "signature"])
     && value.attestation.algorithm === "Ed25519" && value.attestation.keyId === GROVE_KEY_ID
     && /^[A-Za-z0-9+/]{86}==$/.test(value.attestation.signature);
