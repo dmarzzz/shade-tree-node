@@ -71,7 +71,7 @@
     "dev:offline": "bash scripts/dev-offline.sh"
   },
   "dependencies": {
-    "@noble/curves": "2.4.0",
+    "@noble/curves": "2.5.0",
     "@noble/hashes": "2.4.0",
     "ethers": "^6.17.0",
     "js-sha3": "^0.16.0",
