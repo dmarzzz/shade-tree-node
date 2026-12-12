@@ -123,8 +123,9 @@ pub(crate) enum ProviderConfig {
 /// Everything an on-chain root source needs (`SHADE_TREE_ADMIT` names `staked` or `paid`).
 pub(crate) struct ChainConfig {
     /// `SHADE_TREE_CHAIN_ID`: the chain the RPC endpoints must report. A node started from a
-    /// deployment record takes the record's chain instead (`Config::bound_chain`); this is how a
-    /// node run from the advanced layer alone names one.
+    /// deployment record takes the record's chain (`Config::bound_chain`) and does not start
+    /// when this names another (`Config::chain_agreement`); this is how a node run from the
+    /// advanced layer alone names one.
     pub(crate) chain_id: Option<u64>,
     pub(crate) provider: ProviderConfig,
     pub(crate) contracts: Vec<Contract>,
@@ -265,7 +266,9 @@ impl Config {
             })?;
             derived.insert("SHADE_TREE_GW_OPERATOR_KEY".into(), key);
         }
-        let mut config = Self::resolve(&Vars::Derived(derived))?;
+        let vars = Vars::Derived(derived);
+        let mut config = Self::resolve(&vars)?;
+        Self::chain_agreement(&vars, &record)?;
         config.operator = Some(Operator {
             state_dir: knobs.state.clone(),
             hs_dir,
@@ -285,6 +288,28 @@ impl Config {
         let resolved = knobs::load(&|name| std::env::var(name).ok()).ok()?;
         resolved.knobs.record.as_ref()?;
         Some(resolved.knobs.log_parts())
+    }
+
+    /// A deployment record and `SHADE_TREE_CHAIN_ID` that name different chains: the node does
+    /// not start. Nothing says which of the two the operator meant, and a node bound to the
+    /// wrong one either refuses every endpoint or reads another chain's set. The values the
+    /// record itself supplies agree with it by construction (`record::derive_env`), so this
+    /// fires only for a variable the operator set, under either spelling.
+    fn chain_agreement(vars: &Vars, record: &Record) -> Result<(), Error> {
+        let (Some(of_record), Some(raw)) = (
+            record.chain_id.filter(|id| *id > 0),
+            non_empty_text(vars.get("CHAIN_ID")?),
+        ) else {
+            return Ok(());
+        };
+        match raw.parse::<u64>() {
+            Ok(named) if named != of_record => Err(Error::Setting {
+                name: "SHADE_TREE_CHAIN_ID",
+                message: format!("SHADE_TREE_CHAIN_ID names chain {named} and the deployment record (SHADENET_RECORD) names chain {of_record}; a node is bound to one chain. Unset SHADE_TREE_CHAIN_ID to run on the record's chain, or point SHADENET_RECORD at the record of the chain you mean"),
+            }),
+            // equal, or not a number at all (`resolve` has named that already)
+            _ => Ok(()),
+        }
     }
 
     fn resolve(vars: &Vars) -> Result<Self, Error> {
@@ -851,12 +876,24 @@ impl Config {
     }
 
     /// The chain every RPC endpoint must report before it serves anything: the deployment
-    /// record's when the node was started from one, else `SHADE_TREE_CHAIN_ID`. `None` leaves
-    /// the endpoints unbound.
+    /// record's when the node was started from one that names a chain, else
+    /// `SHADE_TREE_CHAIN_ID`. `None` leaves the endpoints unbound. The two never disagree in a
+    /// node that started (`Config::chain_agreement`).
     pub(crate) fn bound_chain(&self) -> Option<u64> {
+        self.bound_chain_and_source().map(|(chain, _)| chain)
+    }
+
+    /// The bound chain with what named it, for the startup log.
+    pub(crate) fn bound_chain_and_source(&self) -> Option<(u64, &'static str)> {
         self.operator()
             .and_then(|op| op.record.chain_id)
-            .or_else(|| self.chain.as_ref().and_then(|chain| chain.chain_id))
+            .map(|chain| (chain, "the deployment record"))
+            .or_else(|| {
+                self.chain
+                    .as_ref()
+                    .and_then(|chain| chain.chain_id)
+                    .map(|chain| (chain, "SHADE_TREE_CHAIN_ID"))
+            })
     }
 
     pub(crate) fn slash_key(&self) -> Option<&str> {
@@ -1567,6 +1604,107 @@ mod tests {
                 "{bad}: {error}"
             );
         }
+        // what named the chain is kept for the startup log
+        assert_eq!(
+            staked(&[("SHADE_TREE_CHAIN_ID", "1")])
+                .ok()
+                .and_then(|c| c.bound_chain_and_source()),
+            Some((1, "SHADE_TREE_CHAIN_ID"))
+        );
+    }
+
+    #[test]
+    fn a_record_and_shade_tree_chain_id_must_name_the_same_chain() {
+        let sepolia =
+            || record::parse(include_str!("../../../network/sepolia/deployment.json")).unwrap();
+        let record = sepolia();
+        assert_eq!(record.chain_id, Some(11_155_111));
+        let vars = |pairs: &[(&str, &str)]| {
+            Vars::Derived(
+                pairs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+            )
+        };
+        let problem = |pairs: &[(&str, &str)], record: &Record| {
+            Config::chain_agreement(&vars(pairs), record)
+                .err()
+                .map(|e| e.to_string())
+        };
+        // the variable unset, blank, or naming the record's own chain: nothing to say. The
+        // last is what a node started from a record always has, since the record supplies it.
+        assert_eq!(problem(&[], &record), None);
+        assert_eq!(problem(&[("SHADE_TREE_CHAIN_ID", " ")], &record), None);
+        assert_eq!(
+            problem(&[("SHADE_TREE_CHAIN_ID", "11155111")], &record),
+            None
+        );
+        assert_eq!(
+            problem(&[("SHADE_TREE_CHAIN_ID", " 11155111 ")], &record),
+            None
+        );
+        // another chain, under either spelling: an error that names both values and both
+        // sources. Mainnet against a Sepolia record, and a local chain against it.
+        for name in ["SHADE_TREE_CHAIN_ID", "SHADENET_CHAIN_ID"] {
+            for other in ["1", "31337"] {
+                let error = problem(&[(name, other)], &record).unwrap_or_default();
+                assert!(
+                    error.contains(&format!("SHADE_TREE_CHAIN_ID names chain {other} and"))
+                        && error.contains(
+                            "the deployment record (SHADENET_RECORD) names chain 11155111"
+                        ),
+                    "{name}={other}: {error}"
+                );
+            }
+        }
+        // a value that is not a chain id is left to the message `resolve` gives for it
+        assert_eq!(
+            problem(&[("SHADE_TREE_CHAIN_ID", "mainnet")], &record),
+            None
+        );
+        // a record that names no chain leaves the choice to the variable
+        let mut unnamed = sepolia();
+        unnamed.chain_id = None;
+        assert_eq!(problem(&[("SHADE_TREE_CHAIN_ID", "1")], &unnamed), None);
+
+        // precedence: with a record the record's chain is the bound one and is named as the
+        // source, also when the variable repeats it; without the variable it still binds
+        let members = concat!(env!("CARGO_MANIFEST_DIR"), "/../../group/members.json");
+        let from_record = |chain_id: Option<&str>, record: Record| {
+            let mut pairs = vec![
+                ("SHADE_TREE_MEMBERS_FILE", members),
+                ("SHADE_TREE_ADMIT", "invited,staked"),
+                (
+                    "SHADE_TREE_GROUP_CONTRACT",
+                    "0xabababababababababababababababababababab",
+                ),
+            ];
+            if let Some(chain_id) = chain_id {
+                pairs.push(("SHADE_TREE_CHAIN_ID", chain_id));
+            }
+            let mut config = Config::resolve(&vars(&pairs)).unwrap();
+            config.operator = Some(Operator {
+                state_dir: PathBuf::from("/state"),
+                hs_dir: PathBuf::from("/state/hs-gateway"),
+                record_source: "network/sepolia/deployment.json".into(),
+                record,
+                pow: false,
+                tor_log_level: String::new(),
+                register_own_node: false,
+            });
+            config.bound_chain_and_source()
+        };
+        let of_record = Some((11_155_111, "the deployment record"));
+        assert_eq!(from_record(Some("11155111"), sepolia()), of_record);
+        assert_eq!(from_record(None, sepolia()), of_record);
+        // `bound_chain` alone would still answer with the record's chain for a pair that
+        // disagrees; `from_env` refuses that pair before a node is built from it
+        assert_eq!(from_record(Some("1"), sepolia()), of_record);
+        assert_eq!(
+            from_record(Some("1"), unnamed),
+            Some((1, "SHADE_TREE_CHAIN_ID"))
+        );
     }
 
     #[test]

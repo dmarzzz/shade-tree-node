@@ -201,6 +201,13 @@ impl ShadeNode {
                     // record, the one SHADE_TREE_CHAIN_ID names) before it serves any
                     .bind_chain(config.bound_chain()),
                 );
+                if let Some((chain, source)) = config.bound_chain_and_source() {
+                    tracing::info!(
+                        chain,
+                        source,
+                        "RPC endpoints are bound to one chain: each must report it before it serves anything"
+                    );
+                }
                 rpc = Some(Arc::clone(&client));
                 let provider = match &chain_config.provider {
                     ProviderConfig::Node => Provider::Node,
