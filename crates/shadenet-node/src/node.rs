@@ -569,6 +569,12 @@ impl ShadeNode {
                 "bandwidth cap: ON across every tunnel, both directions (SHADE_TREE_BANDWIDTH_BYTES_PER_SECOND)"
             );
         }
+        if let Some(max) = shared.config.egress_jitter() {
+            tracing::info!(
+                max_ms = max.as_millis() as u64,
+                "egress response jitter: ON, each tunnel waits a random 0..max before its first response bytes (SHADE_TREE_EGRESS_JITTER_MS)"
+            );
+        }
         if let Some(status) = &status_file {
             let pid = Some(std::process::id());
             status.set_pid("gateway", pid);
@@ -1186,6 +1192,7 @@ async fn serve(
         shared.cap.clone(),
         None,
         Arc::clone(&shared.traffic),
+        tunnel::draw_response_jitter(shared.config.egress_jitter(), shared.config.idle_timeout()),
     )
     .await;
     count_close(&shared, close);
@@ -1534,6 +1541,7 @@ async fn ticket_spend(
         shared.cap.clone(),
         Some(cancel),
         Arc::clone(&shared.traffic),
+        tunnel::draw_response_jitter(shared.config.egress_jitter(), shared.config.idle_timeout()),
     )
     .await;
     count_close(shared, close);

@@ -41,6 +41,7 @@ pub(crate) const KNOBS: &[Knob] = &[
     Knob { key: "conns", env: "SHADENET_CONNS", what: "max concurrent tunnels; the node's own default is 1024, 0 = unlimited", default: Some("") },
     Knob { key: "sessions", env: "SHADENET_SESSIONS", what: "max live session-ticket books; the node's own default is 256, 0 = unlimited", default: Some("") },
     Knob { key: "bandwidth", env: "SHADENET_BANDWIDTH", what: "bytes per second this node relays in total, both directions (k or m suffix); unset or 0 = unlimited", default: Some("") },
+    Knob { key: "egress_jitter_ms", env: "SHADENET_EGRESS_JITTER_MS", what: "each tunnel waits a random 0..N ms before its first response bytes return; unset or 0 = off", default: Some("") },
     Knob { key: "canary", env: "SHADENET_CANARY", what: "reputation canary: on | off (drains the node while probes from its address are challenged)", default: Some("off") },
     Knob { key: "region", env: "SHADENET_REGION", what: "coarse region bucket advertised: na sa eu af as oc aq unknown", default: Some("") },
     Knob { key: "metrics", env: "SHADENET_METRICS", what: "Prometheus port on loopback, or off", default: Some("9101") },
@@ -76,6 +77,7 @@ pub(crate) struct Knobs {
     pub(crate) conns: String,
     pub(crate) sessions: String,
     pub(crate) bandwidth: String,
+    pub(crate) egress_jitter: String,
     pub(crate) canary: String,
     pub(crate) region: String,
     pub(crate) metrics: String,
@@ -126,6 +128,7 @@ impl Knobs {
         push("conns", Some(self.conns.clone()));
         push("sessions", Some(self.sessions.clone()));
         push("bandwidth", Some(self.bandwidth.clone()));
+        push("egress_jitter_ms", Some(self.egress_jitter.clone()));
         push("canary", Some(self.canary.clone()));
         push("region", Some(self.region.clone()));
         push("metrics", Some(self.metrics.clone()));
@@ -410,6 +413,12 @@ pub(crate) fn resolve(
             "bandwidth: bytes per second with an optional k or m suffix, 0 = unlimited (got {bandwidth})"
         ));
     }
+    let egress_jitter = get("egress_jitter_ms");
+    if !egress_jitter.is_empty() && egress_jitter.parse::<u64>().map_or(true, |ms| ms > 600_000) {
+        errors.push(format!(
+            "egress_jitter_ms: milliseconds 0..600000, 0 = off (got {egress_jitter})"
+        ));
+    }
     let canary = get("canary");
     if !matches!(canary.as_str(), "on" | "off") {
         errors.push(format!("canary: on or off (got {canary})"));
@@ -490,6 +499,7 @@ pub(crate) fn resolve(
             conns,
             sessions,
             bandwidth,
+            egress_jitter,
             canary,
             region,
             metrics,

@@ -259,6 +259,31 @@ impl Activity {
 /// Relay until a side ends, the idle timer fires, or the allowance runs out. `early` is the
 /// client data that arrived with the envelope and goes to the destination first.
 #[allow(clippy::too_many_arguments)]
+/// One random wait drawn per tunnel from `0..max`, the node's cover for the
+/// destination's own response timing. `max` is the operator's
+/// `SHADENET_EGRESS_JITTER_MS`; the wait never exceeds the idle timeout so a
+/// quiet draw cannot close the tunnel it delays.
+pub(crate) fn draw_response_jitter(max: Option<Duration>, idle_timeout: Option<Duration>) -> Duration {
+    let max = match max {
+        Some(max) if !max.is_zero() => max,
+        _ => return Duration::ZERO,
+    };
+    let mut bytes = [0_u8; 8];
+    if getrandom::fill(&mut bytes).is_err() {
+        return Duration::ZERO;
+    }
+    let max_ms = u64::try_from(max.as_millis()).unwrap_or(u64::MAX).max(1);
+    let draw = u64::from_le_bytes(bytes) % (max_ms + 1);
+    let drawn = Duration::from_millis(draw);
+    match idle_timeout {
+        // Keep a full idle window after the wait: clamp to the timeout minus
+        // one second when that leaves room, else skip the wait entirely.
+        Some(limit) if limit > Duration::from_secs(1) => drawn.min(limit - Duration::from_secs(1)),
+        Some(_) => Duration::ZERO,
+        None => drawn,
+    }
+}
+
 pub(crate) async fn relay(
     client: TcpStream,
     upstream: TcpStream,
@@ -269,6 +294,7 @@ pub(crate) async fn relay(
     cap: Option<Arc<Cap>>,
     cancel: Option<Arc<tokio::sync::Notify>>,
     traffic: Arc<Traffic>,
+    pre_response: Duration,
 ) -> Close {
     let budget = Arc::clone(&hold.budget);
     let key = Arc::new(hold.key.clone());
@@ -287,6 +313,7 @@ pub(crate) async fn relay(
         shaping.clone(),
         cap.clone(),
         Arc::clone(&traffic),
+        Duration::ZERO,
     ));
     pumps.spawn(pump(
         Direction::DestinationToAgent,
@@ -299,6 +326,7 @@ pub(crate) async fn relay(
         shaping,
         cap,
         traffic,
+        pre_response,
     ));
     let idle = async {
         match idle_timeout {
@@ -346,6 +374,7 @@ async fn pump(
     shaping: Option<Arc<Shaping>>,
     cap: Option<Arc<Cap>>,
     traffic: Arc<Traffic>,
+    mut pre_response: Duration,
 ) -> (Direction, Pump) {
     let counted = match direction {
         Direction::AgentToDestination => telemetry::Direction::AgentToDestination,
@@ -357,7 +386,7 @@ async fn pump(
         if !pending.is_empty() {
             let (allowed, exhausted) = budget.take(&key, pending.len());
             if allowed > 0 {
-                let mut delay = Duration::ZERO;
+                let mut delay = std::mem::take(&mut pre_response);
                 if let Some(shaping) = &shaping {
                     delay = shaping.delay(direction, allowed);
                 }
@@ -436,6 +465,38 @@ mod tests {
         assert_eq!(budget.take(&key, usize::MAX), (usize::MAX, false));
     }
 
+    #[test]
+    fn a_response_jitter_draw_stays_within_the_operator_bound() {
+        let max = Duration::from_millis(500);
+        for _ in 0..64 {
+            let drawn = draw_response_jitter(Some(max), None);
+            assert!(drawn <= max, "drawn {drawn:?} exceeds the {max:?} bound");
+        }
+        // Zero (unset) and the clamps are exact.
+        assert_eq!(draw_response_jitter(None, None), Duration::ZERO);
+        assert_eq!(draw_response_jitter(Some(Duration::ZERO), None), Duration::ZERO);
+        for _ in 0..64 {
+            let drawn =
+                draw_response_jitter(Some(Duration::from_millis(50)), Some(Duration::from_secs(1)));
+            assert!(drawn <= Duration::from_millis(50), "drawn {drawn:?}");
+        }
+        // With a roomy idle timeout the bound is the operator's max; with a tight
+        // one every draw stays one second under it.
+        for _ in 0..64 {
+            let drawn =
+                draw_response_jitter(Some(Duration::from_secs(90)), Some(Duration::from_secs(300)));
+            assert!(
+                drawn <= Duration::from_secs(299) && drawn <= Duration::from_secs(90),
+                "drawn {drawn:?}"
+            );
+        }
+        assert_eq!(
+            draw_response_jitter(Some(Duration::from_secs(90)), Some(Duration::from_millis(500))),
+            Duration::ZERO,
+            "an idle timeout too short for jitter skips the wait"
+        );
+    }
+
     #[tokio::test]
     async fn bytes_flow_both_ways_and_the_limit_closes_the_tunnel() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -457,6 +518,7 @@ mod tests {
             }
             got
         });
+        let (client, mut agent) = tokio::io::duplex(1024);
         let (client, mut agent) = tokio::io::duplex(1024);
         let client = {
             let agent_side = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -501,6 +563,7 @@ mod tests {
             None,
             None,
             traffic,
+            Duration::ZERO,
         ));
         let mut reply = [0_u8; 4];
         agent.read_exact(&mut reply).await.unwrap();
@@ -518,5 +581,82 @@ mod tests {
             text.contains("shade_tree_gateway_destination_to_agent_payload_bytes_total 4\n"),
             "{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_response_jitter_delays_the_first_reply_but_delivers_it_whole() {
+        // Echo server: every request byte comes straight back.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let (mut r, mut w) = socket.into_split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+        let (duplex_client, mut agent) = tokio::io::duplex(1024);
+        let client = {
+            let agent_side = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let side_addr = agent_side.local_addr().unwrap();
+            let connect = TcpStream::connect(side_addr);
+            let (accepted, connected) = tokio::join!(agent_side.accept(), connect);
+            let (server_end, _) = accepted.unwrap();
+            let client_end = connected.unwrap();
+            tokio::spawn(async move {
+                let (mut cr, mut cw) = client_end.into_split();
+                let (mut dr, mut dw) = tokio::io::split(duplex_client);
+                tokio::join!(
+                    async {
+                        let _ = tokio::io::copy(&mut dr, &mut cw).await;
+                        let _ = cw.shutdown().await;
+                    },
+                    async {
+                        let _ = tokio::io::copy(&mut cr, &mut dw).await;
+                        let _ = dw.shutdown().await;
+                    }
+                );
+            });
+            server_end
+        };
+        let upstream = TcpStream::connect(addr).await.unwrap();
+        let budget = Arc::new(Budget::new(u64::MAX, u64::MAX));
+        let hold = budget.acquire(Budget::key("e", "n")).unwrap();
+        let registry = Arc::new(shadenet_service::metrics::Registry::new(
+            "node",
+            "0",
+            "0",
+            crate::metrics::DEFINITIONS,
+        ));
+        let traffic = Arc::new(Traffic::new(Arc::clone(&registry), None));
+        let started = Instant::now();
+        let relay = tokio::spawn(relay(
+            client,
+            upstream,
+            Vec::new(),
+            hold,
+            None,
+            None,
+            None,
+            None,
+            traffic,
+            Duration::from_millis(150),
+        ));
+        let (mut agent_read, mut agent_write) = tokio::io::split(agent);
+        agent_write.write_all(b"ping").await.unwrap();
+        let mut reply = [0_u8; 4];
+        agent_read.read_exact(&mut reply).await.unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(&reply, b"ping");
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "the first reply waits out the drawn jitter (took {elapsed:?})"
+        );
+        assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+        relay.abort();
     }
 }

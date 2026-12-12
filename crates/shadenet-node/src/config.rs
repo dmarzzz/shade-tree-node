@@ -191,6 +191,7 @@ pub struct Config {
     sessions: Option<SessionConfig>,
     egress: egress::Policy,
     bandwidth: Option<u64>,
+    egress_jitter: Option<Duration>,
     canary: Option<canary::Settings>,
     metrics_port: u16,
     drain_file: PathBuf,
@@ -743,6 +744,7 @@ impl Config {
                 })?;
         }
         let bandwidth = env_int("BANDWIDTH_BYTES_PER_SECOND", 0)?;
+        let egress_jitter = env_int("EGRESS_JITTER_MS", 0)?;
         let canary_interval =
             env_int("CANARY_INTERVAL_SECONDS", canary::DEFAULT_INTERVAL_SECS)?.max(60);
         let canary_urls: Vec<String> = non_empty(env_str("CANARY_URLS")?)
@@ -793,6 +795,7 @@ impl Config {
             sessions,
             egress,
             bandwidth: (bandwidth > 0).then_some(bandwidth),
+            egress_jitter: (egress_jitter > 0).then_some(Duration::from_millis(egress_jitter)),
             canary,
             metrics_port,
             drain_file,
@@ -944,6 +947,11 @@ impl Config {
     /// The node-wide relay ceiling in bytes per second; `None` is unlimited.
     pub(crate) fn bandwidth_bytes_per_second(&self) -> Option<u64> {
         self.bandwidth
+    }
+
+    /// The largest pre-response wait a tunnel draws from, `None` for off.
+    pub(crate) fn egress_jitter(&self) -> Option<Duration> {
+        self.egress_jitter
     }
 
     pub(crate) fn take_canary(&mut self) -> Option<canary::Settings> {

@@ -1,6 +1,9 @@
 # Response timing, shaped tunnels and cover traffic
 
-- **Status:** analysis, decision pending; ADR after staging measurements. Nothing here is shipped.
+- **Status:** analysis, decision pending; ADR after staging measurements. Shipped so far: the
+  operator-side first-response jitter (`SHADENET_EGRESS_JITTER_MS` / `egress_jitter_ms`, the node
+  waits a random `0..N` ms once per tunnel before the first response bytes return), which blurs
+  one-off watermark probes but is not the shaped return path this page designs.
 - **Last updated:** 2026-10-23.
 - **Tracking:** roadmap [#369](https://github.com/dmarzzz/shade-tree-node/issues/369) (M0 records
   the threat, M2 builds shaped return timing and cover); related
