@@ -561,12 +561,15 @@ These are documented limitations, not new findings. Cross-referenced to `docs/hi
   named in the network record (`admission.roots.staked.rpcUrls`). What the provider learns, by
   call:
   - **Member-set sync names the set, not the member.**
-    `crates/shadenet/src/leaves.rs:fetch_members` sends `eth_getBlockByNumber` for the block tag,
-    two `eth_call`s for `nextIndex()` and `activeCount()` (`contract_counters`), and paged
-    `eth_getLogs` over the set's whole history (`scan_logs`). The log filter is the contract
-    address plus the membership event topics (`ALL_TOPICS`); it carries no leaf. The Rust client
-    calls it from `crates/shadenet/src/client.rs:fetch_members` when it builds a proof and its
-    copy is older than `member_refresh` (default 30 s, `crates/shadenet/src/config.rs`), trying
+    `crates/shadenet/src/leaves.rs:fetch_members_on_chain` sends `eth_chainId` first when the
+    expected chain is known (`require_chain`), then `eth_getBlockByNumber` for the block tag, two
+    `eth_call`s for `nextIndex()` and `activeCount()` (`contract_counters`), and paged
+    `eth_getLogs` over the set's whole history (`scan_logs`). The chain id check refuses an
+    endpoint on another chain; it does not check that the block is recent. The log filter is the
+    contract address plus the membership event topics (`ALL_TOPICS`); it carries no leaf. The
+    Rust client calls it from `crates/shadenet/src/client.rs:fetch_members` when it builds a
+    proof and its copy is older than `member_refresh` (default 30 s,
+    `crates/shadenet/src/config.rs`), trying
     each configured endpoint in order until one returns a complete set, and once more at
     `latest` when its leaf is missing from a `finalized` read (`admitted_members`). `shadenet
     leaves` and `crates/shadenet/src/doctor.rs:probe_rpc` make the same calls. The JS client
@@ -575,7 +578,14 @@ These are documented limitations, not new findings. Cross-referenced to `docs/hi
     `packages/node/client/shade-tree-client.mjs:makeLeafSourceLoader` runs again each epoch
     while tunnels are opened (`makeSlotPool` drops its cached group at every rollover). From
     these calls the provider learns that this address runs a ShadeNet client against this set,
-    and when it is active. It does not learn which member.
+    and when it is active. It does not learn which member, with one exception: the Rust client's
+    `latest` re-read. `admitted_members` asks for the set again at `latest` only when the
+    client's own leaf is missing from the `finalized` read
+    (`crates/shadenet/src/client.rs:admitted_members`), and the block tag is sent in the request
+    (`eth_getBlockByNumber` in `crates/shadenet/src/leaves.rs:fetch_members_on_chain`). A
+    provider that sees a `latest` read follow a `finalized` one from the same address knows that
+    this client's leaf is not in the finalized set. For a member who registered a few minutes
+    earlier, that narrows the member to the few leaves added since the last finalized block.
   - **Status and pre-check calls name the leaf.** `crates/shadenet/src/member.rs:member_state`
     sends `eth_call`s for `members(leaf)` and `withdrawableAt(leaf)`; `shadenet member-status`,
     `exit-member` and `withdraw-member` all run it. `register` and `funding_quote` send
@@ -598,16 +608,32 @@ These are documented limitations, not new findings. Cross-referenced to `docs/hi
 
   All of these normally go to one endpoint, so one provider can join them: the address that
   funded and registered a leaf, the address that asks about that leaf, and the address that
-  later syncs the member set while the client is in use. This does not link a member to a
-  tunnel, a destination or a nullifier: the provider is not on the tunnel path and the proof
-  transcript stays unlinkable (§4.3). It does tell the provider which network address holds
-  which membership and when that address is using ShadeNet, and a provider that also operates
-  or colludes with a node can combine that with the timing the node sees. Nothing in the
-  default client prevents this today. A member who points `--rpc-url` at their own Ethereum
-  node, or proves from a local members file (`crates/shadenet/src/config.rs:Members::File`, no
-  chain read), removes the provider from the read path; the registration transaction still has
-  to reach the chain through some endpoint. Private and verified client reads (member-set reads
-  over Tor, leaf status answered from the local copy) are tracked as milestone MN2 of roadmap
+  later syncs the member set while the client is in use. For a passive provider that answers
+  honestly, this does not link a member to a tunnel, a destination or a nullifier: the provider
+  is not on the tunnel path and the proof transcript stays unlinkable (§4.3). It does tell the
+  provider which network address holds which membership and when that address is using
+  ShadeNet, and a provider that also operates or colludes with a node can combine that with the
+  timing the node sees.
+
+  An active provider can go further, and this case is not fixed either. The client takes the
+  first endpoint that returns a complete set (`crates/shadenet/src/client.rs:fetch_members`),
+  and complete is checked only against `nextIndex()` and `activeCount()`, when the contract
+  answers them, read from that same endpoint at the block it chose
+  (`crates/shadenet/src/leaves.rs:contract_counters`, called from `fetch_members_on_chain`). Nothing checks that the set is current. A provider can answer one
+  address from an older block. That client's proofs then carry a root the other members have
+  stopped using, and the root is a public signal the node reads next to the target
+  (`crates/shadenet-node/src/verify.rs:verify`; §4.14b). A node working with that provider can
+  pick out that member's tunnel requests, with their destinations and nullifiers, whether or
+  not it still accepts the root. Tracked in roadmap
+  [#478](https://github.com/dmarzzz/shade-tree-node/issues/478) (MN2, root verification in the
+  client).
+
+  Nothing in the default client prevents either case today. A member who points `--rpc-url` at
+  their own Ethereum node, or proves from a local members file
+  (`crates/shadenet/src/config.rs:Members::File`, no chain read), removes the provider from the
+  read path; the registration transaction still has to reach the chain through some endpoint.
+  Private and verified client reads (member-set reads over Tor, leaf status answered from the
+  local copy) are tracked as milestone MN2 of roadmap
   [#478](https://github.com/dmarzzz/shade-tree-node/issues/478).
 
 - **Exiting through an unlisted node on the member's own connection — partly fixed.** A node exits
