@@ -18,6 +18,7 @@ const PUBLIC_GUIDES = [
   "docs/JOIN.md",
   "docs/OPERATOR.md",
   "docs/OVERVIEW.md",
+  "docs/PUBLIC-STAKING.md",
   "docs/QUICKSTART.md",
   "network/README.md",
   "network/sepolia/README.md",
@@ -66,6 +67,10 @@ for (const path of ["docs/OVERVIEW.md", "crates/INSTALL.md"]) {
   assert.ok(identityCommands.length > 0, `${path}: expected a Rust identity-generation command`);
   assert.ok(identityCommands.every((line) => /--limit/.test(line)), `${path}: every Rust identity command must carry the exact enrolled tier`);
 }
+
+const staking = docs.get("docs/PUBLIC-STAKING.md");
+assert.match(shellFences(staking), /^shadenet init$/m, "staking starts with a local identity");
+assert.doesNotMatch(staking, /\bshade-tree (?:enroll|register-member|member-status|proxy|exit-member|withdraw-member)\b/, "public staking uses the released shadenet CLI");
 
 const quickstart = docs.get("docs/QUICKSTART.md");
 assert.match(quickstart, /--HiddenServiceDir \.\/tor\/hs-bootnode[\s\S]*--HiddenServicePort "80 127\.0\.0\.1:8877"/, "local loop publishes the Elder Tree onion");

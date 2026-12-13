@@ -612,6 +612,7 @@ Fail-closed, FIRST failure returned. `ps = proof.snarkProof.publicSignals`;
 | 3b | `bad-artifact:<repr>` | `env.artifact` present but not an artifact id (repr bounded to 16 chars) |
 | 3b | `artifact-retired:<id>` | the (legacy) id resolved for this envelope is known but no longer in the accepted set (rollout window closed) |
 | 3b | `artifact-unknown:<id>` | an id this gateway holds no vkey for (incl. id spoofing to an unheld key) |
+| 4 | `invalid-proof` | Tunnel and session proofs require all five public signals to be JSON strings in canonical unsigned decimal, below the BN254 scalar modulus. Only `0` may start with zero. |
 | 4 | `verify-threw:<msg>` | Groth16 verify threw (under the resolved artifact's vkey) |
 | 4 | `invalid-proof` | Groth16 verify returned false (incl. a proof claiming an accepted id it was not made with) |
 | none | success | `{ ok:true, reason:"ok", nullifier, externalNullifier, share:{x,y}, artifact }` from `ps` |
