@@ -336,18 +336,17 @@ impl Verifier {
         let (_, key) = self.artifacts.resolve(envelope.get("artifact"))?;
 
         let threw = |message: String| Refusal::Reason(format!("verify-threw:{message}"));
-        let parsed = parse_proof(&snark["proof"]).map_err(|e| threw(e.to_string()))?;
-        let field = |name: &str, value: &str| {
-            parse_fr(value).map_err(|e| threw(format!("public signal {name}: {e}")))
-        };
-        let nullifier = signal("nullifier");
+        let field =
+            |name: &str| wire_field(&signals[name]).ok_or_else(|| Refusal::reason("invalid-proof"));
         let inputs = [
-            field("y", &signal("y"))?,
-            field("root", &root)?,
-            field("nullifier", &nullifier)?,
-            field("x", &x)?,
-            field("externalNullifier", &external)?,
+            field("y")?,
+            field("root")?,
+            field("nullifier")?,
+            field("x")?,
+            field("externalNullifier")?,
         ];
+        let nullifier = signal("nullifier");
+        let parsed = parse_proof(&snark["proof"]).map_err(|e| threw(e.to_string()))?;
         let epoch: u64 = js_string(proof.get("epoch"))
             .parse()
             .map_err(|_| threw("proof.epoch is not an integer".into()))?;
@@ -405,6 +404,13 @@ fn js_string(value: Option<&Value>) -> String {
     }
 }
 
+// Keep the string used for admission identical to the scalar used for pairing.
+fn wire_field(value: &Value) -> Option<Fr> {
+    let raw = value.as_str().filter(|s| s.len() <= 77)?;
+    let field = parse_fr(raw).ok()?;
+    (fr_to_dec(&field) == raw).then_some(field)
+}
+
 pub(crate) fn parse_field(value: &str) -> Result<Fr, String> {
     parse_fr(value)
 }
@@ -412,6 +418,42 @@ pub(crate) fn parse_field(value: &str) -> Result<Fr, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn both_bindings_require_canonical_signals_before_pairing() {
+        let verifier = Verifier::new(
+            Arc::new(ArtifactSet::load(None, None).unwrap()),
+            120,
+            1_u8.into(),
+        );
+        let external = verifier.external_nullifier_for(verifier.current_epoch());
+        let target = "example.com:443";
+        let nonce = "test";
+        let signal = request_signal(target, nonce);
+        let roots = HashSet::from(["1".into()]);
+        let envelope = serde_json::json!({
+            "artifact": builtin_artifact_id(), "target": target, "nonce": nonce,
+            "proof": {"snarkProof": {"publicSignals": {
+                "externalNullifier": external, "x": calculate_signal_hash(&signal),
+                "root": "1", "nullifier": "01", "y": "1"
+            }}}
+        });
+        for binding in [Binding::Target, Binding::Signal(signal)] {
+            assert!(matches!(verifier.verify(&envelope, &roots, binding).await,
+                Err(Refusal::Reason(reason)) if reason == "invalid-proof"));
+        }
+    }
+
+    #[test]
+    fn wire_field_vectors() {
+        let cases: Value =
+            serde_json::from_str(include_str!("../../../testdata/wire-fields.json")).unwrap();
+        for (key, expected) in [("accept", true), ("reject", false)] {
+            for value in cases[key].as_array().unwrap() {
+                assert_eq!(wire_field(value).is_some(), expected, "{value}");
+            }
+        }
+    }
 
     #[test]
     fn the_builtin_key_is_accepted_under_its_lock_id() {

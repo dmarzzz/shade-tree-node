@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { Interface, Wallet, keccak256 } from "ethers";
+import { observeOnchainActivity } from "../scripts/grove-onchain-observer.mjs";
 import {
   GroveOnchainError,
   applyIndexedBlocks,
@@ -90,6 +91,17 @@ assert.equal(Object.values(exiting.staked).filter((status) => status === "active
 
 assert.throws(() => validateLiveOnchainTarget({ ...target, status: "retired" }), (error) => error.code === "target-retired");
 assert.throws(() => validateLiveOnchainTarget({ ...target, chainId: 1 }), (error) => error.code === "target-chain-id" || error.code === "target-network");
+const mainnetTarget = { ...target, network: "mainnet", chainId: 1 };
+assert.equal(validateLiveOnchainTarget(mainnetTarget), mainnetTarget);
+for (const invalid of [
+  { ...mainnetTarget, chainId: 11155111 },
+  { ...mainnetTarget, chainId: "1" },
+  { ...mainnetTarget, network: "unconfigured" },
+  { ...mainnetTarget, chainId: 31337 },
+]) assert.throws(() => validateLiveOnchainTarget(invalid), { code: "target-chain-id" });
+assert.throws(() => validateLiveOnchainTarget(mainnetTarget, { expectedNetwork: "sepolia" }), { code: "target-network" });
+assert.throws(() => validateLiveOnchainTarget({ ...mainnetTarget, network: "sepolia" }, { expectedChainId: 1 }), { code: "target-chain-id" });
+
 assert.throws(() => validateLiveOnchainTarget({ ...target, protocolVersion: 3 }), (error) => error.code === "target-protocol-version");
 
 const activityEvents = [];
@@ -146,6 +158,38 @@ function fakeRpc(overrides = {}) {
     ...overrides,
   };
 }
+
+// Exercise the observer entry point, including the ethers adapter. A static provider's
+// configured network can say chain 1 even when the endpoint actually serves Sepolia.
+let blockReads = 0;
+const makeProvider = (_url, chainId) => ({
+  send: async (method, params) => {
+    assert.equal(method, "eth_chainId");
+    assert.deepEqual(params, []);
+    return "0x1";
+  },
+  getBlockNumber: async () => { blockReads++; return 164; },
+  getBlock: async (number) => ({
+    number, hash: HASH(number), timestamp: Date.parse(BLOCK_TIME) / 1000 + number - 100,
+  }),
+  getLogs: async ({ toBlock }) => { assert.equal(toBlock, 100); return []; },
+  getCode: async (_address, block) => { assert.equal(block, 100); return CODE; },
+  call: async (tx) => {
+    assert.equal(chainId, 1);
+    assert.equal(tx.blockTag, 100);
+    return SET_ABI.encodeFunctionResult("activeCount", [0]);
+  },
+});
+await assert.rejects(observeOnchainActivity({
+  target: mainnetTarget, now: NOW,
+  makeProvider: (url, chainId) => ({ ...makeProvider(url, chainId), send: async () => "0xaa36a7" }),
+}), { code: "rpc-wrong-chain" });
+assert.equal(blockReads, 0, "wrong-chain endpoints are refused before a history scan");
+const mainnetActivity = await observeOnchainActivity({ target: mainnetTarget, now: NOW, makeProvider });
+assert.equal(blockReads, mainnetTarget.finality.approvedRpcUrls.length, "one delayed head per endpoint");
+assert.equal(mainnetActivity.source.chainId, 1);
+assert.equal(validPublicOnchainActivity(mainnetActivity, { expectedChainId: 1 }), true);
+assert.equal(validPublicOnchainActivity(mainnetActivity, { expectedChainId: 11155111 }), false);
 
 const observation = await collectOnchainActivity({
   target,

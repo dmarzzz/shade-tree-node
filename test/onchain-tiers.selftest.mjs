@@ -25,6 +25,8 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { unavailable } from "./foundry-prerequisite.mjs";
+
 let failures = 0;
 const ok = (cond, msg) => { if (cond) console.log(`  ok   ${msg}`); else { console.log(`  FAIL ${msg}`); failures++; } };
 
@@ -60,10 +62,9 @@ function localTarget() {
 
 async function main() {
   console.log("on-chain tiers + on-chain root, end to end on anvil (T-FEAT-8b / T-DEV-9c):");
-  const anvilBin = spawnSync("which", ["anvil"], { encoding: "utf8" }).stdout.trim();
-  const forgeBin = spawnSync("which", ["forge"], { encoding: "utf8" }).stdout.trim();
-  if (!anvilBin || !forgeBin) { console.log("  SKIP anvil/forge not on PATH"); return; }
-  if (!(await portFree(8443))) { console.log("  SKIP tcp 127.0.0.1:8443 busy (the gateway's fixed listen port)"); return; }
+  const anvilBin = "anvil", forgeBin = "forge";
+  if ([anvilBin, forgeBin].some((bin) => spawnSync(bin, ["--version"]).status !== 0)) return unavailable("anvil/forge not on PATH");
+  if (!(await portFree(8443))) return unavailable("tcp 127.0.0.1:8443 busy (gateway listen port)");
 
   const port = 18545 + Math.floor(Math.random() * 1000);
   const url = `http://127.0.0.1:${port}`;
@@ -73,7 +74,7 @@ async function main() {
   try {
     let up = false;
     for (let i = 0; i < 100 && !up; i++) { try { await rpc(url, "eth_chainId"); up = true; } catch { await new Promise((r) => setTimeout(r, 100)); } }
-    if (!up) { console.log("  SKIP anvil did not come up"); return; }
+    if (!up || anvil.exitCode !== null) return unavailable("anvil did not come up");
 
     // 1. deploy with the persistent deployer + a two-tier table (8 => 1e15, 32 => 4e15) and the
     //    REAL Groth16 exit-auth verifier (the same shape as the Sepolia rln-v4 deploy).
@@ -127,7 +128,8 @@ async function main() {
   }
 }
 
-main().then(() => {
+main().then((result) => {
+  if (result === "skipped") return;
   console.log(`\n${failures === 0 ? "PASS" : "FAIL"}: onchain-tiers selftest (${failures} failure${failures === 1 ? "" : "s"})`);
   process.exit(failures === 0 ? 0 : 1);
 }).catch((e) => { console.error(e); process.exit(1); });

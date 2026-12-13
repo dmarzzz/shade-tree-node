@@ -347,8 +347,22 @@ export function requireRpcChainId(actual, expected, { label = "RPC" } = {}) {
   if (got !== want) throw new Error(`${label} chainId ${got} does not match configured chainId ${want}; refusing to sign`);
 }
 
-export function registrationKey({ rpcUrl, explicitKey, developmentKey, label = "registration" }) {
+// The chain id an Anvil or Hardhat development node reports unless it is told otherwise.
+export const DEV_CHAIN_ID = 31337n;
+
+// True only for a local development chain: every endpoint is loopback AND the chain reported is
+// DEV_CHAIN_ID. The host alone does not say so (#478 MN1): a node of one's own for mainnet or
+// Sepolia listens on 127.0.0.1 too, and there a public Anvil key signing a bond, or a chain nobody
+// checked, loses money. A chain id that is missing or not a number is not a development chain.
+export function isDevChain(rpcUrl, chainId) {
+  if (!isLoopbackRpcUrl(rpcUrl)) return false;
+  if (!["bigint", "number", "string"].includes(typeof chainId)) return false;
+  try { return BigInt(chainId) === DEV_CHAIN_ID; } catch { return false; }
+}
+
+// `chainId` is what the RPC reported (eth_chainId), so the key is chosen after the provider is up.
+export function registrationKey({ rpcUrl, chainId, explicitKey, developmentKey, label = "registration" }) {
   if (explicitKey) return explicitKey;
-  if (isLoopbackRpcUrl(rpcUrl)) return developmentKey;
-  throw new Error(`${label} on a non-loopback RPC requires SHADE_TREE_REGISTER_KEY; the public Anvil key is never used remotely`);
+  if (isDevChain(rpcUrl, chainId)) return developmentKey;
+  throw new Error(`${label} requires SHADE_TREE_REGISTER_KEY; the public Anvil key is used only on a loopback RPC that reports chain id ${DEV_CHAIN_ID}`);
 }

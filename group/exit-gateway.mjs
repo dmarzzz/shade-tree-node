@@ -21,7 +21,8 @@
 //                              password from SHADE_TREE_KEYSTORE_PASSWORD or an interactive prompt (no echo)
 //   SHADE_TREE_REGISTER_KEY          env (same var register-gateway uses); SHADE_TREE_GW_OPERATOR_KEY (the
 //                              heartbeat's) is accepted as a fallback — it is the same operator key
-//   (dev) anvil account #1     ONLY when the RPC is a loopback URL, mirroring register-gateway
+//   (dev) anvil account #1     ONLY when the RPC is a loopback URL that reports chain id 31337,
+//                              mirroring register-gateway
 // `status` and `--dry-run` need no key: give --operator 0x.. (SHADE_TREE_GW_OPERATOR) instead.
 // The key is never printed; only the derived address is.
 //
@@ -38,7 +39,7 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
-import { makeBoundedJsonRpcProvider, rpcTimeoutMs, waitForTransactionReceipt } from "../packages/node/lib/rpc-safety.mjs";
+import { isDevChain, makeBoundedJsonRpcProvider, rpcTimeoutMs, waitForTransactionReceipt } from "../packages/node/lib/rpc-safety.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEPLOYED_PATH = join(HERE, "..", "contracts", "deployed.local.json");
@@ -86,10 +87,6 @@ async function readDeployed() {
   try { return JSON.parse(await readFile(DEPLOYED_PATH, "utf8")); } catch { return {}; }
 }
 
-function isLoopback(url) {
-  try { const h = new URL(url).hostname; return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]"; } catch { return false; }
-}
-
 // Prompt for a keystore password on the controlling TTY with echo suppressed. Never logged.
 async function promptPassword(label) {
   if (!process.stdin.isTTY) throw new Error("keystore password: set SHADE_TREE_KEYSTORE_PASSWORD (stdin is not a TTY)");
@@ -105,7 +102,7 @@ async function promptPassword(label) {
 
 // Resolve the operator signer. Returns { wallet, how } (how = a printable label, never the key),
 // or { wallet: null } when only an address is available/needed.
-async function resolveSigner(opts, { ethers, provider, rpcUrl, env = process.env }) {
+async function resolveSigner(opts, { ethers, provider, rpcUrl, chainId, env = process.env }) {
   const fromKey = (key, how) => {
     const k = key.trim();
     if (!/^(0x)?[0-9a-fA-F]{64}$/.test(k)) throw new Error(`${how}: not a 32-byte hex private key (value not shown)`);
@@ -128,8 +125,9 @@ async function resolveSigner(opts, { ethers, provider, rpcUrl, env = process.env
   if (env.SHADE_TREE_REGISTER_KEY) return fromKey(env.SHADE_TREE_REGISTER_KEY, "SHADE_TREE_REGISTER_KEY");
   if (env.SHADE_TREE_GW_OPERATOR_KEY) return fromKey(env.SHADE_TREE_GW_OPERATOR_KEY, "SHADE_TREE_GW_OPERATOR_KEY");
   // dev default only when no explicit --operator was given (an explicit address means "look at
-  // that operator", not "sign as anvil #1").
-  if (isLoopback(rpcUrl) && !opts.operator && !env.SHADE_TREE_GW_OPERATOR) return fromKey(ANVIL_KEY_1, "anvil account #1 (dev default; loopback RPC)");
+  // that operator", not "sign as anvil #1"), and only on a local development chain: a loopback RPC
+  // that reported chain id 31337 (#478 MN1). An unreachable RPC reported nothing, so it gets none.
+  if (isDevChain(rpcUrl, chainId) && !opts.operator && !env.SHADE_TREE_GW_OPERATOR) return fromKey(ANVIL_KEY_1, "anvil account #1 (dev default; loopback RPC on chain id 31337)");
   return { wallet: null, how: null };
 }
 
@@ -176,7 +174,7 @@ async function main() {
 
   let wallet = null, how = null;
   const needsKey = !opts.dryRun && opts.mode !== "status";
-  try { ({ wallet, how } = await resolveSigner(opts, { ethers, provider, rpcUrl })); }
+  try { ({ wallet, how } = await resolveSigner(opts, { ethers, provider, rpcUrl, chainId })); }
   catch (e) { console.error(`exit-gateway failed: ${e.message}`); process.exit(1); }
   const operator = wallet ? wallet.address : operatorFlag;
   if (needsKey && !wallet) {

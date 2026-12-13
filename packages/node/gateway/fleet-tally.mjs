@@ -64,6 +64,7 @@
 // flooding garbage fields cannot grow memory without bound; past a cap we stop recording
 // (fail-open: we lose some dedup, we never crash or deny). `now` is injectable for tests.
 
+import { isWireField } from "../lib/rln-field.mjs";
 import http from "node:http";
 import { timingSafeEqual } from "node:crypto";
 // Namespace import keeps lightweight control-flow tests compatible when their RLN mock exposes
@@ -77,9 +78,6 @@ const configuredEpochSeconds = Number(rln.EPOCH_SECONDS ?? process.env.SHADE_TRE
 const TALLY_EPOCH_SECONDS = Number.isSafeInteger(configuredEpochSeconds) && configuredEpochSeconds > 0
   ? configuredEpochSeconds
   : 120;
-const TALLY_FIELD = typeof rln.FIELD === "bigint"
-  ? rln.FIELD
-  : 21888242871839275222246405745257275088548364400416034343698204186575808495617n;
 const DEFAULT_TTL_MS = 2 * TALLY_EPOCH_SECONDS * 1000;
 const DEFAULT_MAX_PER_EPOCH = 50_000;
 const DEFAULT_MAX_EPOCH_BUCKETS = 4; // verifier accepts two live scopes; two more allow rollover slack
@@ -91,8 +89,7 @@ const MAX_PEERS = 64;
 // this large cannot be represented safely by JavaScript's Number type, and accepting both forms
 // would create duplicate encodings for the same field element.
 export function canonicalTallyField(value) {
-  if (typeof value !== "string" || !/^(?:0|[1-9][0-9]{0,76})$/.test(value)) return null;
-  try { return BigInt(value) < TALLY_FIELD ? value : null; } catch { return null; }
+  return isWireField(value) ? value : null;
 }
 
 function positiveInt(value, fallback, { min = 1, max = Number.MAX_SAFE_INTEGER } = {}) {

@@ -29,6 +29,10 @@ staked and paid addresses, deployment blocks and keccak256 runtime-code hashes; 
 payment asset, decimals, payee, registrar key ID/EIP-191 signer, and
 `signed-registrar-chain-verified-v1` attribution rule. There is deliberately no default target.
 
+Use `network: "sepolia"` with chain ID `11155111`, or `network: "mainnet"` with chain ID `1`.
+The observer checks the chain ID reported by each approved RPC before scanning history. The
+published Sepolia feed only accepts observations collected on Sepolia.
+
 The signed registrar aggregate freezes asset, atomic value, payee, rail, settlement transaction,
 insert transaction and the private collector-side commitment. Price changes cannot rewrite
 history. The public projection contains none of the commitments, payer/payee identities, registrar

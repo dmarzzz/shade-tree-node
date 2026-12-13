@@ -54,7 +54,7 @@ function normalizeLog(log) {
 
 function providerAdapter(provider) {
   return {
-    async getChainId() { return Number((await provider.getNetwork()).chainId); },
+    async getChainId() { return Number(BigInt(await provider.send("eth_chainId", []))); },
     async getDelayedFinalizedBlock({ before, confirmations }) {
       const head = await provider.getBlockNumber();
       let low = 0;
@@ -72,7 +72,7 @@ function providerAdapter(provider) {
       return { number: Number(block.number), hash: block.hash.toLowerCase(), time: new Date(Number(block.timestamp) * 1000).toISOString() };
     },
     getCode: (address, block) => provider.getCode(address, block),
-    call: (tx, block) => provider.call(tx, block),
+    call: (tx, block) => provider.call({ ...tx, blockTag: block }),
     getTransaction: (hash) => provider.getTransaction(hash),
     getTransactionReceipt: (hash) => provider.getTransactionReceipt(hash),
   };
@@ -122,19 +122,16 @@ export async function observeOnchainActivity({
   registrarAggregate = null,
   now = new Date(),
   chunkSize = 2_000,
+  makeProvider = (url, chainId) => new JsonRpcProvider(url, chainId, { staticNetwork: true }),
 } = {}) {
   validateLiveOnchainTarget(target);
   if (!Number.isSafeInteger(chunkSize) || chunkSize < 1 || chunkSize > 10_000) throw new Error("invalid log chunk size");
-  const providers = target.finality.approvedRpcUrls.map((url) => new JsonRpcProvider(url, target.chainId, { staticNetwork: true }));
+  const providers = target.finality.approvedRpcUrls.map((url) => makeProvider(url, target.chainId));
   const adapters = providers.map(providerAdapter);
-  // Resolve the exact delayed finalized block once so log ranges and point reads share a head.
-  const heads = await Promise.all(adapters.map((rpc) => rpc.getDelayedFinalizedBlock({
-    before: new Date(new Date(now).getTime() - 6 * 60 * 60_000).toISOString(),
-    confirmations: target.finality.confirmations,
-  })));
-  if (heads.some((head) => JSON.stringify(head) !== JSON.stringify(heads[0]))) throw new Error("rpc-disagreement");
-  const events = await indexedEvents(target, providers, heads[0].number, chunkSize);
-  const observation = await collectOnchainActivity({ target, rpcs: adapters, events, registrarAggregate, now });
+  const observation = await collectOnchainActivity({
+    target, rpcs: adapters, registrarAggregate, now,
+    events: (blockNumber) => indexedEvents(target, providers, blockNumber, chunkSize),
+  });
   return buildPublicOnchainActivity(observation);
 }
 
