@@ -43,7 +43,8 @@ usage: shadenet register-member --identity identity.json
 Without --key-file or SHADENET_REGISTER_KEY, register-member pays from a
 funding wallet of its own: it creates an owner-only key at --funding-key
 (default: funding.key in the network config directory, beside an explicit
-identity only on Sepolia; changing chain or contract requires an explicit key)
+identity only on Sepolia; a different pair requires an explicit key except
+for the automatic signer on a loopback development chain, id 31337)
 the first time, prints the wallet's address and the amount to send (the tier's
 bond plus a gas reserve), waits for the balance to cover it, then stakes. The
 same command resumes after Ctrl-C; an existing funding.key is reused, never
@@ -758,15 +759,6 @@ pub fn cmd_register_member(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // Resolve and validate the key before the first network request. This keeps a
-    // missing/malformed key from leaking any membership intent to a public RPC.
-    let explicit = match wallet_for(&cli) {
-        Ok(wallet) => wallet,
-        Err(error) => {
-            eprintln!("register-member: {error}");
-            return ExitCode::from(2);
-        }
-    };
     let mut rpc = match http_rpc(&registration.set.rpc_url) {
         Ok(rpc) => rpc,
         Err(error) => {
@@ -775,35 +767,40 @@ pub fn cmd_register_member(args: &[String]) -> ExitCode {
         }
     };
     let set = &mut registration.set;
-    if cli.contract.is_some()
-        || std::env::var_os("SHADE_TREE_GROUP_CONTRACT").is_some()
-        || std::env::var_os("SHADE_TREE_CHAIN_ID").is_some()
-    {
-        match member::check_chain(&mut rpc, set) {
-            Ok(id) => set.expected_chain_id = Some(id),
-            Err(error) => {
-                eprintln!("register-member: {error}");
-                return ExitCode::from(1);
-            }
-        }
-    }
     let reg = &registration.registration;
+    let mut explicit = None;
+    let mut failure = 2;
     let reservation = crate::network_state::reserve_commitment_for_network(
         &target_network,
         &reg.identity_commitment.to_string(),
         &reg.leaf.to_string(),
         &set.contract.to_string(),
-        set.expected_chain_id,
-        || {
-            let profile = shadenet::Network::bundled(shadenet::profile::DEFAULT_NETWORK)
-                .and_then(|n| n.public_profile())
-                .map_err(|e| e.to_string())?;
-            if !matches_profile(set, &profile) {
-                return Err(
-                    "shared cursor recovery requires the bundled Sepolia chain and contract".into(),
-                );
+        |recovery| {
+            if recovery {
+                let profile = shadenet::Network::bundled(shadenet::profile::DEFAULT_NETWORK)
+                    .and_then(|n| n.public_profile())
+                    .map_err(|e| e.to_string())?;
+                if !matches_profile(set, &profile) {
+                    return Err(
+                        "shared cursor recovery requires the bundled Sepolia chain and contract"
+                            .into(),
+                    );
+                }
+                if !member::leaf_is_active(&mut rpc, set, &reg.leaf)? {
+                    return Err("shared cursor without a reservation: member is not active on Sepolia; check shadenet member-status".into());
+                }
+            } else {
+                // An invalid signer must not disclose registration intent to a public RPC.
+                explicit = wallet_for(&cli)?;
+                if cli.contract.is_some()
+                    || std::env::var_os("SHADE_TREE_GROUP_CONTRACT").is_some()
+                    || std::env::var_os("SHADE_TREE_CHAIN_ID").is_some()
+                {
+                    set.expected_chain_id =
+                        Some(member::check_chain(&mut rpc, set).inspect_err(|_| failure = 1)?);
+                }
             }
-            member::leaf_is_active(&mut rpc, set, &reg.leaf)
+            Ok(set.expected_chain_id)
         },
     );
     match reservation {
@@ -814,7 +811,7 @@ pub fn cmd_register_member(args: &[String]) -> ExitCode {
         Ok(false) => (),
         Err(error) => {
             eprintln!("register-member: {error}");
-            return ExitCode::from(2);
+            return ExitCode::from(failure);
         }
     }
     // No key: a loopback RPC is asked for its chain id, and only chain 31337 gets the Anvil key.

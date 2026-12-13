@@ -242,6 +242,15 @@ fn is_dir_checked(path: &Path) -> Result<bool, String> {
     }
 }
 
+/// `init` writes both paths, relative to the config directory. Only that layout says which flat
+/// files belong to the record; a config that omits either path, or names another, does not.
+fn init_layout(cfg: &crate::config_file::ConfigFile) -> bool {
+    cfg.identity.as_deref() == Some(Path::new("identity.json"))
+        && cfg.proxy_token_file.as_deref() == Some(Path::new("proxy-token"))
+        && cfg.cache_dir.is_none()
+        && cfg.members.is_none()
+}
+
 /// Keep the flat config until last so an interrupted move still blocks both networks.
 pub fn migrate_state() -> Result<PathBuf, String> {
     let base = crate::config_file::default_dir().ok_or("no config directory")?;
@@ -250,19 +259,8 @@ pub fn migrate_state() -> Result<PathBuf, String> {
     let raw = fs::read_to_string(&config).map_err(|e| format!("read {}: {e}", config.display()))?;
     let cfg: crate::config_file::ConfigFile = toml::from_str(&raw).map_err(|e| e.to_string())?;
     let spec = cfg.network.as_deref().ok_or("missing network")?;
-    if !Path::new(spec).is_absolute()
-        || cfg
-            .identity
-            .as_deref()
-            .is_some_and(|p| p != Path::new("identity.json"))
-        || cfg
-            .proxy_token_file
-            .as_deref()
-            .is_some_and(|p| p != Path::new("proxy-token"))
-        || cfg.cache_dir.is_some()
-        || cfg.members.is_some()
-    {
-        return Err("expected init paths and an absolute deployment record; check custom paths before moving".into());
+    if !init_layout(&cfg) || !Path::new(spec).is_absolute() {
+        return Err("expected the layout `init` writes (an absolute deployment record, identity = \"identity.json\" and proxy_token_file = \"proxy-token\", no cache_dir or members); check custom paths and move them by hand".into());
     }
     let network = shadenet::Network::resolve(spec).map_err(|e| e.to_string())?;
     if is_default_network(&network.name) {
@@ -311,8 +309,9 @@ pub fn migrate_state() -> Result<PathBuf, String> {
     for (src, dst) in files {
         fs::rename(&src, &dst).map_err(|e| {
             format!(
-                "move {}: {e}; restore the flat backup before retrying",
-                src.display()
+                "move {}: {e}; files already moved are in {}; finish the move by hand (see Local state and upgrades in crates/README.md)",
+                src.display(),
+                dest.display()
             )
         })?;
     }
@@ -327,8 +326,7 @@ pub fn reserve_commitment_for_network(
     commitment: &str,
     leaf: &str,
     contract: &str,
-    chain_id: Option<u64>,
-    confirm_active: impl FnOnce() -> Result<bool, String>,
+    prepare: impl FnOnce(bool) -> Result<Option<u64>, String>,
 ) -> Result<bool, String> {
     let config_base = crate::config_file::default_dir().ok_or_else(|| {
         "cross-network commitment reservation failed: no config directory available".to_string()
@@ -342,8 +340,7 @@ pub fn reserve_commitment_for_network(
         commitment,
         leaf,
         contract,
-        chain_id,
-        confirm_active,
+        prepare,
     )
 }
 
@@ -353,8 +350,7 @@ fn reserve_commitment_in_roots(
     commitment: &str,
     leaf: &str,
     contract: &str,
-    chain_id: Option<u64>,
-    confirm_active: impl FnOnce() -> Result<bool, String>,
+    prepare: impl FnOnce(bool) -> Result<Option<u64>, String>,
 ) -> Result<bool, String> {
     let _lock = acquire_lock(config_base)?;
     let recovery = check_commitment_not_used_in_roots(
@@ -364,9 +360,9 @@ fn reserve_commitment_in_roots(
         commitment,
         leaf,
     )?;
-    if recovery && !confirm_active()? {
-        return Err("shared cursor without a reservation: member is not active on Sepolia; check shadenet member-status".into());
-    }
+    // Decide under the same lock as the write. Recovery must confirm an existing stake;
+    // only ordinary registration prepares a signer. Either can refuse before reservation.
+    let chain_id = prepare(recovery)?;
     record_registered_commitment_in_root(
         config_base,
         target_network,
@@ -1049,8 +1045,10 @@ mod tests {
             &commitment,
             &mat.leaf,
             "0x1111111111111111111111111111111111111111",
-            Some(11155111),
-            || panic!("unexpected recovery"),
+            |recovery| {
+                assert!(!recovery);
+                Ok(Some(11155111))
+            },
         )
         .unwrap();
 
@@ -1060,8 +1058,10 @@ mod tests {
             &commitment,
             &mat.leaf,
             "0x2222222222222222222222222222222222222222",
-            Some(1),
-            || panic!("unexpected recovery"),
+            |recovery| {
+                assert!(!recovery);
+                Ok(Some(1))
+            },
         )
         .unwrap_err();
         assert!(err.contains("sepolia") && err.contains("mainnet"), "{err}");
@@ -1089,8 +1089,10 @@ mod tests {
                 &c1,
                 &l1,
                 "0x1111111111111111111111111111111111111111",
-                Some(11155111),
-                || panic!("unexpected recovery"),
+                |recovery| {
+                    assert!(!recovery);
+                    Ok(Some(11155111))
+                },
             )
         });
 
@@ -1107,8 +1109,10 @@ mod tests {
                 &c2,
                 &l2,
                 "0x2222222222222222222222222222222222222222",
-                Some(1),
-                || panic!("unexpected recovery"),
+                |recovery| {
+                    assert!(!recovery);
+                    Ok(Some(1))
+                },
             )
         });
 
@@ -1151,6 +1155,25 @@ mod tests {
         assert!(res.unwrap());
         assert!(broken.unwrap_err().contains("canonicalize"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migration_needs_both_init_paths() {
+        let parse = |raw: &str| -> crate::config_file::ConfigFile { toml::from_str(raw).unwrap() };
+        let full =
+            "network = '/r.json'\nidentity = 'identity.json'\nproxy_token_file = 'proxy-token'\n";
+        assert!(init_layout(&parse(full)));
+        for raw in [
+            "network = '/r.json'\n",
+            "network = '/r.json'\nidentity = 'identity.json'\n",
+            "network = '/r.json'\nproxy_token_file = 'proxy-token'\n",
+            "network = '/r.json'\nidentity = 'id.json'\nproxy_token_file = 'proxy-token'\n",
+            "network = '/r.json'\nidentity = 'identity.json'\nproxy_token_file = '/t'\n",
+        ] {
+            assert!(!init_layout(&parse(raw)), "{raw}");
+        }
+        assert!(!init_layout(&parse(&format!("{full}cache_dir = 'c'\n"))));
+        assert!(!init_layout(&parse(&format!("{full}members = 'm.json'\n"))));
     }
 
     #[test]

@@ -1254,7 +1254,7 @@ fn config_relative(path: &Path, config_dir: &Path) -> String {
 /// (same test as the loader's) is made absolute for the reason in [`config_relative`]; a network
 /// name is kept as given.
 fn config_network_value(spec: &str) -> String {
-    if spec.contains('/') || spec.ends_with(".json") {
+    if Path::new(spec).exists() || spec.contains('/') || spec.ends_with(".json") {
         std::path::absolute(spec)
             .map(|path| path.display().to_string())
             .unwrap_or_else(|_| spec.to_string())
@@ -1280,7 +1280,12 @@ fn init(args: InitArgs, ctx: &Context) -> ExitCode {
     let token_path = dir.join("proxy-token");
     let config_path = dir.join("config.toml");
     if let Some(kind) = args.service {
-        print!("{}", service_unit(kind, &config_path));
+        let service_config = if args.dir.is_none() {
+            ctx.file.path.as_deref().unwrap_or(&config_path)
+        } else {
+            &config_path
+        };
+        print!("{}", service_unit(kind, service_config));
         return ExitCode::SUCCESS;
     }
     if let Err(e) = create_private_dir(&dir) {
@@ -1362,10 +1367,11 @@ fn init(args: InitArgs, ctx: &Context) -> ExitCode {
         let network_value = if network.name == shadenet::profile::DEFAULT_NETWORK {
             network.name.clone()
         } else {
-            ctx.network
-                .as_deref()
-                .map(config_network_value)
-                .unwrap_or_else(|| network.name.clone())
+            match ctx.network_spec() {
+                Ok(Some(spec)) => config_network_value(spec.trim()),
+                Ok(None) => return usage("init", "missing deployment record"),
+                Err(message) => return usage("init", message),
+            }
         };
         let config_dir = config_path.parent().unwrap_or(Path::new(""));
         let body = format!(
@@ -1451,7 +1457,21 @@ fn init(args: InitArgs, ctx: &Context) -> ExitCode {
             state_exit(&state)
         };
     }
-    let bin = invoked_name();
+    // Follow-up commands start without `--network`, so they read the flat Sepolia config. On
+    // another network they name the config written here, which names the record.
+    let default_network = network.name == shadenet::profile::DEFAULT_NETWORK;
+    let bin = if default_network {
+        invoked_name()
+    } else {
+        format!("{} --config {}", invoked_name(), shell_path(&config_path))
+    };
+    let funding_key = if default_network {
+        Some(dir.join(crate::network_state::FUNDING_KEY_FILE))
+    } else {
+        config_file::default_dir()
+            .and_then(|base| shadenet::state_paths::resolve_config_dir(&base, &network.name).ok())
+            .map(|dir| dir.join(crate::network_state::FUNDING_KEY_FILE))
+    };
     println!("ShadeNet is set up in {}", dir.display());
     for path in &created {
         println!("  created {path}");
@@ -1504,12 +1524,17 @@ fn init(args: InitArgs, ctx: &Context) -> ExitCode {
                 }
                 println!(
                     "  {bin} register-member --identity {}",
-                    identity_path.display()
+                    shell_path(&identity_path)
                 );
-                println!(
-                    "Without a funded key it creates a funding wallet in {}, prints the address and the amount to send, and stakes once the ETH arrives; to pay from a key you hold, add --key-file <owner-only file>.",
-                    dir.display()
-                );
+                match &funding_key {
+                    Some(path) => println!(
+                        "Without a funded key it creates a funding wallet at {}, prints the address and the amount to send, and stakes once the ETH arrives; to pay from a key you hold, add --key-file <owner-only file>.",
+                        path.display()
+                    ),
+                    None => println!(
+                        "Without a funded key it needs --funding-key <path> for a funding wallet; to pay from a key you hold, add --key-file <owner-only file>."
+                    ),
+                }
                 if let Some(link) = &stake_link {
                     println!("Or open the stake page in a browser (the link carries your identity commitment; the secret never leaves this machine):");
                     println!("  {link}");
@@ -1525,6 +1550,24 @@ fn init(args: InitArgs, ctx: &Context) -> ExitCode {
     println!("  {bin} run --no-proxy api.openai.com -- your-agent");
     println!("To run the proxy as a service: {bin} init --service systemd (or launchd)");
     ExitCode::SUCCESS
+}
+
+fn shell_path(path: &Path) -> String {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    shell_word(&absolute.display().to_string())
+}
+
+/// `value` as one POSIX shell word, quoted only when it needs to be.
+fn shell_word(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-+:=@%,".contains(&b))
+    {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
 }
 
 fn service_unit(kind: ServiceKind, config: &Path) -> String {
@@ -2204,6 +2247,17 @@ mod tests {
         );
         assert!(parse_header("no colon").is_err());
         assert!(parse_header("Bad Name: x").is_err());
+    }
+
+    #[test]
+    fn printed_paths_survive_the_shell() {
+        assert_eq!(
+            shell_word("/example/.config/x.toml"),
+            "/example/.config/x.toml"
+        );
+        assert_eq!(shell_word("/a b/c"), "'/a b/c'");
+        assert_eq!(shell_word("it's"), "'it'\\''s'");
+        assert_eq!(shell_word(""), "''");
     }
 
     #[test]

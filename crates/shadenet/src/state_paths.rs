@@ -86,9 +86,12 @@ pub(crate) fn record_network_key(path: &Path, value: &serde_json::Value) -> Resu
     Ok(key)
 }
 
-/// A concurrent or interrupted first write can cause a refusal, never an overwrite.
+/// Pin `dir` to the network's staking chain and contract, or refuse a different pair.
+///
+/// The pin is written to a temporary file in `dir` and published with a hard link, which fails
+/// when the name exists, so a concurrent first use cannot overwrite it and an interrupted write
+/// never leaves a partial `staking-target.json` behind.
 pub fn bind_network_dir(dir: &Path, network: &crate::Network) -> Result<(), String> {
-    use std::io::Write;
     if is_default_network(&network.name) {
         return Ok(());
     }
@@ -98,25 +101,56 @@ pub fn bind_network_dir(dir: &Path, network: &crate::Network) -> Result<(), Stri
     }
     let expected = serde_json::to_vec(&target).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let path = dir.join("staking-target.json");
-    match std::fs::File::create_new(&path) {
-        Ok(mut file) => file
-            .write_all(&expected)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| format!("bind {}: {e}", path.display())),
+    let path = dir.join(STAKING_TARGET_FILE);
+    let publication = match std::fs::symlink_metadata(&path) {
+        Ok(_) => Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => publish_new(dir, &path, &expected),
+        Err(e) => Err(e),
+    };
+    match publication {
+        Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             let stored =
                 std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
             if stored != expected {
                 return Err(format!(
-                    "{} belongs to a different chain or contract",
-                    dir.display()
+                    "{} belongs to a different chain or contract ({} does not match {})",
+                    dir.display(),
+                    path.display(),
+                    String::from_utf8_lossy(&expected)
                 ));
             }
             Ok(())
         }
         Err(e) => Err(format!("bind {}: {e}", path.display())),
     }
+}
+
+/// File in each managed non-default directory that records its staking chain and contract.
+pub const STAKING_TARGET_FILE: &str = "staking-target.json";
+
+/// Create `path` with `contents` only if it does not exist, never exposing a partial file.
+fn publish_new(dir: &Path, path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (temp, mut file) = loop {
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temp = dir.join(format!(
+            ".{STAKING_TARGET_FILE}.{}.{seq}.tmp",
+            std::process::id()
+        ));
+        match std::fs::File::create_new(&temp) {
+            Ok(file) => break (temp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = file.write_all(contents).and_then(|()| file.sync_all());
+    drop(file);
+    let published = result.and_then(|()| std::fs::hard_link(&temp, path));
+    let _ = std::fs::remove_file(temp);
+    published
 }
 
 /// True when `normalized_key` is the default bundled network (`sepolia`).
@@ -264,6 +298,44 @@ mod tests {
             cache.join("networks").join("mainnet")
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn staged(name: &str, contract: &str) -> crate::Network {
+        let mut record: serde_json::Value =
+            serde_json::from_str(crate::profile::SEPOLIA_DEPLOYMENT).unwrap();
+        record["network"] = name.into();
+        record["admission"]["roots"]["staked"]["contract"] = contract.into();
+        crate::Network::from_json(name, &record.to_string()).unwrap()
+    }
+
+    #[test]
+    fn the_pin_is_published_whole_and_refuses_another_pair() {
+        let root = temp_dir("pin");
+        let dir = root.join("networks").join("staging");
+        let first = staged("staging", "0x1111111111111111111111111111111111111111");
+        bind_network_dir(&dir, &first).unwrap();
+        let pin = std::fs::read(dir.join(STAKING_TARGET_FILE)).unwrap();
+        assert_eq!(pin, serde_json::to_vec(&first.staking_target()).unwrap());
+        // Binding again is a no-op and leaves no temporary file behind.
+        bind_network_dir(&dir, &first).unwrap();
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![STAKING_TARGET_FILE.to_string()]);
+        let other = staged("staging", "0x2222222222222222222222222222222222222222");
+        let error = bind_network_dir(&dir, &other).unwrap_err();
+        assert!(error.contains("different chain or contract"), "{error}");
+        assert_eq!(std::fs::read(dir.join(STAKING_TARGET_FILE)).unwrap(), pin);
+        // A partial pin left by an older build is refused, never rewritten.
+        let empty = root.join("networks").join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(empty.join(STAKING_TARGET_FILE), b"").unwrap();
+        assert!(bind_network_dir(&empty, &first).is_err());
+        assert!(std::fs::read(empty.join(STAKING_TARGET_FILE))
+            .unwrap()
+            .is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -470,6 +470,7 @@ impl Client {
             .as_ref()
             .map(|identity| load_identity(identity, config.passphrase.as_ref()))
             .transpose()?;
+        config.bind_managed_cache()?;
         let health_path = health_path(&config);
         let cache = health::load(health_path.as_deref());
         let own_nodes =

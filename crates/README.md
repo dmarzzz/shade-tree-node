@@ -142,7 +142,10 @@ and offline verification still work. To upgrade a flat non-default `init` instal
 2. Run `shadenet migrate-state` (live build). Under the registration lock it moves the
    identity, proxy token, funding key and matching ledger when present, then `config.toml`.
    It expects the absolute deployment path and relative filenames written by `init` and
-   refuses an existing destination. If interrupted, restore the backup before retrying.
+   refuses an existing destination. If interrupted, keep the partial destination and the
+   remaining flat files. Compare both with your backup and verify the destination pin.
+   Finish the move by hand without overwriting files, keeping `config.toml` until last.
+   Restoring the flat files alone will not let you retry with an existing destination.
 3. Run `shadenet --network network/sepolia-staging/deployment.json doctor --offline`
    with your original record. Continue passing that record, or set `SHADENET_NETWORK`
    to it, to select the network.
@@ -150,8 +153,10 @@ and offline verification still work. To upgrade a flat non-default `init` instal
 `staking-target.json` pins the chain and contract in each managed non-default config
 and cache directory. Use a new network name for another deployment. A record named
 `sepolia` must match the bundled pair. Non-default funding keys stay in the network
-config directory even with an external identity. To fund a different chain or contract,
-specify a signing key or `--funding-key` explicitly.
+config directory even with an external identity. Overrides still allow the default wallet
+when the resolved chain id and contract match the selected profile. If either differs,
+pass `--key-file`, `SHADENET_REGISTER_KEY` or `--funding-key` explicitly. The automatic
+development signer remains available on a loopback RPC reporting chain id 31337.
 
 Do not move or reset the shared slot cursor. If you tested an unreleased build with namespaced cursors, stop all
 clients and wait for a new protocol epoch before switching back to the shared cursor.

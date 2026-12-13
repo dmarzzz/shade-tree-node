@@ -16,8 +16,9 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
   for legacy non-default configs, external paths and the limits of the Rust-only guard.
 - Reservations compare chain id and contract, not only the network name. An overridden
   `--contract`, `SHADENET_GROUP_CONTRACT` or `SHADENET_CHAIN_ID` reads `eth_chainId` before
-  the reservation, and pays only from `--key-file`, `SHADENET_REGISTER_KEY` or an explicit
-  `--funding-key`, never from the selected network's default funding wallet.
+  the reservation. Only a resolved pair different from the selected profile rules out the
+  default funding wallet. For that pair use `--key-file`, `SHADENET_REGISTER_KEY` or
+  `--funding-key`, except for the automatic signer on a loopback development chain (31337).
 - Each managed non-default config and cache directory records the chain id and contract it
   was first used with in `staking-target.json` and refuses another pair. A file record named
   `sepolia` must carry the bundled chain id and contract.
@@ -29,8 +30,8 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
   bundled contract the reservation is recorded and the command exits 0, otherwise it refuses.
 - `shadenet migrate-state` moves a flat `init` installation for a non-default record into
   its network directory under the registration lock. `version`, `verify-directory`,
-  `fetch-directory`, `select`, `verify-receipt` and `proxy-token` no longer load the config,
-  so a legacy flat config does not block them.
+  `fetch-directory`, `select`, `verify-receipt` and `proxy-token` skip implicit config.
+  They still load a file named by `--config` or `SHADENET_CONFIG`.
 
 ### The member lifecycle on a fork of mainnet, in CI (#478 MN1, the last exit criterion)
 

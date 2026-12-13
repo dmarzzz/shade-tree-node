@@ -170,6 +170,23 @@ impl std::fmt::Debug for Config {
 }
 
 impl Config {
+    /// Check the managed directory before loading health or using a canopy floor. Explicit
+    /// files can replace either cache independently; pin the directory if either still uses it.
+    #[cfg(feature = "live")]
+    pub(crate) fn bind_managed_cache(&self) -> Result<(), Error> {
+        let Some(dir) = self.cache_dir.as_deref() else {
+            return Ok(());
+        };
+        if self.canopy_cache.is_some() && self.health_cache.is_some() {
+            return Ok(());
+        }
+        let managed = default_cache_dir_for_network(&self.network.name).map_err(Error::Config)?;
+        if managed.as_deref() == Some(dir) {
+            crate::state_paths::bind_network_dir(dir, &self.network).map_err(Error::Config)?;
+        }
+        Ok(())
+    }
+
     pub fn builder() -> ConfigBuilder {
         ConfigBuilder::default()
     }
