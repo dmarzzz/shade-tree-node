@@ -130,7 +130,7 @@ function validSnapshot(value) {
     && historyValid
     && isoMillis(history.at(-1).at) === observedAt
     && (!v2 || validRelay(value.relay, observedAt))
-    && (!hasOnchain || validPublicOnchain(value.onchain, observedAt))
+    && (!hasOnchain || validPublicOnchain(value.onchain, observedAt, 11155111))
     && exactKeys(value.attestation, ["algorithm", "keyId", "signature"])
     && value.attestation.algorithm === "Ed25519"
     && value.attestation.keyId === KEY_ID

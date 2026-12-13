@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "//": "High and Medium Slither findings that have been read and classified. scripts/slither-gate.mjs fails CI on a High or Medium finding that is not listed here. A finding is matched by check plus description with the line numbers removed. The table in docs/CONTRACTS-AUDIT.md section 6 carries the same ids and also classifies the lower impacts per detector.",
+  "slither": "0.11.4",
+  "cryticCompile": "0.3.11",
+  "commit": "e71a80e",
+  "date": "2026-12-11",
+  "findings": [
+    {
+      "id": "SL-01",
+      "check": "arbitrary-send-eth",
+      "impact": "High",
+      "confidence": "Medium",
+      "verdict": "accepted",
+      "reason": "By design. slash is permissionless and its caller names the bounty receiver. The amount is floor(bond / SLASH_REWARD_DIVISOR) of the slashed member bond, never more than half; the rest goes to the constant burn address, and the member record is deleted before either transfer. The authorization is knowledge of the secret behind the leaf (hasher.commitmentOf(secret, limit) == commitment). Tests: test/StakedReputationSet.slash-penalty.t.sol; the reach of that authorization across deployments is pinned in test/MainnetPins.t.sol.",
+      "description": "StakedReputationSet.slash(uint256,uint256,uint256,address) (contracts/StakedReputationSet.sol#459-486) sends eth to arbitrary user\n\tDangerous calls:\n\t- (ok,None) = receiver.call{value: reward}() (contracts/StakedReputationSet.sol#483)\n"
+    },
+    {
+      "id": "SL-02",
+      "check": "arbitrary-send-eth",
+      "impact": "High",
+      "confidence": "Medium",
+      "verdict": "accepted",
+      "reason": "By design. withdraw pays the bond to a recipient the caller names so the payout address is unlinkable to the funding address. With the Groth16 WithdrawVerifier the recipient is part of the proof context (withdrawContext: tag, chain id, set address, commitment, leaf index, recipient), so only the holder of the identity secret can choose it; the member record is deleted before the transfer. Tests: test/WithdrawVerifier.t.sol test_Withdraw_ProofBoundToRecipient_RevertsForOtherRecipient. The MockWithdrawVerifier ignores the context and is for the local demo only.",
+      "description": "StakedReputationSet.withdraw(uint256,address,bytes) (contracts/StakedReputationSet.sol#426-441) sends eth to arbitrary user\n\tDangerous calls:\n\t- (ok,None) = recipient.call{value: amount}() (contracts/StakedReputationSet.sol#439)\n"
+    },
+    {
+      "id": "SL-03",
+      "check": "incorrect-equality",
+      "impact": "Medium",
+      "confidence": "High",
+      "verdict": "false-positive",
+      "reason": "The flagged expression is the parity test that picks the left or right child in the Merkle path: in Solidity bitwise AND binds tighter than ==, so it reads (idx & 1) == 0. No balance or time is compared. Slither treats idx as depending on block.timestamp (its timestamp detector flags the same line) because the leaf index is read from the Member struct that also stores exitInitiatedAt. PaidAccessSet._updateLeaf has the same line, no timestamp in its struct, and is not flagged.",
+      "description": "StakedReputationSet._updateLeaf(uint256,uint256) (contracts/StakedReputationSet.sol#293-311) uses a dangerous strict equality:\n\t- idx & 1 == 0 (contracts/StakedReputationSet.sol#300)\n"
+    }
+  ]
+}

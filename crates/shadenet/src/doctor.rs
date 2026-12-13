@@ -108,7 +108,8 @@ pub struct RpcVerdict {
     /// `ok`, `null` (the receipt of the deploy transaction is missing: a pruned backend),
     /// `error`, or `skipped` when the record has no deploy tx.
     pub receipt: String,
-    /// `complete`, `partial` (dropped logs), `rate_limited`, `error`.
+    /// `complete`, `partial` (dropped logs), `rate_limited`, `wrong_chain` (the endpoint
+    /// serves another chain than the record names), `error`.
     pub members: String,
     pub live: Option<usize>,
     pub slots: Option<usize>,
@@ -257,12 +258,13 @@ fn probe_rpc(
             }
         };
     }
-    match leaves::fetch_members(
+    match leaves::fetch_members_on_chain(
         url,
         &profile.contract,
         profile.deploy_block,
         "finalized",
         rln_identifier,
+        Some(profile.chain_id),
     ) {
         Ok(set) => {
             verdict.members = "complete".into();
@@ -272,7 +274,9 @@ fn probe_rpc(
         }
         Err(e) => {
             let lower = e.to_ascii_lowercase();
-            verdict.members = if leaves::is_incomplete(&e) {
+            verdict.members = if leaves::is_wrong_chain(&e) {
+                "wrong_chain".into()
+            } else if leaves::is_incomplete(&e) {
                 "partial".into()
             } else if lower.contains("429") || lower.contains("too many") {
                 "rate_limited".into()
@@ -357,6 +361,15 @@ fn rpc_check(v: &RpcVerdict, audience: RpcAudience) -> Check {
             format!("{head}{ms} ms, rate-limited while replaying the member log"),
             "the endpoint answered 429 Too Many Requests",
             "wait a minute, or put another rpcUrls entry first",
+        ),
+        "wrong_chain" => Check::fail(
+            name,
+            format!(
+                "{head}{ms} ms, {}",
+                v.error.as_deref().unwrap_or("wrong chain")
+            ),
+            "this endpoint serves another chain than the one the network record names; the same set address there holds other members or none, so nothing is read from it",
+            "the client skips it and tries the next rpcUrls entry; point SHADENET_RPC_URL at an endpoint for the record's chain, or select the record of the chain you mean with --network",
         ),
         _ => Check::fail(
             name,
@@ -608,12 +621,13 @@ pub fn check_identity_elsewhere(
         let mut found = None;
         let mut last_error = None;
         for url in &profile.rpc_urls {
-            match leaves::fetch_members(
+            match leaves::fetch_members_on_chain(
                 url,
                 &profile.contract,
                 profile.deploy_block,
                 "latest",
                 rln_identifier,
+                Some(profile.chain_id),
             ) {
                 Ok(set) => {
                     found = Some(set.document.members.iter().any(|m| m == leaf));
@@ -1041,6 +1055,7 @@ mod tests {
         let url = fake_rpc(
             vec![
                 ("eth_blockNumber", json!("0x64")),
+                ("eth_chainId", json!("0xaa36a7")),
                 ("eth_getBlockByNumber", json!({"number":"0x64"})),
                 ("eth_getTransactionReceipt", Value::Null),
                 ("eth_call", json!(word2)),
@@ -1079,10 +1094,15 @@ mod tests {
     }
 
     fn null_receipt_rpc() -> String {
+        null_receipt_rpc_on("0xaa36a7")
+    }
+
+    fn null_receipt_rpc_on(chain: &str) -> String {
         let word0 = format!("0x{:064x}", 0);
         fake_rpc(
             vec![
                 ("eth_blockNumber", json!("0x64")),
+                ("eth_chainId", json!(chain)),
                 ("eth_getBlockByNumber", json!({"number":"0x64"})),
                 ("eth_getTransactionReceipt", Value::Null),
                 ("eth_call", json!(word0)),
@@ -1090,6 +1110,45 @@ mod tests {
             ],
             200,
         )
+    }
+
+    #[test]
+    fn an_endpoint_on_another_chain_is_named_and_not_counted() {
+        // #478 MN1: a mainnet endpoint offered for the Sepolia record answers every call, and
+        // its (empty) member log would read as complete. The verdict is the chain, not the log.
+        let wrong = null_receipt_rpc_on("0x1");
+        let (checks, verdicts) =
+            check_rpcs(&profile_for(&wrong), Some(TX), None, 1, RpcAudience::Client);
+        assert_eq!(verdicts[0].members, "wrong_chain", "{verdicts:?}");
+        assert!(verdicts[0].root.is_none());
+        assert_eq!(checks[0].level, Level::Fail);
+        assert!(
+            checks[0]
+                .detail
+                .contains("reports chain id 1, the member set is on chain id 11155111"),
+            "{}",
+            checks[0].detail
+        );
+        assert!(checks[0].fix.as_deref().unwrap().contains("--network"));
+        assert_eq!(checks.last().unwrap().name, "member set");
+        assert_eq!(checks.last().unwrap().level, Level::Fail);
+
+        // Next to an endpoint on the record's chain it is a warning for a client, and the
+        // member set is the good endpoint's alone.
+        let right = null_receipt_rpc();
+        let mut profile = profile_for(&wrong);
+        profile.rpc_urls.push(right);
+        let (checks, verdicts) = check_rpcs(&profile, Some(TX), None, 1, RpcAudience::Client);
+        assert_eq!(verdicts[0].members, "wrong_chain");
+        assert_eq!(verdicts[1].members, "complete");
+        assert_eq!(checks[0].level, Level::Warn);
+        let member_set = checks.last().unwrap();
+        assert_eq!(member_set.level, Level::Ok);
+        assert!(
+            member_set.detail.contains("agreed by 1 endpoint"),
+            "{}",
+            member_set.detail
+        );
     }
 
     #[test]

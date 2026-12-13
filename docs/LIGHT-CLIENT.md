@@ -4,6 +4,9 @@
 > `SHADE_TREE_LIGHT_MODE=proof|storageat`, `SHADE_TREE_HELIOS_RPC_URL`, `SHADE_TREE_HELIOS_CHAIN_ID`, with the
 > EIP-1186 verifier in `src/mpt.rs` and the provider in `src/light.rs`, pinned to a real Sepolia proof in
 > `testdata/light-root-proof.json`. The file-level references below describe the JavaScript original.
+> One difference: run from a deployment record, the Rust node holds Helios to the chain the record
+> names (and to `SHADE_TREE_HELIOS_CHAIN_ID` when that is set too). It compares Helios with the
+> upstream RPC's own `eth_chainId` only when no record names a chain.
 
 **Status: built (option A, sidecar), opt-in.** `LightClientRootProvider`
 (`packages/node/lib/root-provider.mjs`, `SHADE_TREE_ROOT_PROVIDER=light`) verifies the contract's `currentRoot`
@@ -77,6 +80,10 @@ each URL/checkpoint flag also reads an env var of the same name (`EXECUTION_RPC`
   for the light provider must be an RPC that serves proofs at finalized (own node, or an
   archive-capable provider such as Alchemy/Infura). This is an availability limit of the RPC,
   not a trust issue; the last-known-good root keeps gating meanwhile.
+  That was Sepolia on 2026-08-17. It differs per chain and per day: on mainnet on 2026-12-11
+  Tenderly (directly) and 1RPC did serve a proof at finalized, and publicnode served it on 5 of 6
+  tries through Tor and on none of 2 directly (`docs/OPERATOR.md`, "Public mainnet endpoints,
+  measured 2026-12-11"). Measure the endpoint you mean to use: `scripts/rpc-endpoint-probe.mjs`.
 - **Helios' own head lags** (`latest` errors `out of sync: N seconds behind` while it catches
   up; "inconsistent block history detected" warnings on the public consensus endpoint). Read
   at **finalized** (`SHADE_TREE_CONFIRMATIONS=0`, the default); a `head-N` hex tag is served only

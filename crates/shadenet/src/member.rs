@@ -122,6 +122,25 @@ pub fn is_loopback_rpc(value: &str) -> bool {
     })
 }
 
+/// The chain id a local Anvil or Hardhat node reports unless it is told otherwise.
+pub const DEV_CHAIN_ID: u64 = 31_337;
+
+/// The chain id the RPC reports.
+pub fn chain_id<R: Rpc>(rpc: &mut R) -> Result<u64, String> {
+    quantity(rpc.call("eth_chainId", json!([]))?, "eth_chainId")?
+        .as_u64()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| "eth_chainId returned an unsupported value".to_string())
+}
+
+/// True when `rpc_url` is a local development chain: a loopback endpoint that reports
+/// [`DEV_CHAIN_ID`]. The host alone does not say so. A node of one's own for mainnet or Sepolia
+/// listens on 127.0.0.1 too, and there the public Anvil key and an unchecked chain are a way to
+/// lose a bond. A remote endpoint is never asked.
+pub fn is_dev_chain<R: Rpc>(rpc_url: &str, rpc: &mut R) -> Result<bool, String> {
+    Ok(is_loopback_rpc(rpc_url) && chain_id(rpc)? == DEV_CHAIN_ID)
+}
+
 /// Parse an unsigned integer given in decimal or `0x` hex.
 pub fn parse_uint(value: &str, label: &str) -> Result<U256, String> {
     let value = value.trim();
@@ -205,10 +224,7 @@ pub struct Mined {
 
 /// Verify the chain id and that the set has code.
 pub fn check_chain<R: Rpc>(rpc: &mut R, set: &StakingSet) -> Result<u64, String> {
-    let chain_id = quantity(rpc.call("eth_chainId", json!([]))?, "eth_chainId")?
-        .as_u64()
-        .filter(|id| *id > 0)
-        .ok_or("eth_chainId returned an unsupported value")?;
+    let chain_id = chain_id(rpc)?;
     if let Some(expected) = set
         .expected_chain_id
         .filter(|expected| *expected != chain_id)
@@ -795,10 +811,7 @@ pub fn register<R: Rpc>(
     options: SendOptions,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<RegisterOutcome, String> {
-    let chain_id = quantity(rpc.call("eth_chainId", json!([]))?, "eth_chainId")?
-        .as_u64()
-        .filter(|id| *id > 0)
-        .ok_or("eth_chainId returned an unsupported value")?;
+    let chain_id = chain_id(rpc)?;
     if let Some(expected) = set
         .expected_chain_id
         .filter(|expected| *expected != chain_id)
@@ -1461,6 +1474,33 @@ mod tests {
         assert_eq!(parse_uint("0x10", "x").unwrap(), U256::from(16));
         assert_eq!(parse_uint("0x0", "x").unwrap(), U256::zero());
         assert!(parse_uint("-1", "x").is_err());
+    }
+
+    #[test]
+    fn a_development_chain_is_loopback_and_reports_31337() {
+        let loopback = "http://127.0.0.1:8545";
+        // An Anvil of one's own.
+        let mut anvil = MockRpc::new("0x7a69");
+        assert!(is_dev_chain(loopback, &mut anvil).unwrap());
+        assert!(is_dev_chain("http://localhost:8545", &mut MockRpc::new("0x7a69")).unwrap());
+        // A node of one's own for mainnet or Sepolia is on loopback too, and is no dev chain.
+        for chain in ["0x1", "0xaa36a7", "0x4268"] {
+            let mut own_node = MockRpc::new(chain);
+            assert!(!is_dev_chain(loopback, &mut own_node).unwrap(), "{chain}");
+            assert_eq!(own_node.calls.lock().unwrap().len(), 1);
+        }
+        // A remote endpoint that claims 31337 is not asked at all.
+        let mut remote = MockRpc::new("0x7a69");
+        assert!(!is_dev_chain("https://rpc.example", &mut remote).unwrap());
+        assert!(remote.calls.lock().unwrap().is_empty());
+        // An answer that is not a positive chain id is an error, never a development chain.
+        for bad in ["0x0", "0x", "31337x", "0x10000000000000000"] {
+            assert!(
+                is_dev_chain(loopback, &mut MockRpc::new(bad)).is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(chain_id(&mut MockRpc::new("0xaa36a7")).unwrap(), 11_155_111);
     }
 
     #[test]

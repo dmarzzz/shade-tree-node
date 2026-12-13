@@ -28,17 +28,17 @@ let failures = 0;
 const ok = (cond, msg) => { if (cond) console.log(`  ok   ${msg}`); else { console.log(`  FAIL ${msg}`); failures++; } };
 
 console.log("real SKIP output of the tool-gated suites:");
-// Verbatim stdout of `node test/onchain-tiers.selftest.mjs` with no anvil/forge on PATH.
-const onchainNoFoundry = [
-  "on-chain tiers + on-chain root, end to end on anvil (T-FEAT-8b / T-DEV-9c):",
-  "  SKIP anvil/forge not on PATH",
-  "",
-  "PASS: onchain-tiers selftest (0 failures)",
-].join("\n");
-{
-  const c = classifySuite({ status: 0, stdout: onchainNoFoundry });
-  ok(c.outcome === "SKIP", "onchain-tiers without foundry -> SKIP, not PASS");
-  ok(c.reasons.length === 1 && c.reasons[0] === "anvil/forge not on PATH", `reason kept: ${JSON.stringify(c.reasons)}`);
+for (const name of ["onchain-tiers", "paid-access"]) {
+  for (const strict of ["0", "1"]) {
+    const r = spawnSync(process.execPath, [join(ROOT, "test", `${name}.selftest.mjs`)], {
+      env: { ...process.env, PATH: "", SHADENET_REQUIRE_FOUNDRY: strict }, encoding: "utf8",
+    });
+    const c = classifySuite(r);
+    ok(strict === "1"
+      ? r.status === 1 && c.outcome === "FAIL" && (r.stdout + r.stderr).includes("anvil/forge not on PATH")
+      : r.status === 0 && c.outcome === "SKIP" && c.reasons[0] === "anvil/forge not on PATH" && !/^PASS:/m.test(r.stdout),
+    `${name} without Foundry, strict=${strict}: ${c.outcome}`);
+  }
 }
 ok(classifySuite({ status: 0, stdout: "SKIP: terraform validation selftest (tofu/terraform unavailable)\n" }).reasons[0]
   === "terraform validation selftest (tofu/terraform unavailable)", "`SKIP: reason` form (terraform validation) -> reason after the colon");
@@ -49,8 +49,6 @@ ok(classifySuite({ status: 0, stdout: "\tSKIP\n" }).outcome === "SKIP" && reason
 
 console.log("\ndrift guard: every suite in the repo that prints SKIP still matches:");
 for (const rel of [
-  "test/onchain-tiers.selftest.mjs",
-  "test/paid-access.selftest.mjs",
   "packages/node/payments/registrar.selftest.mjs",
   "packages/node/bootnode/deploy/terraform/validation.selftest.mjs",
   "group/exit-gateway.selftest.mjs",

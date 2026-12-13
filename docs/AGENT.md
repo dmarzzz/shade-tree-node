@@ -103,6 +103,16 @@ unbonding period shown by `shadenet member-status`, then
 `shadenet withdraw-member --identity … --recipient 0xFRESH --key-file gas.key`.
 Both proofs are built locally; the gas wallet can be unrelated to the funder.
 
+Each of these commands asks the RPC for its chain id first and refuses unless it is the network
+record's, also when `--contract` or `--rpc-url` names a set or an endpoint of your own: the same
+address can exist on two chains. `SHADENET_CHAIN_ID=<id>` names another chain. The one exception
+is a local development chain, a loopback RPC that reports chain id 31337: a `--contract` of your
+own needs no chain id there, and only there the public Anvil key pays when no key is given. A
+loopback RPC on any other chain (a node of your own for Sepolia or mainnet) gets the funding
+wallet like a remote one. The client's member-set read asks the same question of each RPC it
+tries and skips one that answers for another chain; `shadenet doctor --rpc` reports it as
+`wrong_chain`.
+
 For an invited or custom canopy, ask its operator for the tier, the member set
 or contract, and (only if not bundled) the network record, then pass
 `--network path/to/deployment.json` or `--members members.json`.
