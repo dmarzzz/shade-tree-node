@@ -26,7 +26,7 @@ pub(crate) const MAX_WEIGHT: u64 = 1000;
 /// announces cannot push `/directory` past every client's response cap.
 const MAX_LISTED_ANNOUNCE_BYTES: usize = 4096;
 /// Seconds a live announce's `ts` may lead or lag the Elder's clock.
-const LIVE_SKEW: u64 = 120;
+pub(crate) const LIVE_SKEW: u64 = 120;
 const STORE_VERSION: u64 = 1;
 
 /// One live node.

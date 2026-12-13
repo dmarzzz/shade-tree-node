@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { delimiter, dirname, join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import { validateConfig, formatErrors } from "../lib/config.mjs";
-import { applyClientNetworkEnv, applyNetworkEnv, DEFAULT_CLIENT_NETWORK } from "../lib/network-record.mjs";
+import { applyClientNetworkEnv, applyNetworkEnv, isNetworkName, networkDir, DEFAULT_CLIENT_NETWORK } from "../lib/network-record.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "../../..");
@@ -483,6 +483,7 @@ async function main() {
     }
   }
 
+  const recordRpc = env.SHADE_TREE_RPC_URL;
   // These readers resolve their own RPC list. Do not turn a record default into an explicit
   // override, nor let launcher validation reject a shadowed environment value.
   if (keepRpc) {
@@ -501,6 +502,26 @@ async function main() {
       console.error(formatErrors(result));
       console.error(`\nfix the above, or pass --no-validate (or set SHADE_TREE_SKIP_VALIDATE=1) to bypass.`);
       process.exit(1);
+    }
+  }
+
+  // The native Elder bundles only `sepolia` and resolves anything else as a path, so a bare record
+  // name (`--network sepolia-staging`) would take its registry from the record here and then fail
+  // there with `invalid stake network record`. Hand it the record's deployment.json instead: it
+  // reads the chain ID and RPC list from the same file, and an explicit list still wins. A record
+  // without deployment.json keeps the list and chain ID filled above and passes no name.
+  if (entry.bin === "shadenet-elder" && isNetworkName(env.SHADE_TREE_NETWORK)) {
+    const name = env.SHADE_TREE_NETWORK;
+    const path = join(networkDir(name), "deployment.json");
+    if (existsSync(path)) {
+      if (env.SHADENET_NETWORK === name) env.SHADENET_NETWORK = path;
+      env.SHADE_TREE_NETWORK = path;
+    } else {
+      delete env.SHADE_TREE_NETWORK;
+      if (env.SHADENET_NETWORK === name) delete env.SHADENET_NETWORK;
+      if (!rpcArgs.length && env.SHADE_TREE_RPC_URL === undefined && env.SHADENET_RPC_URL === undefined && recordRpc !== undefined) {
+        env.SHADE_TREE_RPC_URL = recordRpc;
+      }
     }
   }
 

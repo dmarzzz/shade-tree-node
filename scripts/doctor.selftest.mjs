@@ -181,6 +181,18 @@ try {
       assert.equal(child.status, 0, child.stderr);
       assert.deepEqual(JSON.parse(child.stdout), ["run", ...values.map(u => `--rpc-url=${u}`)]);
     }
+    // A record the native Elder does not bundle (only `sepolia` is): the Elder gets the record's
+    // deployment.json path, which `Network::resolve` reads, plus the record's chain ID. The RPC list
+    // is left for the Elder to take from that record, so it is not an explicit override.
+    writeFileSync(join(fixture, "shadenet-elder"), `#!${process.execPath}\nconsole.log(JSON.stringify(["SHADE_TREE_NETWORK","SHADENET_NETWORK","SHADE_TREE_RPC_URL","SHADE_TREE_CHAIN_ID"].map(k => process.env[k] ?? null)));`);
+    const staging = join(HERE, "../network/sepolia-staging/deployment.json");
+    for (const [cmd, env] of [["elder", {}], ["bootnode", {}], ["elder", { SHADENET_NETWORK: "sepolia-staging" }]]) {
+      const child = spawnSync(process.execPath, [launcher, cmd, "--network", "sepolia-staging"], {
+        encoding: "utf8", env: { PATH: fixture, ...env },
+      });
+      assert.equal(child.status, 0, child.stderr);
+      assert.deepEqual(JSON.parse(child.stdout), [staging, env.SHADENET_NETWORK ? staging : null, null, "11155111"]);
+    }
   } finally { rmSync(fixture, { recursive:true, force:true }); }
   const quiet = await doctor([], base);
   assert.ok(quiet.out.includes("  ok   rpc: none configured, nothing to test"), quiet.out);

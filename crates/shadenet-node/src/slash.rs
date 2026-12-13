@@ -560,10 +560,17 @@ fn has_code(answer: &Value) -> bool {
 }
 
 /// An RPC error with any echoed calldata removed: provider messages may quote the transaction,
-/// which carries the reconstructed secret.
+/// which carries the reconstructed secret. The shared client already replaces hex runs longer
+/// than one word (`rpc.rs` `provider_message`); this is the last check before the text is
+/// logged, and it keeps a refusal's reason (funds, nonce, gas) and the sender address readable.
 fn bounded(error: &rpc::Error) -> String {
     let text = error.to_string();
-    if text.contains("0x") && text.len() > 120 {
+    let longest = text
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
+    if longest > 64 {
         return format!(
             "{}... [provider message truncated]",
             &text[..text.char_indices().nth(80).map_or(text.len(), |(i, _)| i)]
@@ -745,6 +752,63 @@ mod tests {
         assert!(
             at("eth_sendRawTransaction").is_some_and(|sent| sent > code),
             "{asked:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_broadcast_reports_the_provider_reason() {
+        let refusal = format!(
+            "insufficient funds for gas * price + value: address 0x{} have 0 want 1000000",
+            "ab".repeat(20)
+        );
+        for (message, kept) in [
+            (refusal.clone(), refusal.clone()),
+            (
+                "nonce too low: next nonce 7, tx nonce 3".to_string(),
+                "nonce too low: next nonce 7, tx nonce 3".to_string(),
+            ),
+        ] {
+            let answer = stub_chain(Arc::new(AtomicU64::new(1)), "0x6080");
+            let (url, _) = stub_rpc(move |method, params| {
+                if method == "eth_sendRawTransaction" {
+                    json!({"error":{"code":-32000,"message":message.clone()}})
+                } else {
+                    answer(method, params)
+                }
+            })
+            .await;
+            let slasher = armed(client(url, Some(1))).await.unwrap();
+            let (secret, tier) = over_spend();
+            let error = slasher.slash(secret, tier).await.unwrap_err();
+            assert!(
+                error.ends_with(&format!("eth_sendRawTransaction: {kept}")),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_echoes_the_transaction_never_carries_it() {
+        let answer = stub_chain(Arc::new(AtomicU64::new(1)), "0x6080");
+        let (url, _) = stub_rpc(move |method, params| {
+            if method == "eth_sendRawTransaction" {
+                let raw = params[0].as_str().unwrap_or_default();
+                json!({"error":{"code":-32000,"message":format!("rlp: invalid transaction {raw}")}})
+            } else {
+                answer(method, params)
+            }
+        })
+        .await;
+        let slasher = armed(client(url, Some(1))).await.unwrap();
+        let (secret, tier) = over_spend();
+        let error = slasher.slash(secret, tier).await.unwrap_err();
+        assert!(error.contains("rlp: invalid transaction 0x["), "{error}");
+        assert!(error.contains("hex digits]"), "{error}");
+        assert!(
+            error
+                .split(|c: char| !c.is_ascii_hexdigit())
+                .all(|run| run.len() <= 64),
+            "{error}"
         );
     }
 

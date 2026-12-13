@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::advert;
 use crate::error::Error;
+use crate::stake::{MAX_CONFIRMATIONS, MAX_STAKE_BLOCK_AGE_SECS};
 
 const DEFAULT_PORT: u16 = 8877;
 const DEFAULT_TTL_SECS: u64 = 900;
@@ -440,12 +441,16 @@ impl Config {
                         stake_rpcs(rpc_urls, network.as_ref()),
                         (vec![DEFAULT_RPC_URL.into()], "the default".into()),
                     );
+                    let confirmations = take(&mut errors, number("CONFIRMATIONS", 0_u64), 0);
+                    if confirmations > MAX_CONFIRMATIONS {
+                        errors.push(format!("SHADE_TREE_CONFIRMATIONS={confirmations} exceeds the Elder maximum of {MAX_CONFIRMATIONS} for the {MAX_STAKE_BLOCK_AGE_SECS}s header age limit"));
+                    }
                     StakeSource::Onchain {
                         registry: registry.to_ascii_lowercase(),
                         rpc_urls,
                         rpc_source,
                         chain_id,
-                        confirmations: take(&mut errors, number("CONFIRMATIONS", 0_u64), 0),
+                        confirmations,
                         cache: Duration::from_millis(take(
                             &mut errors,
                             number("STAKE_CACHE_MS", DEFAULT_STAKE_CACHE_MS),
@@ -700,6 +705,9 @@ impl Config {
         ];
         if let Some(pay) = &self.pay {
             rows.push(("registrar advert", pay.to_string()));
+        }
+        if let StakeSource::Onchain { confirmations, .. } = &self.stake {
+            rows.push(("confirmations", format!("{confirmations} (maximum {MAX_CONFIRMATIONS}, header age <= {MAX_STAKE_BLOCK_AGE_SECS}s)")));
         }
         rows
     }

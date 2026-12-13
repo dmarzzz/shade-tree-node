@@ -16,6 +16,7 @@ use shadenet_proto::{
 
 struct Elder {
     child: Child,
+    logs: std::sync::mpsc::Receiver<String>,
     port: u16,
     dir: PathBuf,
 }
@@ -61,8 +62,30 @@ impl Elder {
                     .expect("port");
             }
         };
-        std::thread::spawn(move || for _ in lines {});
-        Self { child, port, dir }
+        let (tx, logs) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in lines.map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        Self {
+            child,
+            port,
+            dir,
+            logs,
+        }
+    }
+
+    /// Wait for a log line containing `text`; every line read on the way must not carry a
+    /// URL secret.
+    fn expect_log(&self, text: &str) -> String {
+        while let Ok(line) = self.logs.recv_timeout(Duration::from_secs(5)) {
+            assert!(!line.contains("SENTINEL"), "{line}");
+            if line.contains(text) {
+                return line;
+            }
+        }
+        panic!("missing log: {text}");
     }
 
     fn connect(&self) -> TcpStream {
@@ -764,6 +787,12 @@ fn staked_rpc(mode: &'static str) -> (String, std::sync::Arc<std::sync::atomic::
                 {
                     serde_json::json!({"number":"0x40", "timestamp": format!("0x{:x}", if mode == "stale" {1} else {shadenet_service::clock::now_secs()})})
                 }
+                // the head itself is fresh: only the confirmation depth makes "stale" too old
+                Some("eth_getBlockByNumber")
+                    if request["params"] == serde_json::json!(["0x42", false]) =>
+                {
+                    serde_json::json!({"number":"0x42", "timestamp": format!("0x{:x}", shadenet_service::clock::now_secs())})
+                }
                 Some("eth_call")
                     if request["params"][0]["to"] == REGISTRY
                         && request["params"][1] == "0x40"
@@ -783,8 +812,11 @@ fn staked_rpc(mode: &'static str) -> (String, std::sync::Arc<std::sync::atomic::
                 }
                 _ => Value::Null,
             };
-            let reply =
-                serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result}).to_string();
+            let reply = if mode == "provider-error" {
+                serde_json::json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32000,"message":"SENTINEL_PROVIDER"}})
+            } else {
+                serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result})
+            }.to_string();
             let _ = stream.write_all(
                 format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
@@ -824,7 +856,7 @@ fn the_stake_check_fails_over_from_a_dead_rpc_to_the_next_in_the_list() {
 
     let (healthy, hits) = staked_rpc("ok");
     let (down, attempts) = staked_rpc("down");
-    let list = format!("{down}, {healthy}");
+    let list = format!("{down}, {healthy}/SENTINEL_PATH?q=SENTINEL_QUERY");
     let elder = Elder::spawn(&[
         ("SHADE_TREE_BOOTNODE_ADMISSION", "stake"),
         ("SHADE_TREE_GATEWAY_REGISTRY", REGISTRY),
@@ -850,10 +882,12 @@ fn the_stake_check_fails_over_from_a_dead_rpc_to_the_next_in_the_list() {
         4,
         "the healthy endpoint answered the full stake read"
     );
+    elder.expect_log(&format!("stake RPC now answered by endpoint 1 ({healthy})"));
     assert!(attempts.load(std::sync::atomic::Ordering::Relaxed) > 0);
     for mode in [
         "wrong",
         "stale",
+        "provider-error",
         "0x",
         "invalid",
         "0x0000000000000000000000000000000000000000000000000000000000000002",
@@ -874,6 +908,13 @@ fn the_stake_check_fails_over_from_a_dead_rpc_to_the_next_in_the_list() {
         for _ in 0..2 {
             let before = hits.load(std::sync::atomic::Ordering::Relaxed);
             let rejected = elder.post("/announce", &staked);
+            if mode == "stale" {
+                let line = elder.expect_log("the block at confirmation depth 2 is");
+                assert!(
+                    line.contains("over the 300s limit, while the head is fresh"),
+                    "{line}"
+                );
+            }
             assert!(!String::from_utf8_lossy(&rejected.body).contains("SENTINEL"));
             assert!(String::from_utf8_lossy(&rejected.body)
                 .contains("stake-check-failed:provider-unavailable"));
@@ -914,6 +955,16 @@ fn the_rpc_list_comes_from_the_flag_the_environment_or_the_record() {
             .unwrap_or_default()
             .to_string()
     };
+
+    let (code, out, err) = run(&["check"], &[("SHADE_TREE_CONFIRMATIONS", "24")]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("24 (maximum 24, header age <= 300s)"), "{out}");
+    let (code, out, err) = run(&["check"], &[("SHADENET_CONFIRMATIONS", "25")]);
+    assert_ne!(code, Some(0), "{out}{err}");
+    assert!(
+        err.contains("CONFIRMATIONS=25") && err.contains("300s"),
+        "{err}"
+    );
 
     // the environment, under either prefix: a comma list, API-key paths never printed
     for name in ["SHADE_TREE_RPC_URL", "SHADENET_RPC_URL"] {
@@ -976,6 +1027,22 @@ fn the_rpc_list_comes_from_the_flag_the_environment_or_the_record() {
         ),
         "{out}"
     );
+    // a committed record the binary does not bundle, as the launcher hands it over for
+    // `shade-tree-node elder --network sepolia-staging`: the path resolves
+    let staging = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../network/sepolia-staging/deployment.json"
+    );
+    let (code, out, err) = run(&["check"], &[("SHADE_TREE_NETWORK", staging)]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(
+        stake_row(&out).ends_with("(2 endpoints from record sepolia-staging)"),
+        "{out}"
+    );
+    // the bare name is not bundled, and fails loudly instead of reading another network
+    let (code, out, err) = run(&["check"], &[("SHADE_TREE_NETWORK", "sepolia-staging")]);
+    assert_ne!(code, Some(0), "{out}{err}");
+    assert!(err.contains("invalid stake network record"), "{err}");
     // an explicit list still wins over the record
     let (_, out, _) = run(
         &["check"],

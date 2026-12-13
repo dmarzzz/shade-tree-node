@@ -56,9 +56,9 @@ Files:
 | `shade_tree_registrar_quotes_total` | counter | `route` (quote\|pay) | `packages/node/payments/registrar.mjs` |
 | `shade_tree_registrar_txs_total` | counter | `kind` (settle\|insert), `result` (ok\|failed) | `packages/node/payments/registrar.mjs` |
 | `shade_tree_registrar_orders` / `shade_tree_registrar_inflight` | gauge | none | `packages/node/payments/registrar.mjs` |
-| `shade_tree_rpc_failovers_total` | counter | `endpoint` (list index that failed; never the URL) | `packages/node/lib/rpc-safety.mjs` (any role with `SHADE_TREE_RPC_URL`) |
+| `shade_tree_rpc_failovers_total` | counter | `endpoint` (list index that failed; never the URL) | `packages/node/lib/rpc-safety.mjs` (any role with `SHADE_TREE_RPC_URL`), `crates/shadenet-service/src/rpc.rs`, and `crates/shadenet-elder/src/stake.rs`: each stake read the Elder drops on that endpoint, for any reason (a failed call, another chain, stale or future header, unusable answer) |
 | `shade_tree_rpc_throttle_retries_total` | counter | `status` (`429` or `503`) | `packages/node/lib/rpc-safety.mjs`: requests resent after the endpoint rate-limited them (`SHADE_TREE_RPC_RETRIES`) |
-| `shade_tree_rpc_wrong_chain_endpoints_total` | counter | `endpoint` (list index that was refused; never the URL) | `crates/shadenet-service/src/rpc/chain.rs` (the Rust node run from a record): RPC endpoints refused for reporting another chain than the record's. Each refused endpoint counts once and stays refused until restart, so any value above 0 is a wrong URL in the RPC list |
+| `shade_tree_rpc_wrong_chain_endpoints_total` | counter | `endpoint` (list index that was refused; never the URL) | `crates/shadenet-service/src/rpc/chain.rs` (the Rust node run from a record): RPC endpoints refused for reporting another chain than the record's. Each refused endpoint counts once and stays refused until restart, so any value above 0 is a wrong URL in the RPC list. `crates/shadenet-elder/src/stake.rs`: the Elder's stake list, counted when an endpoint starts reporting another chain than `SHADENET_CHAIN_ID` |
 | `shade_tree_build_info` | gauge | `role`, `version`, `commit` (running checkout, or `unknown`) | every long-running role |
 | `shade_tree_process_start_time_seconds` | gauge | none | every long-running role |
 | `shade_tree_process_uptime_seconds` | gauge | none | every long-running role |
