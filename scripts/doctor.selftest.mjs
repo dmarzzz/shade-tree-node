@@ -312,6 +312,92 @@ try {
       assert.equal(child.status, 0, child.stderr);
       assert.deepEqual(JSON.parse(child.stdout), want);
     }
+    // A blank spelling beside a set one is dropped before the config check. That check reads only
+    // the SHADE_TREE_ spelling, so a blank legacy value beside a valid current one would stop the
+    // launcher although the Elder is never handed the blank. The config check is on throughout.
+    const PAIR_KEYS = ["SHADE_TREE_NETWORK", "SHADENET_NETWORK", "SHADE_TREE_GATEWAY_REGISTRY", "SHADENET_GATEWAY_REGISTRY", "SHADE_TREE_CONFIRMATIONS", "SHADENET_CONFIRMATIONS", "SHADE_TREE_CHAIN_ID"];
+    writeFileSync(join(fixture, "shadenet-elder"), `#!${process.execPath}\nconsole.log(JSON.stringify(Object.fromEntries(${JSON.stringify(PAIR_KEYS)}.map(k => [k, process.env[k] ?? null]))));`);
+    const at = (cwd, cmd, argv, env) => spawnSync(process.execPath, [launcher, cmd, ...argv], { encoding: "utf8", cwd, env: { PATH: fixture, ...env } });
+    const handed = (cwd, cmd, argv, env) => {
+      const child = at(cwd, cmd, argv, env);
+      assert.equal(child.status, 0, `${cmd} ${argv} ${JSON.stringify(env)}: ${child.stderr}`);
+      return JSON.parse(child.stdout);
+    };
+    const stopped = (cwd, cmd, argv, env, want) => {
+      const child = at(cwd, cmd, argv, env);
+      assert.equal(child.status, 1, `${cmd} ${argv} ${JSON.stringify(env)}: ${child.stdout}${child.stderr}`);
+      assert.equal(child.stdout, "", "no child started");
+      assert.match(child.stderr, want, `${cmd} ${argv} ${JSON.stringify(env)}`);
+    };
+    const noPair = Object.fromEntries(PAIR_KEYS.map((k) => [k, null]));
+    const otherRegistry = "0x" + "12".repeat(20);
+    for (const cmd of ["elder", "bootnode"]) {
+      for (const blank of [" ", "\u0085", "\u2003\u0085"]) {
+        const tag = `${cmd} blank=${JSON.stringify(blank)}`;
+        assert.deepEqual(handed(fixture, cmd, [], { SHADENET_NETWORK: committed, SHADENET_CONFIRMATIONS: "2", SHADE_TREE_CONFIRMATIONS: blank }),
+          { ...noPair, SHADENET_NETWORK: committed, SHADENET_CONFIRMATIONS: "2" }, tag);
+        assert.deepEqual(handed(fixture, cmd, ["--network", committed], { SHADENET_GATEWAY_REGISTRY: explicitRegistry, SHADE_TREE_GATEWAY_REGISTRY: blank }),
+          { ...noPair, SHADE_TREE_NETWORK: committed, SHADENET_GATEWAY_REGISTRY: explicitRegistry }, tag);
+        assert.deepEqual(handed(fixture, cmd, [], { SHADENET_NETWORK: committed, SHADENET_CONFIRMATIONS: "2", SHADE_TREE_CONFIRMATIONS: blank, SHADENET_GATEWAY_REGISTRY: explicitRegistry, SHADE_TREE_GATEWAY_REGISTRY: blank }),
+          { ...noPair, SHADENET_NETWORK: committed, SHADENET_CONFIRMATIONS: "2", SHADENET_GATEWAY_REGISTRY: explicitRegistry }, tag);
+        // The other way round, the set legacy spelling stays and the blank current one goes.
+        assert.deepEqual(handed(fixture, cmd, ["--network", committed], { SHADE_TREE_CONFIRMATIONS: "2", SHADENET_CONFIRMATIONS: blank, SHADE_TREE_GATEWAY_REGISTRY: explicitRegistry, SHADENET_GATEWAY_REGISTRY: blank }),
+          { ...noPair, SHADE_TREE_NETWORK: committed, SHADE_TREE_CONFIRMATIONS: "2", SHADE_TREE_GATEWAY_REGISTRY: explicitRegistry }, tag);
+        // With a named record too: the confirmation depth is no record default, so only the
+        // sweep keeps the blank legacy spelling from the config check.
+        assert.deepEqual(handed(fixture, cmd, ["--network", "sepolia-staging"], { SHADENET_CONFIRMATIONS: "2", SHADE_TREE_CONFIRMATIONS: blank }),
+          { ...noPair, SHADE_TREE_NETWORK: staging, SHADE_TREE_GATEWAY_REGISTRY: stagingRecord.elder.gatewayRegistry, SHADENET_CONFIRMATIONS: "2", SHADE_TREE_CHAIN_ID: "11155111" }, tag);
+      }
+      // Two different non-blank values are not the launcher's to settle: both reach the Elder,
+      // which refuses them. A non-blank legacy value the config check rejects still stops here,
+      // and U+FEFF is not blank.
+      assert.deepEqual(handed(fixture, cmd, [], { SHADENET_NETWORK: committed, SHADENET_CONFIRMATIONS: "2", SHADE_TREE_CONFIRMATIONS: "3" }),
+        { ...noPair, SHADENET_NETWORK: committed, SHADENET_CONFIRMATIONS: "2", SHADE_TREE_CONFIRMATIONS: "3" }, cmd);
+      assert.deepEqual(handed(fixture, cmd, ["--network", committed], { SHADENET_GATEWAY_REGISTRY: explicitRegistry, SHADE_TREE_GATEWAY_REGISTRY: otherRegistry }),
+        { ...noPair, SHADE_TREE_NETWORK: committed, SHADENET_GATEWAY_REGISTRY: explicitRegistry, SHADE_TREE_GATEWAY_REGISTRY: otherRegistry }, cmd);
+      stopped(fixture, cmd, [], { SHADENET_NETWORK: committed, SHADENET_CONFIRMATIONS: "2", SHADE_TREE_CONFIRMATIONS: "x" }, /config invalid for role "bootnode":\n.*SHADE_TREE_CONFIRMATIONS/);
+      stopped(fixture, cmd, [], { SHADENET_NETWORK: committed, SHADENET_CONFIRMATIONS: "2", SHADE_TREE_CONFIRMATIONS: "\uFEFF" }, /config invalid for role "bootnode":\n.*SHADE_TREE_CONFIRMATIONS/);
+      stopped(fixture, cmd, ["--network", committed], { SHADENET_GATEWAY_REGISTRY: explicitRegistry, SHADE_TREE_GATEWAY_REGISTRY: "\uFEFF" }, /config invalid for role "bootnode":\n.*SHADE_TREE_GATEWAY_REGISTRY/);
+    }
+    // A record name with whitespace around it. The Elder trims the value and takes its bundled
+    // `sepolia` before it looks at any path, while a path check would read ./sepolia in the
+    // working directory. Here that directory holds a live record that is not the bundled one, so
+    // accepting the padded name would check one record and run on the other. It is refused under
+    // either prefix and from the flag, with the two unambiguous spellings named.
+    const collision = join(fixture, "collision");
+    mkdirSync(join(collision, "sepolia"), { recursive: true });
+    mkdirSync(join(collision, "sepolia-staging"));
+    const bundled = join(fixture, "network/sepolia/deployment.json");
+    assert.notEqual(live, readFileSync(bundled, "utf8"));
+    writeFileSync(join(collision, "sepolia/deployment.json"), live);
+    writeFileSync(join(collision, "sepolia-staging/deployment.json"), live);
+    for (const cmd of ["elder", "bootnode"]) {
+      for (const padded of [" sepolia ", "\u0085sepolia\u0085", " sepolia", "sepolia\u0085", "\tsepolia\u2003"]) {
+        const guidance = /whitespace around the record name; use sepolia for the network record or \.\/sepolia for a directory in the working directory/;
+        for (const cwd of [collision, fixture]) {
+          stopped(cwd, cmd, ["--network", padded], {}, guidance);
+          stopped(cwd, cmd, [], { SHADE_TREE_NETWORK: padded }, guidance);
+          stopped(cwd, cmd, [], { SHADENET_NETWORK: padded }, guidance);
+          stopped(cwd, cmd, [], { SHADENET_NETWORK: padded, SHADE_TREE_NETWORK: padded, SHADE_TREE_GATEWAY_REGISTRY: explicitRegistry }, guidance);
+        }
+        // The raw values are compared first, as the Elder compares them.
+        stopped(collision, cmd, ["--network", "sepolia"], { SHADENET_NETWORK: padded }, /SHADENET_NETWORK and SHADE_TREE_NETWORK are both set to different values; unset one/);
+      }
+      stopped(collision, cmd, [], { SHADENET_NETWORK: " sepolia " }, /^shade-tree \w+: SHADENET_NETWORK=" sepolia ": whitespace/);
+      stopped(collision, cmd, ["--network", "\u0085sepolia\u0085"], {}, /SHADE_TREE_NETWORK="\\u\{85\}sepolia\\u\{85\}": whitespace/);
+      stopped(collision, cmd, [], { SHADENET_NETWORK: "\u0085sepolia-staging " }, /use sepolia-staging for the network record or \.\/sepolia-staging for a directory/);
+      // U+FEFF is not whitespace to the Elder, so this is no padded name: it names no record and no file.
+      stopped(collision, cmd, ["--network", "\uFEFFsepolia"], {}, notFound);
+      // The bare name is the record, whatever the working directory holds, and an explicit
+      // ./sepolia is the directory there, also with whitespace around it (the Elder trims it).
+      assert.deepEqual(handed(collision, cmd, ["--network", "sepolia"], {}),
+        { ...noPair, SHADE_TREE_NETWORK: bundled, SHADE_TREE_GATEWAY_REGISTRY: JSON.parse(readFileSync(bundled, "utf8")).elder.gatewayRegistry, SHADE_TREE_CHAIN_ID: "11155111" }, cmd);
+      assert.deepEqual(handed(collision, cmd, [], { SHADENET_NETWORK: "sepolia" }).SHADENET_NETWORK, bundled, cmd);
+      for (const path of ["./sepolia", "./sepolia/", " ./sepolia ", "\u0085./sepolia\u0085", "./sepolia/deployment.json"]) {
+        assert.deepEqual(handed(collision, cmd, ["--network", path], {}), { ...noPair, SHADE_TREE_NETWORK: path }, `${cmd} ${JSON.stringify(path)}`);
+        assert.deepEqual(handed(collision, cmd, [], { SHADENET_NETWORK: path }), { ...noPair, SHADENET_NETWORK: path }, `${cmd} ${JSON.stringify(path)}`);
+      }
+    }
     // A record with contracts.json and no deployment.json: the launcher passes no name on, so
     // the record's registry, RPC and chain must all arrive as variables. Without the chain an
     // onchain Elder refuses to start.

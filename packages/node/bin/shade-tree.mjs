@@ -494,8 +494,19 @@ async function main() {
     }
     const spec = current ?? legacy;
     if (spec !== undefined && !isNetworkName(spec)) {
+      const source = current !== undefined ? "SHADENET_NETWORK" : "SHADE_TREE_NETWORK";
+      // The Elder trims the value and takes its bundled record for a bare name before it looks
+      // for any path, while the path check below would read a directory of that name in the
+      // working directory: `" sepolia "` could be checked against one record and run on another.
+      // The padding does not say which was meant, so a padded record name is refused.
+      const bare = spec.replace(WHITE_SPACE_ENDS, "");
+      if (bare !== spec && isNetworkName(bare)) {
+        const shown = JSON.stringify(spec).replace(/[^\x20-\x7e]/gu, (c) => `\\u{${c.codePointAt(0).toString(16)}}`);
+        console.error(`shade-tree ${cmd}: ${source}=${shown}: whitespace around the record name; use ${bare} for the network record or ./${bare} for a directory in the working directory`);
+        process.exit(1);
+      }
       try { checkDeploymentPath(spec); } catch (e) {
-        console.error(`shade-tree ${cmd}: ${current !== undefined ? "SHADENET_NETWORK" : "SHADE_TREE_NETWORK"}=${spec}: ${e.message}`);
+        console.error(`shade-tree ${cmd}: ${source}=${spec}: ${e.message}`);
         process.exit(1);
       }
     } else if (legacy === undefined && current !== undefined) env.SHADE_TREE_NETWORK = current;
@@ -544,6 +555,14 @@ async function main() {
     if (rpcArgs.length) delete env.SHADENET_RPC_URL;
   }
 
+  // The Elder compares the two spellings of a variable as raw strings before it trims them, while
+  // the launcher counts a blank value as unset. So wherever one spelling is blank beside the
+  // other, it goes: a filled value never meets a blank alias in the child, and two different
+  // non-blank values are still left for the Elder to refuse with its own message. This runs
+  // before the config check, which reads only the SHADE_TREE_ spelling and would otherwise refuse
+  // a blank one (`SHADE_TREE_CONFIRMATIONS=" "`) that the Elder never sees beside the set one.
+  if (elder) dropBlankAliases(env, unset);
+
   // Fail fast on invalid config BEFORE spawning a service: print exactly which SHADE_TREE_* var is
   // wrong and why, then exit nonzero (never start the long-running process on a known-bad env).
   if (role && !skipValidate) {
@@ -578,25 +597,27 @@ async function main() {
     }
   }
 
-  // The Elder compares the two spellings of a variable as raw strings before it trims them, while
-  // the launcher counts a blank value as unset. So wherever one spelling is blank, it goes: a filled
-  // default never meets a blank alias in the child, and two different non-blank values are still
-  // left for the Elder to refuse with its own message.
-  if (elder) {
-    for (const key of Object.keys(env)) {
-      if (!key.startsWith("SHADE_TREE_")) continue;
-      const alias = `SHADENET_${key.slice("SHADE_TREE_".length)}`;
-      if (!Object.hasOwn(env, alias)) continue;
-      if (unset(env[alias])) delete env[alias];
-      else if (unset(env[key])) delete env[key];
-    }
-  }
+  // Again after the record's RPC list was put back above: it can land beside a blank
+  // SHADENET_RPC_URL that had no partner when the first sweep ran.
+  if (elder) dropBlankAliases(env, unset);
 
   const [program, ...prefix] = entry.binary
     ? [nodeBinary(cmd, entry.bin), entry.binary]
     : [process.execPath, join(ROOT, entry.script), ...(entry.prepend || [])];
   const child = spawn(program, [...prefix, ...positionals, ...passthrough], { stdio: "inherit", env });
   forwardChild(child, `shade-tree ${cmd}`);
+}
+
+// Remove the blank spelling wherever a variable is present under both prefixes. Of two blank
+// spellings the current one goes, so at most the legacy one is left.
+function dropBlankAliases(env, blank) {
+  for (const key of Object.keys(env)) {
+    if (!key.startsWith("SHADE_TREE_")) continue;
+    const alias = `SHADENET_${key.slice("SHADE_TREE_".length)}`;
+    if (!Object.hasOwn(env, alias)) continue;
+    if (blank(env[alias])) delete env[alias];
+    else if (blank(env[key])) delete env[key];
+  }
 }
 
 // What `Network::resolve` takes besides a name: a deployment file, or a directory holding
