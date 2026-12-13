@@ -3,8 +3,10 @@
   "profile": "public-stake-v1",
   "compiler": { "solc": "0.8.24", "optimizer": true, "runs": 200 },
   "libraryAddresses": {
-    "PoseidonT2": "0xB511DF6e75870247911cbd2EFC5830928AE49152",
-    "PoseidonT3": "0x16d11F36b218eb7CfC5f087d9910AC35C8089aff"
+    "11155111": {
+      "PoseidonT2": "0xB511DF6e75870247911cbd2EFC5830928AE49152",
+      "PoseidonT3": "0x16d11F36b218eb7CfC5f087d9910AC35C8089aff"
+    }
   },
   "contracts": {
     "staking": {

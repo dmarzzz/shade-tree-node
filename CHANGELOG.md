@@ -30,6 +30,434 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
   members.json groups and custom loaders are unchanged. `docs/CLIENTS.md`
   "Group reuse across epochs".
 
+### The member lifecycle on a fork of mainnet, in CI (#478 MN1, the last exit criterion)
+
+No contract source and no deployed bytecode changes. Nothing is sent to mainnet by anything here.
+
+- `scripts/fork-lifecycle.mjs` runs stake, prove, slash, exit and withdraw on an Anvil fork of
+  Ethereum mainnet with chain id 1 kept, from a record called `mainnet-fork`, with the Rust client
+  (`shadenet --network <record>` on every call) and the Rust node. The mainnet endpoint is read
+  through a loopback gate that passes on a fixed list of read methods, pins the chain at one
+  finalized block and refuses and counts everything else. Any refused method fails the run,
+  except three exact names a fork is known to ask and that change nothing (`anvil_metadata`,
+  `anvil_nodeInfo`, `eth_getBlockAccessList`). `--work` is held to the rule of `--fork-out`. The
+  endpoint is `MAINNET_FORK_RPC_URL`, or with `SHADENET_REQUIRE_FORK=1` also the keyless public
+  endpoints `eth.drpc.org`, `eth-mainnet.public.blastapi.io` and `mainnet.gateway.tenderly.co`,
+  each of which must report chain id 1 and serve state 1024 blocks behind its finalized block.
+  With none named the run prints `SKIP`. Exit code 3 and `FORK SOURCE UNAVAILABLE` mean the
+  endpoint, exit code 1 means the deploy or a step.
+- `scripts/deploy-contracts.mjs --fork` takes `--fork-out <dir> -- <command>`: after the deploy,
+  the read-back and the smoke it writes the record a real deploy would have written into `<dir>`
+  (network `<name>-fork`, the fork's loopback URL as its only endpoint, with the audit file and
+  the fork's library addresses), runs the command while the fork is up and exits with its code.
+  The flags are a usage error with `--broadcast` or `--from-broadcast`, the directory may not lie
+  in or around `network/`, `deploy/` or the bytecode manifest, and the fork must be the loopback
+  Anvil the script started. Neither gate changed, and there is no `network/mainnet-fork/`. The
+  directory is judged as the file system resolves it, so a symbolic link into one of those places
+  is refused, and it is looked at again right before the files are written. The three files, and
+  the driver's `template.json`, are written to a temp file and renamed over their names, so a
+  symbolic link or a hard link already at one of those names is replaced and the file it pointed
+  at is not written to. SIGINT and SIGTERM stop the fork and the command, in
+  `deploy-contracts.mjs` and in the driver.
+- The command of `--fork-out` does not inherit the caller's environment. It gets `PATH`, `HOME`,
+  the temp directory, the locale, the Rust and Node toolchains' own variables, the four
+  `SHADENET_FORK_*` names, and `SHADE_TREE_RPC_URL` and `SHADENET_RPC_URL` set to the fork. An
+  endpoint, a key, a network name, a record or a contract exported in the caller's shell does not
+  reach it: the Rust client prefers `SHADE_TREE_RPC_URL` to the record's endpoint, so an
+  inherited one would have let a command sign for the chain the caller had named. `--fork-env
+  NAME` hands one more variable on and refuses a name that can carry any of those; a value given
+  on purpose goes in the command (`-- env NAME=value <command>`).
+- `crates/shadenet-rln/interop/member-lifecycle-run.sh --record <deployment.json>` is the same
+  lifecycle script the required Rust job runs on a plain Anvil, now also able to run from a
+  record: it adds a second member, a Rust node that admits a real proof and relays a payload,
+  an over-spend that the node slashes on chain (checked against the record's slash split from
+  the `SlashPayout` event and two balances), and the withdrawal after the record's unbonding
+  period. On the record's chain it also checks that the client offers a funding wallet and
+  never Anvil's published key when no key is named. The run fails if any text file under its work
+  directory names Sepolia or its chain id (11155111 or 0xaa36a7): its whole output, the node's log, the output of
+  every client call, the identities, the node's settings and the client's config, state and
+  cache. With `SHADENET_REQUIRE_NETNS=1` it runs in a network namespace with loopback only
+  (`loopback-only.sh`), where a client with no record given must fail, and a run that does not
+  end in such a namespace fails. The two proofs of the over-spend start at the beginning of an
+  epoch, which leaves them 115 of the 120 seconds the node takes that epoch for.
+- The Rust node reads `SHADE_TREE_CHAIN_ID` when it is started without a deployment record: every
+  RPC endpoint must report that chain before it serves a block, a log or a slash. Before, only a
+  node started from `SHADENET_RECORD` (which also starts Tor) was bound to a chain; a node given
+  `SHADE_TREE_GROUP_CONTRACT` and `SHADE_TREE_RPC_URL` read whichever chain the RPC served and
+  signed slashes for it. With a record the record's chain is used, as before, and a
+  `SHADE_TREE_CHAIN_ID` that names another chain is now a startup error that names both.
+  What this changes for an existing setup: `shade-tree node` with `SHADE_TREE_NETWORK` set gets
+  `SHADE_TREE_CHAIN_ID` from that record and is now bound to its chain, so a node whose
+  `SHADE_TREE_RPC_URL` or `SHADE_TREE_GROUP_CONTRACT` was overridden to another chain refuses its
+  endpoints where it used to run; set `SHADE_TREE_CHAIN_ID` to the chain you mean. The units
+  `bootstrap.sh` and the ansible role write never set the variable and are not affected. The
+  node's on-chain test names the chain of its Anvil and checks both ways: the node says it is
+  held to chain 31337, and the same node told chain 1 refuses the endpoint and stops before it
+  listens. The log lines say "the chain this node is bound to" where they said "the record's
+  chain", since the chain can now come from the variable.
+- A new workflow, `mainnet fork lifecycle`, runs it on pull requests that touch its inputs, on
+  main, daily and by hand, with the repository secret `MAINNET_FORK_RPC_URL` when there is one. It
+  is not a required check: an outage of a mainnet endpoint must not block a merge. What needs no
+  outside endpoint is in required checks: `scripts/fork-lifecycle.selftest.mjs` in the Node suite
+  and `scripts/fork-lifecycle.anvil.selftest.mjs` (the driver against a local Anvil standing in
+  for mainnet) in the Foundry job.
+- Not covered: the onion path, Elder Trees and session tickets (the client dials the node over
+  plain TCP), the node's own record reader (it starts Tor), finalized reads (an Anvil fork never
+  finalizes a new block), and any decision about mainnet: the economics are the placeholder's,
+  the Elder in the fork's record is a stand-in and the GatewayRegistry is one made on the fork.
+
+### A random wait before each tunnel's first response bytes, off by default (#520)
+
+- `SHADENET_EGRESS_JITTER_MS` / `egress_jitter_ms` (`SHADE_TREE_EGRESS_JITTER_MS`) on the Rust
+  node: when set to N, each tunnel draws one wait between 0 and N ms from OS randomness and holds
+  its first response bytes for that long. Proof tunnels and session-book tunnels both wait, on top
+  of any session shaping or bandwidth-cap delay. The draw stays one second under the tunnel idle
+  timeout and the idle clock restarts when the wait begins, so a wait does not close the tunnel it
+  delays. A knob above 600000 is refused, and the variable is read as 600000 when larger.
+- The wait blurs the time between a request and the start of its answer. The timing of the rest of
+  the response passes through as the destination sent it, so a watermarked response still reaches
+  the client's side as one; the shaped return path of `docs/design/RESPONSE-TIMING-AND-COVER.md`
+  is not built. The client is not told that a node waits.
+
+### Contract assurance prep for the mainnet review: Slither, behaviour pins, gas snapshot, audit scope (#478 MN3)
+
+No contract source and no deployed bytecode changes.
+
+- Slither now runs in CI in its own workflow (`contract assurance`, not a required check), pinned to
+  slither-analyzer 0.11.4 and crytic-compile 0.3.11. `slither.config.json` also filters the generated
+  `WithdrawGroth16Verifier.sol` and compiles the deploy scripts' imports (`foundry_compile_all`), without
+  which Slither stopped with "Contract Cheats not found". The first run reported 31 findings (2 High,
+  1 Medium, 12 Low, 15 Informational, 1 Optimization); every one is classified in
+  `docs/CONTRACTS-AUDIT.md` section 6, which used to say Slither had never been run. Two are true
+  issues, neither fixed here: `GatewayRegistry.transferOwnership` accepts `address(0)` (Low) and a
+  storage array length read in a loop in `PaidAccessSet.slash` (gas only).
+- `scripts/slither-gate.mjs` fails that workflow on a High or Medium finding that is not listed in
+  `docs/audit/slither-triage.json`, and on nothing else. Source comments (`slither-disable`) are not
+  used because a comment changes the metadata hash of the pinned bytecode.
+- `test/MainnetPins.t.sol` pins two behaviours that had only been read from the source. Registration
+  number 2^20 + 1 does not revert: it takes the bond and replaces the root with the root of a tree
+  holding only the new leaf (index 2^20 is reached with `vm.store` on `nextIndex`). And a slash is
+  authorized by the secret alone, so the calldata of a slash on one deployment slashes the same
+  identity on another deployment or chain. Both tests assert today's behaviour and name the roadmap
+  decision that would change them.
+- `scripts/gas-snapshot.mjs` measures every step with real transactions on anvil (chain id 1, hard fork
+  Osaka, real Groth16 proofs) and compares with `docs/audit/gas-snapshot.json`: libraries 2,323,240
+  and 3,612,854, the four contracts 3,733,485, first registration 1,317,674, exit 1,105,193, withdraw
+  305,147, slash 954,193. `docs/ECONOMICS.md` carries the table, dated 2026-12-11, in place of the
+  lines that said the withdraw had only run on a fork and that left the libraries out. Sepolia has run
+  newer gas rules since 2026-10-06, so these are mainnet's figures and no longer Sepolia's.
+- `docs/audit/SCOPE-mainnet.md` is the skeleton of the audit scope: files and line counts, generated
+  code and why it is left out, the two upstream circuit reviews and the 4-line delta to the ceremony
+  commit, known issues, and open questions including the BN254 warning of 2026-12-06.
+
+### Elder HTTP rate-limit test
+
+The HTTP test now starts with one announce token and disables refills so a slow CI runner
+still receives the expected 429 response. The bucket unit test checks the `Retry-After`
+countdown against a controlled clock.
+
+### Mainnet range-cap texts and an RPC endpoint probe (#478, MN2)
+
+- The `eth_getLogs` range-error matchers recognise the cap texts measured on public mainnet
+  endpoints on 2026-12-11: dRPC `ranges over 100 blocks are not supported on free plan`, 1RPC
+  `limited to 0 - 50 blocks range`, Tatum `Requested range is over limit of 100`, MEV Blocker
+  `range 49999 exceeds limit of 10000` and `query returned more than 10000 results`. The Rust
+  matcher (`range_error`, `crates/shadenet-rln/src/replay.rs`) missed all five, and also two texts
+  the JS list already had (QuickNode's `limited to a 10,000 blocks range` and
+  `query exceeds max results`); the JS matcher (`isLogRangeError`) missed four. On an unrecognised text the client
+  failed the endpoint in place of halving the page.
+- A limit phrase counts only when the range is what is limited: `gas exceeds limit of 30000000`, a
+  request quota, pruned history and a missing key are not taken for a cap.
+- `testdata/log-range-errors.json` holds every cap text and every near miss. The Rust test and the
+  JS selftest both read it, so the two lists cannot drift on a listed text. Outside the file they
+  still differ, in both directions: JS takes any `exceeds max...` and `too many blocks`, Rust takes
+  any `max results` and any `over limit` in a message that has the word range in it.
+- Not changed: an endpoint that sends its cap with a non-2xx status (dRPC, Blast API and Flashbots
+  use HTTP 400) still fails, because the Rust client, the Rust node and the JS provider read no
+  body from such an answer.
+- New `scripts/rpc-endpoint-probe.mjs`: asks a list of endpoints, directly or through a SOCKS proxy
+  with new credentials per pass (a new Tor circuit), for what a client reads (chain id, finalized
+  block, 1,000 and 10,000 block log pages near the head and far back, `eth_getProof` at finalized
+  with the 32-byte slot key, `eth_call`) and prints a table with each cap text and whether the
+  client would act on it. Its selftest runs against local stub servers; CI probes no live chain.
+- `docs/OPERATOR.md` gains "Public mainnet endpoints, measured 2026-12-11": the result table for 26
+  keyless endpoints, one 13 minute window with 3 Tor exits per endpoint. Through Tor one endpoint
+  served everything a client reads.
+
+### Grove on-chain activity for mainnet and Sepolia (#478 MN1)
+
+The observer verifies the chain ID of every RPC before reading history and reads counters
+at the same delayed block as its logs. A Sepolia snapshot can only include Sepolia activity.
+
+### Durable spent-state snapshots (#502)
+
+Both node runtimes sync the snapshot file before replacement and sync the parent directory
+afterward on Unix. The Rust node writes on a blocking worker and releases the admission lock
+before disk I/O. Operators can follow the [recovery procedure](docs/INCIDENT.md#recovering-an-unreadable-spent-snapshot)
+when the node rejects a snapshot at startup.
+
+### Dependencies: GHSA-w7p6-25gg-jppr, GHSA-rx28-c24h-x234
+
+- `ws` override 8.23.1 -> 8.23.2, the override and its one lock entry only. Clears
+  GHSA-w7p6-25gg-jppr (high, a peer crashes the process with an uncaught `TypeError` by timing
+  frames against the parser) and GHSA-rx28-c24h-x234 (high, memory exhaustion through backing
+  buffers retained for each fragment of an unfinished message). Both were published in the `ws`
+  repository on 2026-12-09, list 8.0.0 up to but not including 8.23.2 as affected on the 8.x line,
+  and are fixed in 8.23.2.
+- `ws` arrives through `ethers` 6 (a direct dependency, and again under `rlnjs`), which pins 8.21.0,
+  so only the override moves it. No code in this repository opens a WebSocket.
+- On 2026-12-11 neither advisory was in the GitHub Advisory Database yet, so
+  `npm audit --omit=dev --audit-level=high` was clean on 8.23.1 too. The bump lands before they are
+  ingested, when the required supply-chain audit would otherwise turn red again.
+
+### Rust CI requires Foundry for the node and member lifecycle tests (#511)
+
+The Rust workspace job fails if the node on-chain test or the register, exit and withdraw
+script cannot run its Foundry tools. Set `SHADENET_REQUIRE_FOUNDRY=1` locally for the same
+check. Local runs with the flag unset print a skip when a prerequisite is missing.
+
+### Node: canonical RLN signals and fail-closed spent snapshots (#444)
+
+- Both node runtimes (Rust `shadenet-node` and the JS gateway) now refuse to start when the
+  spent snapshot (`SHADE_TREE_SPENT_STATE_FILE`) is unreadable, corrupt, has an unknown version,
+  repeats a snapshot field (for example a second `entries`), or holds an invalid live or slashed entry. Before, they logged a
+  warning and started with an empty spent set. A missing file is still a first start. The error
+  names the file.
+- Recovery: keep the rejected snapshot file. Moving it aside or deleting it lets the node start,
+  but reopens every live member budget for up to two epochs; do that only if you accept it.
+- Tunnel and session proofs whose public signals are not canonical decimal strings (`01`,
+  `0x..`, surrounding whitespace, JSON numbers) are refused with `invalid-proof` before pairing.
+  Before, they reached admission. A client that sends those spellings must switch to canonical
+  decimal strings.
+- Version 1 snapshots that stored legacy spellings are still read and are migrated to canonical
+  keys on restore.
+
+### Deploy tooling accepts any allowed chain (#478 MN1; mainnet placeholder economics, MN0)
+
+No contract changed and nothing was deployed. The public-stake-v1 deploy path no longer assumes
+Sepolia; it takes the chain from the network and holds it to one allowlist.
+
+- **One allowlist.** `packages/node/lib/stake-profiles.mjs` says which chains a staked-admission
+  profile may live on: `public-stake-v1` allows Sepolia (11155111) and Ethereum mainnet (1). The
+  record validator (`network-record.mjs`), the controller preflight (`deploy/v4/preflight.mjs`),
+  the deploy script and the bytecode manifest check read it. A chain id of the wrong type (`"1"`)
+  is refused. `packages/sdk` and the Rust crates still carry their own checks.
+- **Preflight.** The shape check uses the allowlist, and the on-chain gate compares the RPC's
+  `eth_chainId` with the record's `admission.roots.staked.chainId`, not with a constant: an RPC on
+  the other allowed chain is still refused.
+- **`scripts/deploy-contracts.mjs`.** The `SEPOLIA` constant is gone. A network names its chain in
+  `network/<net>/economics.json` (`chainId`), or `--chain-id` does when the file names none; the
+  two must agree. That id is what the RPC must report and what the forge run, the broadcast
+  folder, the record, `contracts-deploy.json`, `forge verify-contract --chain` and the Sourcify
+  URL use. Only Sepolia has default RPCs; any other chain needs `--rpc-url` (or
+  `SHADE_TREE_RPC_URL`). `network/sepolia/economics.json` and
+  `network/sepolia-staging/economics.json` gain `"chainId": 11155111`, so existing commands run
+  unchanged. The added field changes the bytes of the live Sepolia file: `economicsSha256` in
+  `network/sepolia/contracts-deploy.json` (it begins `82066bc3`) is the SHA-256 of
+  `network/sepolia/economics.json` as it stood before this change (main at `d75a142`), no longer
+  of the file at HEAD. No number in the file changed.
+- **Production gate by field, not by name.** The gate (final economics, ceremony keys) used to
+  apply only to a network called `sepolia`, so a network called `mainnet` would have broadcast from
+  placeholder numbers. It now applies to every `--broadcast` and `--from-broadcast`. The one
+  exemption is `"rehearsal": true` in the network's `economics.json`, honoured only on a chain that
+  allows rehearsals (Sepolia). `network/sepolia-staging/economics.json` carries the marker.
+- **Launch approval on a real-value chain.** Final economics and ceremony keys are not a decision
+  to spend real ETH, and `testdata/zk-artifacts.lock.json` already records a complete ceremony, so
+  the gate above alone would have let `--deploy-libraries --broadcast` send two mainnet creations
+  the day the bond became final, before a record template or operator authorization is read.
+  Each chain's row in `stake-profiles.mjs` now says whether ETH there has a price (`realValue`:
+  true for Ethereum mainnet, false for Sepolia; no row counts as true). On such a chain every
+  `--broadcast` and `--from-broadcast` also needs `network/<net>/launch-approval.json`:
+  `schemaVersion` 1, `network`, `chainId` equal to the chain being deployed to, `status`
+  `"approved"`, a non-empty `decisionRef`, and `covers`, the stages it approves (`"libraries"`,
+  `"contracts"`), so the libraries can be approved on their own. A missing file, another network
+  or chain, another status, an empty `decisionRef` or an uncovered stage is a refusal that says
+  which, before any RPC call. Where the gate passes the run prints the status of the ceremony's
+  independent verifier statement from the lock (`pending` today) and does not refuse on it. No
+  approval is committed for `mainnet`. Sepolia networks and `--fork` runs are unchanged.
+- **The record is built from the network's own inputs.** A new record was seeded from
+  `network/sepolia/deployment.json`: its protocol, rate policy, artifacts and security block
+  (scope `disposable-research`), a fixed staging sentence, an operator authorization naming a
+  person, and Sepolia's GatewayRegistry as the default. Now the base is the network's own
+  `deployment.json` or `--record-template <file>`, which must carry its own `security` block and
+  `admission.operatorAuthorization`; with neither the script stops. The GatewayRegistry comes from
+  the template or `--gateway-registry`, and an address with no code on the network's chain is
+  refused.
+- **The registry is asked the Elder's question.** Any address with code used to pass as the
+  GatewayRegistry. When the template's `elder.admission` is `stake` the script now makes the
+  Elder's own read before the staking deployment is sent: `eth_call isStaked(address)` about a
+  fixed probe address through the deploy RPC, which must answer one 32-byte word that is 0 or 1.
+  A revert, no data or any other shape is a refusal naming the address and the call. This checks
+  the interface only: no committed file pins a GatewayRegistry runtime to compare against.
+- **The record is checked before the spend.** The script builds the record with stand-in
+  addresses and runs both validators on it before anything is sent. Before, a deploy through an
+  own node (`http://127.0.0.1:8545`) mined four creations and then stopped on "record is invalid".
+  `--record-rpc-url` names the public endpoints the record carries; on Sepolia it defaults to the
+  deploy RPC, on any other chain a real deploy must pass it. Every endpoint the record will carry
+  is asked for `eth_chainId` before anything is sent (another chain or no answer is a refusal that
+  names the endpoint by origin, without its path or query), and the deployed set is read back
+  through each one, with a bounded retry, before the record is written.
+- **`contracts/script/DeployRegistry.s.sol`.** The public profile's `require(block.chainid ==
+  11155111)` is now two checks before `startBroadcast()`: the chain is on the profile's allowlist
+  (a Solidity copy of the table; `stake-profiles.selftest.mjs` fails if it differs), and it equals
+  `SHADE_TREE_EXPECTED_CHAIN_ID`, which the wrapper sets from the network. The script is tooling,
+  not deployed bytecode: the bytecode manifest is unchanged apart from its address table.
+- **Ansible.** `deploy/v4/ansible` no longer asserts `chainId == 11155111`. The preflight task that
+  runs before the first mutation owns the chain check.
+- **Poseidon libraries per chain.** `deploy/v4/public-stake-v1-bytecode.json` keys
+  `libraryAddresses` by chain id and stays `schemaVersion` 1 (the preflight reads the manifest from
+  the commit a record pins, and never reads the addresses). The earlier flat pair still reads, as
+  Sepolia's. `check-bytecode-manifest.mjs --build` links with the pair the manifest pins, so
+  `package.json`, `scripts/test-all.mjs` and CI no longer repeat the two addresses.
+- **`--deploy-libraries`** (with `--fork` or `--broadcast`) creates PoseidonT2 and PoseidonT3 on a
+  chain that has none pinned, holds their runtime to the manifest's hashes, and on a broadcast
+  writes the pair into the manifest and the transactions and gas into
+  `network/<net>/libraries-deploy.json`. A contract deploy on a chain with no pinned pair is
+  refused; a `--fork` rehearsal there creates them on the fork first.
+- **A checkpoint written before each library creation is submitted.** The pair was written to the
+  manifest only after both creations, so a run that stopped after the first left a paid creation
+  that no file recorded, and the next run created it again. Each creation is now signed by the
+  script (nonce, gas limit, fees and chain id fixed), and its hash and signed bytes are written to
+  `network/<net>/libraries-checkpoint.json` before `eth_sendRawTransaction` is called, so a node
+  that takes the transaction while its answer is lost still leaves a hash to look for. The next
+  run settles every entry first: a mined creation is verified (receipt, and code against the
+  manifest's hash) and adopted; a signed one the chain never got is submitted again as the same
+  bytes; a failed one, or one whose nonce another transaction used, is a refusal. A fresh
+  creation is never signed for a library that has an entry, and fees are never raised. A
+  checkpoint that does not verify is a refusal with nothing sent. A rerun saves the checkpoint
+  again itself before it submits saved bytes or waits for them, so nothing is submitted on top of
+  a file an earlier run could not make durable. The four contracts still go through `forge
+  script` and do not have this protection (see the runbook).
+- **The library stage's files are durable.** The checkpoint, `libraries-deploy.json` and the
+  manifest are written through one writer: a temp file created exclusively, every byte written,
+  fsync, rename, then an fsync of the directory, which must succeed (only win32 skips it). A
+  failure before a submission means the submission is not made. The checkpoint is mode 0600 and
+  one that group or others can access is refused. The stage finishes in the order audit file,
+  manifest pin, checkpoint removal, and a rerun handles a stop at each point: an audit file with
+  no pin is kept and the pin is made from the verified checkpoint; a pin with a checkpoint still
+  on disk is checked against the pair and the checkpoint removed.
+- **Gas gate for all six creations.** `DEPLOY_GAS` (5,000,000) covers the four contracts only. The
+  library broadcast now requires 8,000,000 for the libraries (or 1.3x the node's own estimate when
+  higher) plus the 5,000,000, at four times the gas price. Measured on a chain id 1 Anvil
+  (2026-12-11): libraries 5,936,094 gas, the four contracts 3,733,497, all six 9,669,591.
+- **`network/mainnet/economics.json`** is a placeholder: `status: "placeholder"`, chain id 1, the
+  Sepolia numbers, and a `decisionRef` that says nobody has decided them. The gate refuses to
+  broadcast from it. There is no mainnet record.
+- Tests: `stake-profiles.selftest.mjs` (new), `deploy-contracts.anvil.selftest.mjs` (new: the
+  whole path on an Anvil with `--chain-id 1`, no fork, including the launch approval per stage,
+  library runs stopped before a submission, after a lost answer (a proxy that drops it), after a
+  failed directory sync and between the audit file and the pin, tampered and group-readable
+  checkpoints, and a real GatewayRegistry beside contracts that are not one; it runs in the
+  Foundry CI job),
+  `test/DeployRegistry.profile.t.sol` (chain 1 deploys, every unlisted chain and the wrong allowed
+  chain revert), and new cases in the deploy, preflight, record and Ansible selftests.
+
+### CI enforces staked and paid over-spend tests (#439)
+
+- The Foundry job runs both gateway selftests against local contracts. Set
+  `SHADENET_REQUIRE_FOUNDRY=1` locally to fail instead of skipping unavailable prerequisites.
+
+### Incident response for the immutable staking set
+
+The [operator playbook](docs/INCIDENT.md#9-immutable-staking-contract-incident) covers
+containment, member exits and announcing a replacement contract.
+
+### Registration: the Anvil key needs chain id 31337, and the chain is checked everywhere (#478, MN1)
+
+- The public Anvil development key was selected for any loopback RPC. A mainnet or Sepolia node of
+  your own listens on `127.0.0.1` too, and there a stake would have been signed by a key everyone
+  holds. It is now selected only when the loopback RPC also reports chain id 31337:
+  `shadenet register-member`, `shade-tree-node register-member`, `register-gateway`,
+  `exit-gateway` and `withdraw-gateway`. On any other chain a loopback RPC is treated like a remote
+  one: `register-member` pays from its funding wallet, and the gateway commands ask for
+  `SHADE_TREE_REGISTER_KEY` (or `--key-file` / `--account`). `exit-gateway --dry-run` against an
+  RPC that is down no longer assumes the Anvil operator: pass `--operator` or a key.
+- The Rust client asks each RPC for `eth_chainId` before it reads the record's member set and
+  skips an endpoint on another chain, before any block or log read. The same set address can exist
+  on two chains, and such an endpoint would have answered with that chain's members.
+  `shadenet doctor --rpc` reports the endpoint as `wrong_chain`, and `shadenet leaves` checks the
+  chain when the contract is the record's. A contract the record does not name is still read from
+  whatever chain its RPC serves.
+- `shadenet register-member`, `member-status`, `exit-member` and `withdraw-member` with
+  `--contract` naming a set the record does not used to carry no chain expectation, so they signed
+  for whatever chain the RPC reported. They now expect the network record's chain;
+  `SHADENET_CHAIN_ID=<id>` names another. A loopback RPC that reports chain id 31337 is accepted
+  for a `--contract` of your own without it, so local Anvil runs need no change.
+- `shade-tree-node register-gateway` checked no chain at all, and `register-member` checked one
+  only when the record or `SHADE_TREE_CHAIN_ID` supplied it. Both now refuse, before a key is
+  chosen or a funding wallet is created, unless the RPC reports the chain named by
+  `SHADE_TREE_CHAIN_ID`, the `SHADE_TREE_NETWORK` record or a local deploy file. With none of
+  those, a loopback RPC on chain id 31337 is accepted and any other RPC must report the bundled
+  network's chain (`packages/node/lib/registration-chain.mjs`). A `SHADE_TREE_NETWORK` whose
+  record names no chain is refused instead of being held to the bundled network's chain, and
+  `register-gateway` with no key on a non-loopback RPC still fails before any request to it.
+- To update: a custom contract and RPC on a chain other than the bundled network's now needs
+  `SHADENET_CHAIN_ID` / `SHADE_TREE_CHAIN_ID` set to that chain. A local fork that keeps a real
+  chain id on `127.0.0.1` needs an explicit key, since it no longer gets the Anvil one.
+
+### Dependencies: RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659, RUSTSEC-2026-0664
+
+- `serde_json` 1.0.154 -> 1.0.157, lock only. Clears RUSTSEC-2026-0649 (deserializing `RawValue`
+  from a map skipped JSON validation; `shadenet-elder` enables `raw_value`), RUSTSEC-2026-0650 (stack
+  overflow parsing a `Value` from untrusted input) and RUSTSEC-2026-0659 (non-UTF-8 error message for
+  a `bool` map key).
+- `ark-crypto-primitives` 0.5.0 -> 0.5.1, lock only (RUSTSEC-2026-0664, `MultiPath::verify`
+  accepted Merkle multi-proofs where only the first opening was valid). It arrives through
+  `ark-circom` and `ark-groth16` under `shadenet-rln`.
+- No new ignores. All four kept `cargo deny --locked check` and `cargo audit` red repo-wide (seen
+  2026-12-10); both pass again.
+
+### Keep automatic Anvil registrations on the local development chain
+
+Rust `register-member` retains chain ID 31337 as a signing requirement whenever it selects the
+automatic Anvil key. A conflicting configured chain stops registration before key selection.
+
+### The Rust node binds to the chain its record names (#478 MN1)
+
+- The node parsed `admission.roots.staked.chainId` from its record and never used it at run time:
+  the root reader, the light provider and the slasher took whatever chain the RPC endpoints
+  served. The node's RPC client is now bound to the record's chain. Each endpoint is asked for
+  `eth_chainId` once before it serves anything, and the root reader asks all of them at startup
+  before its first read. An endpoint that reports another chain is refused until restart: no
+  block, log, proof or transaction passes through it, the call fails over to the next endpoint,
+  and the log names the endpoint once. An endpoint that gives no chain id (an outage, a JSON-RPC
+  error, a value that is not a hex quantity) serves nothing and is asked again when next tried.
+  A refused endpoint is not one left to fail over to: a rate limit (HTTP 429) on the last
+  endpoint that can still serve is waited out, as it is on the last endpoint of any list.
+- New metric `shade_tree_rpc_wrong_chain_endpoints_total{endpoint}`: endpoints refused for
+  reporting another chain, by list index. A refusal also counts in
+  `shade_tree_rpc_failovers_total`.
+- Light provider with a Helios anchor: Helios must report the record's chain. Before, with
+  `SHADE_TREE_HELIOS_CHAIN_ID` unset, the expected chain was the upstream RPC's own answer, so an
+  RPC and a Helios that agreed on the wrong chain passed. `SHADE_TREE_HELIOS_CHAIN_ID` is still
+  checked when set and does not replace the record's chain. The upstream answer is used only by
+  a node with no record.
+- Slasher: the key signs for the record's chain, and the node does not start with a slash key
+  when the RPC reports another one. Before each submission the slasher asks for the chain id
+  again and for the code at the target contract, and does not submit if the chain differs or the
+  address has no code. Before, `eth_estimateGas` was the only guard, and it passes against an
+  address with no code, so a wrong RPC or address would have published the member's secret in
+  calldata and slashed nobody.
+- A node run without a record (the advanced layer alone) names no chain and is not bound; it
+  logs one warning at startup. Fee caps, budgets and retries for the slasher are not part of
+  this change.
+
+### Dependencies: RUSTSEC-2026-0620, GHSA-37g9-w4hg-h9qr
+
+- `curve25519-dalek` 5.0.0 -> 5.1.0 (RUSTSEC-2026-0620, wrong results from the AVX-512 backend on an
+  attacker-chosen point), lock only. This is the copy ShadeNet signs with (`shadenet-proto` ->
+  `ed25519-dalek` 3).
+- The 4.1.3 copy arrives through arti (`tor-llcrypto` 0.46 -> `ed25519-dalek` 2 / `x25519-dalek` 2) and
+  has no patched 4.x release; `tor-llcrypto` moves to ^5.0 at 0.48. On 4.x the AVX-512 backend is only
+  selected when the crate is built with a nightly rustc, and every build here is on stable 1.98.0, so
+  `deny.toml` and `.cargo/audit.toml` ignore it with the reason until an arti bump to 0.48 or later
+  (#410 targets 0.47).
+- `ws` override 8.21.3 -> 8.23.1 (GHSA-37g9-w4hg-h9qr, high, memory exhaustion through unbounded
+  automatic pong replies). It arrives through `ethers` 6 under `rlnjs`; `npm audit fix` proposed
+  ethers 5, which is a breaking downgrade. `npm audit --omit=dev --audit-level=high` is clean.
+- Both advisories turned the scheduled supply-chain audit on main red (cargo from 2026-11-30, npm
+  from 2026-12-02).
+
 ### `shadenet init --dir <relative path>` writes a config that loads (#436)
 
 - `init` wrote the `--dir` value into `config.toml` as given, while the loader resolves relative
@@ -53,6 +481,11 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
   hid that line, and the run read as if they had passed.
 - The exit code does not change: a SKIP is still green. The parser is `scripts/suite-skips.mjs`,
   with a selftest that also checks every SKIP message the repo's suites print today.
+
+### Proxy budget queue integration test (#478)
+
+The concurrency test starts its four-request batch in the first half of an epoch so it can
+observe the two waiting requests before their slots become available.
 
 ### A node at home
 
@@ -245,6 +678,12 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
   tree, the identity math and `verify`, with no witness calculator or wasmer, which is what a
   node links.
 - Known JavaScript node behaviours the port will not copy are listed in the ADR.
+
+### Public Sepolia staking guide (#478 MN0)
+
+The guide and the client's identity diagnostic now point members to local identity setup and
+explain which public value to share with a sponsor. Registration, admission, exit and withdrawal
+examples use `shadenet`.
 
 ### Get access page: the terminal path is the keyless command
 

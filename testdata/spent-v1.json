@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "entries": [
+    {"n":"\u00850x+0_b__\u0085","xs":["01"],"first":{"x":"1","y":"09"},"at":0,"slashed":false},
+    {"n":"012","xs":["1"],"first":{"x":"1","y":"9"},"at":0,"slashed":false},
+    {"n":"12","xs":["2"],"first":{"x":"2","y":"9"},"at":0,"slashed":false},
+    {"n":"013","xs":["1"],"first":{"x":"1","y":"9"},"at":0,"slashed":true}
+  ],
+  "envs":[["011|01|a|b",0],["11|1|late|retry",0],["0x0_b|1|late|retry",30000],["0x0_b|1|early|retry",30000],["11|1|early|retry",0]]
+}

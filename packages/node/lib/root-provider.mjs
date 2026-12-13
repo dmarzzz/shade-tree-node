@@ -349,16 +349,29 @@ export function NodeRootProvider({
 //   Ankr / BSC etc  "block range is too wide" / "block range too large" / "exceed maximum block range"
 //   Erigon / geth   "query exceeds max results 10000" / "query timeout exceeded"
 //   Nodereal        "the response size should not greater than ..." / Chainstack "Block range limit exceeded"
+// Measured on public mainnet endpoints, 2026-12-11 (docs/OPERATOR.md "Public mainnet endpoints"):
+//   dRPC            "ranges over 100 blocks are not supported on free plan" (code 35, HTTP 400)
+//   1RPC            "eth_getLogs is limited to 0 - 50 blocks range"
+//   Tatum           "Requested range is over limit of 100"
+//   MEV Blocker     "range 49999 exceeds limit of 10000" / "query returned more than 10000 results"
 // Any of these -> the caller HALVES the chunk and retries; anything else is a real error.
+// testdata/log-range-errors.json lists every text above plus the near misses that must NOT match
+// (a request quota, "gas exceeds limit of ...", pruned history). This file's selftest and the Rust
+// twin's test (range_error, crates/shadenet-rln/src/replay.rs) both read it: add a text there
+// first, then make both matchers agree on it.
 export const LOG_RANGE_ERROR_PATTERNS = [
   /block range/i,                                  // "exceed maximum block range", "10,000 blocks range", "block range too large/wide"
   /exceed(?:s|ed)? max(?:imum)?/i,                 // "exceed maximum block range", "query exceeds max results"
   /range (?:is )?too (?:large|wide|big)/i,
-  /(?:more than|over) [\d,]+ (?:results|logs)/i,   // Infura
+  /(?:more than|over) [\d,]+ (?:results|logs)/i,   // Infura, MEV Blocker
   /response size (?:exceeded|should not|too large|limit)/i, // Alchemy, Nodereal
   /too many (?:results|logs|blocks)/i,
   /query timeout/i,                                // geth: a too-wide scan timing out server side
-  /limited to a? ?[\d,]+ (?:blocks? )?range/i,     // QuickNode
+  /limited to (?:a )?[\d,]+(?: - [\d,]+)? (?:blocks? )?range/i, // QuickNode "a 10,000 blocks range", 1RPC "0 - 50 blocks range"
+  /ranges? over [\d,]+ blocks/i,                   // dRPC
+  // A limit counts only when the RANGE is what is limited: "gas exceeds limit of 30000000" or a
+  // request quota must fail over, not page smaller.
+  /range (?:[\d,]+ )?(?:is over|exceeds) limit/i,  // Tatum "range is over limit of 100", MEV Blocker "range 49999 exceeds limit of 10000"
   /limit exceeded/i,                               // Infura -32005 (also covers a burst limit: a retry is harmless)
 ];
 export function isLogRangeError(e) {

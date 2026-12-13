@@ -354,8 +354,9 @@ fn the_delta_ships_what_changed_since_the_clients_etag() {
 
 #[test]
 fn a_throttled_announce_is_429_with_retry_after() {
+    // One initial token, no refill between the two real HTTP requests.
     let elder = Elder::spawn(&[
-        ("SHADE_TREE_BOOTNODE_ANNOUNCE_RATE", "1"),
+        ("SHADE_TREE_BOOTNODE_ANNOUNCE_RATE", "0"),
         ("SHADE_TREE_BOOTNODE_ANNOUNCE_BURST", "1"),
     ]);
     let (a, b) = (Node::new(5), Node::new(6));
