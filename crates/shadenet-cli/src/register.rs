@@ -42,7 +42,8 @@ usage: shadenet register-member --identity identity.json
 
 Without --key-file or SHADENET_REGISTER_KEY, register-member pays from a
 funding wallet of its own: it creates an owner-only key at --funding-key
-(default: funding.key next to the identity file, else in the config directory)
+(default: funding.key in the network config directory, beside an explicit
+identity only on Sepolia; changing chain or contract requires an explicit key)
 the first time, prints the wallet's address and the amount to send (the tier's
 bond plus a gas reserve), waits for the balance to cover it, then stakes. The
 same command resumes after Ctrl-C; an existing funding.key is reused, never
@@ -458,6 +459,10 @@ fn funding_key_path_with(
     if let Some(path) = &cli.funding_key {
         return Ok(path.clone());
     }
+    if network != shadenet::profile::DEFAULT_NETWORK {
+        let base = base.ok_or("no config directory; pass --funding-key")?;
+        return Ok(shadenet::state_paths::resolve_config_dir(base, network)?.join(FUNDING_KEY_FILE));
+    }
     if let Some(identity) = &cli.identity {
         let dir = identity
             .parent()
@@ -722,6 +727,11 @@ pub(crate) fn http_rpc(url: &str) -> Result<HttpRpc, String> {
     HttpRpc::new(url, Duration::from_millis(rpc_timeout_ms()))
 }
 
+fn matches_profile(set: &member::StakingSet, profile: &shadenet::PublicProfile) -> bool {
+    Some(profile.chain_id) == set.expected_chain_id
+        && Address::from_str(first_contract(&profile.contract)).ok() == Some(set.contract)
+}
+
 pub fn cmd_register_member(args: &[String]) -> ExitCode {
     let cli = match parse_args(args) {
         Ok(Some(options)) => options,
@@ -748,16 +758,6 @@ pub fn cmd_register_member(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if let Err(error) = crate::network_state::reserve_commitment_for_network(
-        &target_network,
-        &registration.registration.identity_commitment.to_string(),
-        &registration.registration.leaf.to_string(),
-        &registration.set.contract.to_string(),
-        registration.set.expected_chain_id,
-    ) {
-        eprintln!("register-member: {error}");
-        return ExitCode::from(2);
-    }
     // Resolve and validate the key before the first network request. This keeps a
     // missing/malformed key from leaking any membership intent to a public RPC.
     let explicit = match wallet_for(&cli) {
@@ -767,6 +767,56 @@ pub fn cmd_register_member(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let mut rpc = match http_rpc(&registration.set.rpc_url) {
+        Ok(rpc) => rpc,
+        Err(error) => {
+            eprintln!("register-member: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let set = &mut registration.set;
+    if cli.contract.is_some()
+        || std::env::var_os("SHADE_TREE_GROUP_CONTRACT").is_some()
+        || std::env::var_os("SHADE_TREE_CHAIN_ID").is_some()
+    {
+        match member::check_chain(&mut rpc, set) {
+            Ok(id) => set.expected_chain_id = Some(id),
+            Err(error) => {
+                eprintln!("register-member: {error}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    let reg = &registration.registration;
+    let reservation = crate::network_state::reserve_commitment_for_network(
+        &target_network,
+        &reg.identity_commitment.to_string(),
+        &reg.leaf.to_string(),
+        &set.contract.to_string(),
+        set.expected_chain_id,
+        || {
+            let profile = shadenet::Network::bundled(shadenet::profile::DEFAULT_NETWORK)
+                .and_then(|n| n.public_profile())
+                .map_err(|e| e.to_string())?;
+            if !matches_profile(set, &profile) {
+                return Err(
+                    "shared cursor recovery requires the bundled Sepolia chain and contract".into(),
+                );
+            }
+            member::leaf_is_active(&mut rpc, set, &reg.leaf)
+        },
+    );
+    match reservation {
+        Ok(true) => {
+            println!("member is already staked; nothing to do.");
+            return ExitCode::SUCCESS;
+        }
+        Ok(false) => (),
+        Err(error) => {
+            eprintln!("register-member: {error}");
+            return ExitCode::from(2);
+        }
+    }
     // No key: a loopback RPC is asked for its chain id, and only chain 31337 gets the Anvil key.
     let explicit = match explicit {
         Some(wallet) => Some(wallet),
@@ -789,11 +839,17 @@ pub fn cmd_register_member(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // No explicit key: the funding wallet is loaded or created before any request to a public
-    // RPC, for the same reason.
+    // Never select the profile's wallet implicitly for an unrelated deployment.
     let funding = match &explicit {
         Some(_) => None,
         None => {
+            if cli.funding_key.is_none()
+                && !crate::default_public_profile()
+                    .is_ok_and(|profile| matches_profile(&registration.set, &profile))
+            {
+                eprintln!("register-member: overridden chain or contract requires an explicit --funding-key or signing key");
+                return ExitCode::from(2);
+            }
             let path = match funding_key_path(&cli) {
                 Ok(path) => path,
                 Err(error) => {
@@ -810,13 +866,6 @@ pub fn cmd_register_member(args: &[String]) -> ExitCode {
             }
         }
     };
-    let mut rpc = match http_rpc(&registration.set.rpc_url) {
-        Ok(rpc) => rpc,
-        Err(error) => {
-            eprintln!("register-member: {error}");
-            return ExitCode::from(1);
-        }
-    };
     let mut funded_from: Option<(PathBuf, u64)> = None;
     let wallet = match (explicit, funding) {
         (Some(wallet), _) => wallet,
@@ -827,15 +876,6 @@ pub fn cmd_register_member(args: &[String]) -> ExitCode {
                     wallet
                 }
                 Ok(None) => {
-                    if let Err(error) = crate::network_state::record_registered_commitment(
-                        &target_network,
-                        &registration.registration.identity_commitment.to_string(),
-                        &registration.registration.leaf.to_string(),
-                        &registration.set.contract.to_string(),
-                        registration.set.expected_chain_id,
-                    ) {
-                        eprintln!("register-member: warning: {error}");
-                    }
                     println!("member is already staked; nothing to do.");
                     return ExitCode::SUCCESS;
                 }
@@ -879,28 +919,10 @@ pub fn cmd_register_member(args: &[String]) -> ExitCode {
     );
     match result {
         Ok(RegisterOutcome::AlreadyActive) => {
-            if let Err(error) = crate::network_state::record_registered_commitment(
-                &target_network,
-                &reg.identity_commitment.to_string(),
-                &reg.leaf.to_string(),
-                &registration.set.contract.to_string(),
-                registration.set.expected_chain_id,
-            ) {
-                eprintln!("register-member: warning: {error}");
-            }
             println!("member is already staked; nothing to do.");
             ExitCode::SUCCESS
         }
         Ok(RegisterOutcome::Mined(mined)) => {
-            if let Err(error) = crate::network_state::record_registered_commitment(
-                &target_network,
-                &reg.identity_commitment.to_string(),
-                &reg.leaf.to_string(),
-                &registration.set.contract.to_string(),
-                registration.set.expected_chain_id,
-            ) {
-                eprintln!("register-member: warning: {error}");
-            }
             println!("  mined:    {} in block {}; member staked. Public admission begins after this block reaches finality.", mined.hash, mined.block);
             if let Some((path, chain_id)) = &funded_from {
                 leftover_note(&mut rpc, &wallet, &mined.block, path, *chain_id);
@@ -967,6 +989,15 @@ mod tests {
 
     #[test]
     fn funding_key_sits_next_to_the_identity_unless_told_otherwise() {
+        let base = std::env::temp_dir().join("managed");
+        let external = CliOptions {
+            identity: Some(std::env::temp_dir().join("outside/identity.json")),
+            ..Default::default()
+        };
+        assert_eq!(
+            funding_key_path_with(&external, "staging", Some(&base)).unwrap(),
+            base.join("networks/staging/funding.key")
+        );
         let beside = funding_key_path_with(
             &CliOptions {
                 identity: Some(std::env::temp_dir().join("identity.json")),

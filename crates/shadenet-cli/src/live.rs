@@ -108,6 +108,11 @@ fn usage(prefix: &str, message: impl std::fmt::Display) -> ExitCode {
 pub fn dispatch(command: Command, ctx: &Context) -> ExitCode {
     match ctx.network() {
         Ok(network) => {
+            if !matches!(command, Command::ProxyToken) {
+                if let Err(message) = crate::config_file::bind_managed_state(&network) {
+                    return usage("shadenet", message);
+                }
+            }
             let _ = SELECTED_NETWORK.set(network);
         }
         Err(message) => return usage("shadenet", message),
@@ -149,7 +154,8 @@ pub fn dispatch(command: Command, ctx: &Context) -> ExitCode {
             crate::member::cmd_member(crate::member::Action::Withdraw, &pass.args)
         }
         Command::Leaves(args) => leaves(args),
-        Command::Version
+        Command::MigrateState
+        | Command::Version
         | Command::VerifyDirectory(_)
         | Command::FetchDirectory(_)
         | Command::Select(_)

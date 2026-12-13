@@ -101,6 +101,9 @@ pub struct Passthrough {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
+    /// Move legacy non-default init files into their network directory
+    #[cfg(feature = "live")]
+    MigrateState,
     /// Set up this machine: identity, proxy token, config file, then show what is left to do
     Init(InitArgs),
     /// Show admission, budget and canopy state
@@ -511,8 +514,8 @@ pub fn main() -> ExitCode {
         }
     };
     let requested_spec = cli.network.clone().or(env_network);
-    let requested_network = match requested_spec {
-        Some(spec) => match shadenet::state_paths::network_key_from_spec(Some(&spec)) {
+    let requested_network = match &requested_spec {
+        Some(spec) => match shadenet::state_paths::network_key_from_spec(Some(spec)) {
             Ok(key) => key,
             Err(message) => {
                 eprintln!("shadenet: {message}");
@@ -521,28 +524,75 @@ pub fn main() -> ExitCode {
         },
         None => shadenet::profile::DEFAULT_NETWORK.to_string(),
     };
-    let file = match config_file::load_for_network(cli.config.as_deref(), &requested_network) {
-        Ok(file) => file,
-        // `init --config <path>` names the file it is about to write (dogfood #238): a missing
-        // explicit path is not an error there, it is the destination.
-        Err(_)
-            if matches!(cli.command, Command::Init(_))
-                && cli.config.as_deref().is_some_and(|p| !p.exists()) =>
+    #[cfg(feature = "live")]
+    if matches!(cli.command, Command::MigrateState) {
+        if cli.config.is_some()
+            || requested_spec.is_some()
+            || !matches!(shadenet::env::var("CONFIG"), Ok(None))
         {
-            config_file::ConfigFile {
-                path: cli.config.clone(),
-                ..Default::default()
-            }
-        }
-        Err(message) => {
-            eprintln!("shadenet: {message}");
+            eprintln!(
+                "migrate-state uses the flat default config; unset config and network overrides"
+            );
             return ExitCode::from(EXIT_USAGE);
+        }
+        return match network_state::migrate_state() {
+            Ok(path) => {
+                println!("migrated state to {}", path.display());
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("migrate-state: {message}");
+                ExitCode::from(EXIT_USAGE)
+            }
+        };
+    }
+    let independent = matches!(
+        cli.command,
+        Command::Version
+            | Command::VerifyDirectory(_)
+            | Command::FetchDirectory(_)
+            | Command::VerifyReceipt(_)
+            | Command::Select(_)
+            | Command::ProxyToken
+    );
+    let file = if independent
+        && cli.config.is_none()
+        && matches!(shadenet::env::var("CONFIG"), Ok(None))
+    {
+        config_file::ConfigFile::default()
+    } else {
+        match config_file::load_for_network(cli.config.as_deref(), &requested_network) {
+            Ok(file) => file,
+            // `init --config <path>` names the file it is about to write (dogfood #238): a missing
+            // explicit path is not an error there, it is the destination.
+            Err(_)
+                if matches!(cli.command, Command::Init(_))
+                    && cli.config.as_deref().is_some_and(|p| !p.exists()) =>
+            {
+                config_file::ConfigFile {
+                    path: cli.config.clone(),
+                    ..Default::default()
+                }
+            }
+            Err(message) => {
+                eprintln!("shadenet: {message}");
+                return ExitCode::from(EXIT_USAGE);
+            }
         }
     };
     let ctx = net::Context {
         network: cli.network.clone(),
         file,
     };
+    if matches!(cli.command, Command::Run(_)) {
+        if let Err(message) = ctx
+            .network()
+            .and_then(|n| config_file::bind_managed_state(&n))
+        {
+            eprintln!("shadenet: {message}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    }
     dispatch(cli.command, &ctx)
 }
 

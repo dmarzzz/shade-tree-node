@@ -74,7 +74,49 @@ pub(crate) fn record_network_key(path: &Path, value: &serde_json::Value) -> Resu
             path.display()
         )
     })?;
-    normalize_network_key(name)
+    let key = normalize_network_key(name)?;
+    if is_default_network(&key) {
+        let record =
+            crate::Network::from_json(&key, &value.to_string()).map_err(|e| e.to_string())?;
+        let bundled = crate::Network::bundled(DEFAULT_NETWORK).map_err(|e| e.to_string())?;
+        if record.staking_target() != bundled.staking_target() {
+            return Err("sepolia is reserved for the bundled chain and contract".into());
+        }
+    }
+    Ok(key)
+}
+
+/// A concurrent or interrupted first write can cause a refusal, never an overwrite.
+pub fn bind_network_dir(dir: &Path, network: &crate::Network) -> Result<(), String> {
+    use std::io::Write;
+    if is_default_network(&network.name) {
+        return Ok(());
+    }
+    let target = network.staking_target();
+    if matches!(target, Some((None, _))) {
+        return Err("network state requires a staking chain id".into());
+    }
+    let expected = serde_json::to_vec(&target).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let path = dir.join("staking-target.json");
+    match std::fs::File::create_new(&path) {
+        Ok(mut file) => file
+            .write_all(&expected)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| format!("bind {}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let stored =
+                std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+            if stored != expected {
+                return Err(format!(
+                    "{} belongs to a different chain or contract",
+                    dir.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) => Err(format!("bind {}: {e}", path.display())),
+    }
 }
 
 /// True when `normalized_key` is the default bundled network (`sepolia`).

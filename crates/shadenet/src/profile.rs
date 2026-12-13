@@ -124,6 +124,14 @@ impl Network {
         })
     }
 
+    /// Stable staking coordinates independent of RPC selection and address casing.
+    pub fn staking_target(&self) -> Option<(Option<u64>, String)> {
+        self.deployment
+            .staked
+            .as_ref()
+            .map(|r| (r.chain_id, r.contract.to_ascii_lowercase()))
+    }
+
     /// Load a deployment record from disk (for example `network/sepolia-staging/deployment.json`).
     pub fn from_file(path: &Path) -> Result<Self, Error> {
         let raw = std::fs::read_to_string(path)

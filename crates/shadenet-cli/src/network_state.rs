@@ -242,6 +242,83 @@ fn is_dir_checked(path: &Path) -> Result<bool, String> {
     }
 }
 
+/// Keep the flat config until last so an interrupted move still blocks both networks.
+pub fn migrate_state() -> Result<PathBuf, String> {
+    let base = crate::config_file::default_dir().ok_or("no config directory")?;
+    let _lock = acquire_lock(&base)?;
+    let config = base.join("config.toml");
+    let raw = fs::read_to_string(&config).map_err(|e| format!("read {}: {e}", config.display()))?;
+    let cfg: crate::config_file::ConfigFile = toml::from_str(&raw).map_err(|e| e.to_string())?;
+    let spec = cfg.network.as_deref().ok_or("missing network")?;
+    if !Path::new(spec).is_absolute()
+        || cfg
+            .identity
+            .as_deref()
+            .is_some_and(|p| p != Path::new("identity.json"))
+        || cfg
+            .proxy_token_file
+            .as_deref()
+            .is_some_and(|p| p != Path::new("proxy-token"))
+        || cfg.cache_dir.is_some()
+        || cfg.members.is_some()
+    {
+        return Err("expected init paths and an absolute deployment record; check custom paths before moving".into());
+    }
+    let network = shadenet::Network::resolve(spec).map_err(|e| e.to_string())?;
+    if is_default_network(&network.name) {
+        return Err("Sepolia already uses flat state".into());
+    }
+    let dest = resolve_config_dir(&base, &network.name)?;
+    if path_exists_checked(&dest)? {
+        return Err(format!(
+            "destination {} already exists; refusing to merge",
+            dest.display()
+        ));
+    }
+    let mut files = Vec::new();
+    for name in [
+        "identity.json",
+        "proxy-token",
+        FUNDING_KEY_FILE,
+        REGISTRATIONS_FILE,
+        "config.toml",
+    ] {
+        let path = base.join(name);
+        if path_exists_checked(&path)? {
+            if !fs::symlink_metadata(&path)
+                .map_err(|e| e.to_string())?
+                .is_file()
+            {
+                return Err(format!("not a regular file: {}", path.display()));
+            }
+            if name == REGISTRATIONS_FILE {
+                for r in read_ledger(&path)?.registrations {
+                    if r.network != network.name
+                        || r.contract.map(|c| (r.chain_id, c.to_ascii_lowercase()))
+                            != network.staking_target()
+                    {
+                        return Err("ledger does not match deployment; refusing migration".into());
+                    }
+                }
+            }
+            files.push((path, dest.join(name)));
+        }
+    }
+    if let Some(cache) = shadenet::config::default_cache_dir_for_network(&network.name)? {
+        shadenet::state_paths::bind_network_dir(&cache, &network)?;
+    }
+    shadenet::state_paths::bind_network_dir(&dest, &network)?;
+    for (src, dst) in files {
+        fs::rename(&src, &dst).map_err(|e| {
+            format!(
+                "move {}: {e}; restore the flat backup before retrying",
+                src.display()
+            )
+        })?;
+    }
+    Ok(dest)
+}
+
 /// Atomically check that `(commitment, leaf)` is not used on any other network and durably
 /// reserve it in `target_network`'s registration ledger before any registration transaction is
 /// broadcast. Fails closed on lock, I/O, slot-root, or parse errors.
@@ -251,7 +328,8 @@ pub fn reserve_commitment_for_network(
     leaf: &str,
     contract: &str,
     chain_id: Option<u64>,
-) -> Result<(), String> {
+    confirm_active: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
     let config_base = crate::config_file::default_dir().ok_or_else(|| {
         "cross-network commitment reservation failed: no config directory available".to_string()
     })?;
@@ -259,34 +337,36 @@ pub fn reserve_commitment_for_network(
         format!("cross-network commitment check failed (slot state directory): {e}")
     })?;
     reserve_commitment_in_roots(
-        &config_base,
-        Some(&slot_base),
+        (&config_base, Some(&slot_base)),
         target_network,
         commitment,
         leaf,
         contract,
         chain_id,
+        confirm_active,
     )
 }
 
-/// Pure-path core of [`reserve_commitment_for_network`], for deterministic tests.
-pub fn reserve_commitment_in_roots(
-    config_base: &Path,
-    slot_base: Option<&Path>,
+fn reserve_commitment_in_roots(
+    (config_base, slot_base): (&Path, Option<&Path>),
     target_network: &str,
     commitment: &str,
     leaf: &str,
     contract: &str,
     chain_id: Option<u64>,
-) -> Result<(), String> {
+    confirm_active: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
     let _lock = acquire_lock(config_base)?;
-    check_commitment_not_used_in_roots(
+    let recovery = check_commitment_not_used_in_roots(
         Some(config_base),
         slot_base,
         target_network,
         commitment,
         leaf,
     )?;
+    if recovery && !confirm_active()? {
+        return Err("shared cursor without a reservation: member is not active on Sepolia; check shadenet member-status".into());
+    }
     record_registered_commitment_in_root(
         config_base,
         target_network,
@@ -294,44 +374,29 @@ pub fn reserve_commitment_in_roots(
         leaf,
         contract,
         chain_id,
-    )
+    )?;
+    Ok(recovery)
 }
 
-/// Pure-path core of [`ensure_commitment_not_used_on_other_network`], for deterministic tests.
+/// True requires read-only confirmation of an existing stake before reservation.
 pub fn check_commitment_not_used_in_roots(
     config_base: Option<&Path>,
     slot_base: Option<&Path>,
     target_network: &str,
     commitment: &str,
     leaf: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let target = normalize_network_key(target_network)?;
 
     if let Some(base) = config_base {
         scan_config_root(base, &target, commitment, leaf)?;
     }
     if let Some(slots) = slot_base {
-        scan_slot_root(config_base, slots, &target, commitment, leaf)?;
+        return scan_slot_root(config_base, slots, &target, commitment, leaf);
     }
-    Ok(())
+    Ok(false)
 }
 
-/// Record a registered commitment under `network`'s config directory so future registrations on
-/// other networks refuse reuse even if `identity.json` is later moved or removed.
-pub fn record_registered_commitment(
-    network: &str,
-    commitment: &str,
-    leaf: &str,
-    contract: &str,
-    chain_id: Option<u64>,
-) -> Result<(), String> {
-    let Some(base) = crate::config_file::default_dir() else {
-        return Ok(());
-    };
-    record_registered_commitment_in_root(&base, network, commitment, leaf, contract, chain_id)
-}
-
-/// Pure-path core of [`record_registered_commitment`], for tests.
 pub fn record_registered_commitment_in_root(
     config_base: &Path,
     network: &str,
@@ -345,7 +410,7 @@ pub fn record_registered_commitment_in_root(
     fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     let path = dir.join(REGISTRATIONS_FILE);
 
-    let mut ledger = if path.exists() {
+    let mut ledger = if path_exists_checked(&path)? {
         read_ledger(&path)?
     } else {
         RegistrationLedger {
@@ -356,10 +421,24 @@ pub fn record_registered_commitment_in_root(
     if ledger.version == 0 {
         ledger.version = 1;
     }
-    let already = ledger
-        .registrations
-        .iter()
-        .any(|entry| entry.commitment == commitment && entry.leaf == leaf);
+    let mut already = false;
+    for entry in &ledger.registrations {
+        if entry.commitment == commitment || entry.leaf == leaf {
+            if entry.chain_id != chain_id
+                || chain_id.is_none()
+                || !entry
+                    .contract
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(contract))
+            {
+                return Err(format!(
+                    "commitment already reserved for another chain or contract in {}",
+                    path.display()
+                ));
+            }
+            already |= entry.commitment == commitment && entry.leaf == leaf;
+        }
+    }
     if !already {
         ledger.registrations.push(RegistrationRecord {
             commitment: commitment.to_string(),
@@ -578,9 +657,9 @@ fn scan_slot_root(
     target_network: &str,
     commitment: &str,
     leaf: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if !path_exists_checked(slot_base)? {
-        return Ok(());
+        return Ok(false);
     }
     let commitment_file = format!("{commitment}.json");
     let leaf_file = format!("{leaf}.json");
@@ -622,7 +701,7 @@ fn scan_slot_root(
         }
     }
 
-    // Only a single-network Sepolia upgrade can lack a target reservation.
+    // An ambiguous Sepolia upgrade can recover an existing stake, never create one.
     for candidate in [&commitment_file, &leaf_file] {
         let cursor = slot_base.join(candidate);
         if path_exists_checked(&cursor)? {
@@ -637,6 +716,13 @@ fn scan_slot_root(
                     continue;
                 }
                 if is_default_network(target_network)
+                    && !path_exists_checked(&ledger)?
+                    && (other_network_directory(base, target_network)?
+                        || other_network_directory(slot_base, target_network)?)
+                {
+                    return Ok(true);
+                }
+                if is_default_network(target_network)
                     && !other_network_directory(base, target_network)?
                     && !other_network_directory(slot_base, target_network)?
                 {
@@ -646,7 +732,7 @@ fn scan_slot_root(
             return Err(format!("refusing registration on {target_network}: shared cursor {} has no matching target reservation; check on-chain status with `shadenet member-status` before considering a fresh identity",cursor.display()));
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn read_ledger(path: &Path) -> Result<RegistrationLedger, String> {
@@ -958,24 +1044,24 @@ mod tests {
         let (mat, commitment) = sample_identity(0x99, 8);
 
         reserve_commitment_in_roots(
-            &cfg,
-            Some(&slots),
+            (&cfg, Some(&slots)),
             "sepolia",
             &commitment,
             &mat.leaf,
             "0x1111111111111111111111111111111111111111",
             Some(11155111),
+            || panic!("unexpected recovery"),
         )
         .unwrap();
 
         let err = reserve_commitment_in_roots(
-            &cfg,
-            Some(&slots),
+            (&cfg, Some(&slots)),
             "mainnet",
             &commitment,
             &mat.leaf,
             "0x2222222222222222222222222222222222222222",
             Some(1),
+            || panic!("unexpected recovery"),
         )
         .unwrap_err();
         assert!(err.contains("sepolia") && err.contains("mainnet"), "{err}");
@@ -998,13 +1084,13 @@ mod tests {
         let t1 = thread::spawn(move || {
             b1.wait();
             reserve_commitment_in_roots(
-                &cfg1,
-                Some(&slots1),
+                (&cfg1, Some(&slots1)),
                 "sepolia",
                 &c1,
                 &l1,
                 "0x1111111111111111111111111111111111111111",
                 Some(11155111),
+                || panic!("unexpected recovery"),
             )
         });
 
@@ -1016,13 +1102,13 @@ mod tests {
         let t2 = thread::spawn(move || {
             b2.wait();
             reserve_commitment_in_roots(
-                &cfg2,
-                Some(&slots2),
+                (&cfg2, Some(&slots2)),
                 "mainnet",
                 &c2,
                 &l2,
                 "0x2222222222222222222222222222222222222222",
                 Some(1),
+                || panic!("unexpected recovery"),
             )
         });
 

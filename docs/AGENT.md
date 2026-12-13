@@ -65,7 +65,8 @@ shadenet register-member --identity ~/.config/shadenet/identity.json
 
 With no `--key-file` and no `SHADENET_REGISTER_KEY`, the command pays from a **funding wallet**
 it keeps for this purpose, the way zkAPI's client does: the first run writes an owner-only key
-to `funding.key` next to the identity file (`--funding-key <path>` moves it), then it prints
+to `funding.key` next to the identity file on Sepolia, or in `networks/<key>/` of the config
+directory on another network (`--funding-key <path>` moves it), then it prints
 the wallet's address and one amount to send, the tier's bond plus a gas reserve
 (the smallest of 0.002, 0.004, 0.008 … ETH that covers 1 800 000 gas at the current fee, so
 0.012 ETH in all on Sepolia at quiet fees; what the registration does not spend stays in the

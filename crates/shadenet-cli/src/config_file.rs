@@ -125,12 +125,23 @@ pub fn default_dir_for_network(network: &str) -> Result<Option<PathBuf>, String>
                 && (source == key || key == shadenet::profile::DEFAULT_NETWORK)
             {
                 let dest = shadenet::state_paths::resolve_config_dir(&base, &source)?;
-                return Err(format!("legacy config {} selects {source}; migrate this network's config, identity, proxy-token, funding.key and registration records to {} before continuing", legacy.display(), dest.display()));
+                return Err(format!("legacy config {} selects {source}; run `shadenet migrate-state` to move managed state to {} before continuing", legacy.display(), dest.display()));
             }
             Ok(Some(dir))
         }
         None => Ok(None),
     }
+}
+
+/// The same key must never silently identify two deployments, even on one chain.
+pub(crate) fn bind_managed_state(network: &shadenet::Network) -> Result<(), String> {
+    if let Some(dir) = default_dir_for_network(&network.name)? {
+        shadenet::state_paths::bind_network_dir(&dir, network)?;
+    }
+    if let Some(dir) = shadenet::config::default_cache_dir_for_network(&network.name)? {
+        shadenet::state_paths::bind_network_dir(&dir, network)?;
+    }
+    Ok(())
 }
 
 /// Load `explicit`, else `SHADENET_CONFIG`, else the default file for `sepolia` when it exists.
