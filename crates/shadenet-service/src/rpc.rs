@@ -120,7 +120,8 @@ pub fn parse_urls<'a>(
 
 /// A provider's error message as an error keeps it: hex runs longer than one word replaced by
 /// their length, control characters folded to spaces so it stays one log line, and at most
-/// `MAX_PROVIDER_MESSAGE_CHARS` characters plus a truncation marker.
+/// `MAX_PROVIDER_MESSAGE_CHARS` characters in total. A cut message ends in a truncation marker,
+/// which counts toward that limit.
 fn provider_message(raw: &str) -> String {
     let mut redacted = String::with_capacity(raw.len().min(4 * MAX_PROVIDER_MESSAGE_CHARS));
     let mut rest = raw;
@@ -138,10 +139,16 @@ fn provider_message(raw: &str) -> String {
             rest = &rest[c.len_utf8()..];
         }
     }
-    let mut out: String = redacted.chars().take(MAX_PROVIDER_MESSAGE_CHARS).collect();
-    if redacted.chars().nth(MAX_PROVIDER_MESSAGE_CHARS).is_some() {
-        out.push_str("... [truncated]");
-    }
+    const MARKER: &str = "... [truncated]";
+    let out: String = if redacted.chars().nth(MAX_PROVIDER_MESSAGE_CHARS).is_some() {
+        let kept: String = redacted
+            .chars()
+            .take(MAX_PROVIDER_MESSAGE_CHARS - MARKER.len())
+            .collect();
+        kept + MARKER
+    } else {
+        redacted
+    };
     let out = out.trim().to_string();
     if out.is_empty() {
         "JSON-RPC error".into()
@@ -453,10 +460,23 @@ mod tests {
             provider_message(&echoed),
             "rlp: bad input 0x[8192 hex digits]SECRETWORD"
         );
+        // the limit is the whole message, the truncation marker included
         let long = "x".repeat(4 * MAX_PROVIDER_MESSAGE_CHARS);
         let kept = provider_message(&long);
         assert!(kept.ends_with("... [truncated]"), "{kept}");
-        assert_eq!(kept.chars().count(), MAX_PROVIDER_MESSAGE_CHARS + 15);
+        assert_eq!(kept.chars().count(), MAX_PROVIDER_MESSAGE_CHARS);
+        let exact = "y".repeat(MAX_PROVIDER_MESSAGE_CHARS);
+        assert_eq!(provider_message(&exact), exact);
+        let over = "z".repeat(MAX_PROVIDER_MESSAGE_CHARS + 1);
+        let cut = provider_message(&over);
+        assert!(cut.ends_with("... [truncated]"), "{cut}");
+        assert_eq!(cut.chars().count(), MAX_PROVIDER_MESSAGE_CHARS);
+        // multi-byte characters count as characters, not bytes
+        let wide = "\u{e9}".repeat(2 * MAX_PROVIDER_MESSAGE_CHARS);
+        assert_eq!(
+            provider_message(&wide).chars().count(),
+            MAX_PROVIDER_MESSAGE_CHARS
+        );
     }
 
     #[tokio::test]

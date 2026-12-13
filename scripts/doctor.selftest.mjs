@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -173,8 +173,12 @@ try {
     mkdirSync(bin, { recursive: true });
     const launcher = join(bin, "shade-tree.mjs");
     copyFileSync(join(HERE, "../packages/node/bin/shade-tree.mjs"), launcher);
-    symlinkSync(join(HERE, "../packages/node/lib"), join(bin, "../lib"));
+    // A copy, not a link: the launcher's records then come from the fixture's network/, which
+    // holds the committed records and a contracts-only record made here.
+    cpSync(join(HERE, "../packages/node/lib"), join(bin, "../lib"), { recursive: true });
     copyFileSync(join(HERE, "../package.json"), join(fixture, "package.json"));
+    mkdirSync(join(fixture, "network"));
+    for (const name of ["sepolia", "sepolia-staging"]) symlinkSync(join(HERE, "../network", name), join(fixture, "network", name));
     writeFileSync(join(fixture, "shadenet-elder"), `#!${process.execPath}\nconsole.log(JSON.stringify(process.argv.slice(2)));`, { mode: 0o700 });
     for (const values of [[own.url], [own.url, record.url]]) {
       const child = spawnSync(process.execPath, [launcher, "elder", ...values.flatMap(u => ["--rpc-url", u])], { encoding:"utf8", env:{ PATH:fixture, SHADENET_RPC_URL:"inherited", SHADE_TREE_RPC_URL:"also-inherited" } });
@@ -185,7 +189,7 @@ try {
     // deployment.json path, which `Network::resolve` reads, plus the record's chain ID. The RPC list
     // is left for the Elder to take from that record, so it is not an explicit override.
     writeFileSync(join(fixture, "shadenet-elder"), `#!${process.execPath}\nconsole.log(JSON.stringify(["SHADE_TREE_NETWORK","SHADENET_NETWORK","SHADE_TREE_RPC_URL","SHADE_TREE_CHAIN_ID"].map(k => process.env[k] ?? null)));`);
-    const staging = join(HERE, "../network/sepolia-staging/deployment.json");
+    const staging = join(fixture, "network/sepolia-staging/deployment.json");
     for (const [cmd, env] of [["elder", {}], ["bootnode", {}], ["elder", { SHADENET_NETWORK: "sepolia-staging" }]]) {
       const child = spawnSync(process.execPath, [launcher, cmd, "--network", "sepolia-staging"], {
         encoding: "utf8", env: { PATH: fixture, ...env },
@@ -193,6 +197,70 @@ try {
       assert.equal(child.status, 0, child.stderr);
       assert.deepEqual(JSON.parse(child.stdout), [staging, env.SHADENET_NETWORK ? staging : null, null, "11155111"]);
     }
+    // The current prefix alone, with no --network, names the record the same way for both
+    // spellings of the command: the Elder gets the record's path under both prefixes and its chain.
+    for (const cmd of ["elder", "bootnode"]) {
+      const child = spawnSync(process.execPath, [launcher, cmd], { encoding: "utf8", env: { PATH: fixture, SHADENET_NETWORK: "sepolia-staging" } });
+      assert.equal(child.status, 0, `${cmd}: ${child.stderr}`);
+      assert.deepEqual(JSON.parse(child.stdout), [staging, staging, null, "11155111"], cmd);
+    }
+    // Two different names under the two prefixes stop in the launcher, before a child starts,
+    // as the Elder itself would refuse them; nothing is filled from either record.
+    for (const [argv, env] of [[["--network", "sepolia"], { SHADENET_NETWORK: "sepolia-staging" }], [[], { SHADENET_NETWORK: "sepolia-staging", SHADE_TREE_NETWORK: "sepolia" }]]) {
+      for (const cmd of ["elder", "bootnode"]) {
+        const child = spawnSync(process.execPath, [launcher, cmd, ...argv], { encoding: "utf8", env: { PATH: fixture, ...env } });
+        assert.equal(child.status, 1, `${cmd} ${argv}: ${child.stdout}${child.stderr}`);
+        assert.equal(child.stdout, "");
+        assert.ok(child.stderr.includes("SHADENET_NETWORK and SHADE_TREE_NETWORK are both set to different values; unset one"), child.stderr);
+      }
+    }
+    // A path is not a record name: it reaches the Elder unchanged under the prefix it came in
+    // on, and the launcher fills nothing (the Elder reads chain and list from the file itself).
+    const committed = join(HERE, "../network/sepolia-staging/deployment.json");
+    for (const [argv, env, want] of [
+      [[], { SHADENET_NETWORK: committed }, [null, committed, null, null]],
+      [["--network", committed], {}, [committed, null, null, null]],
+      [["--network", committed], { SHADENET_NETWORK: committed }, [committed, committed, null, null]],
+    ]) {
+      const child = spawnSync(process.execPath, [launcher, "elder", ...argv], { encoding: "utf8", env: { PATH: fixture, ...env } });
+      assert.equal(child.status, 0, child.stderr);
+      assert.deepEqual(JSON.parse(child.stdout), want);
+    }
+    // A record with contracts.json and no deployment.json: the launcher passes no name on, so
+    // the record's registry, RPC and chain must all arrive as variables. Without the chain an
+    // onchain Elder refuses to start.
+    const registry = "0x" + "ab".repeat(20);
+    mkdirSync(join(fixture, "network/contracts-only"));
+    const contractsRecord = { network: "contracts-only", chainId: 17000, status: "live", rpcUrl: "https://rpc.example.test", contracts: { gatewayRegistry: registry, stakedReputationSet: null } };
+    writeFileSync(join(fixture, "network/contracts-only/contracts.json"), JSON.stringify(contractsRecord));
+    const KEYS = ["SHADE_TREE_NETWORK", "SHADENET_NETWORK", "SHADE_TREE_RPC_URL", "SHADENET_RPC_URL", "SHADE_TREE_CHAIN_ID", "SHADENET_CHAIN_ID", "SHADE_TREE_GATEWAY_REGISTRY"];
+    writeFileSync(join(fixture, "shadenet-elder"), `#!${process.execPath}\nconsole.log(JSON.stringify({ argv: process.argv.slice(2), env: Object.fromEntries(${JSON.stringify(KEYS)}.map(k => [k, process.env[k] ?? null])) }));`);
+    const launch = (cmd, argv, env) => {
+      const child = spawnSync(process.execPath, [launcher, cmd, ...argv], { encoding: "utf8", env: { PATH: fixture, ...env } });
+      assert.equal(child.status, 0, `${cmd} ${argv}: ${child.stderr}`);
+      return JSON.parse(child.stdout);
+    };
+    const none = Object.fromEntries(KEYS.map((k) => [k, null]));
+    const fromRecord = { ...none, SHADE_TREE_RPC_URL: "https://rpc.example.test", SHADE_TREE_CHAIN_ID: "17000", SHADE_TREE_GATEWAY_REGISTRY: registry };
+    for (const cmd of ["elder", "bootnode"]) {
+      for (const [argv, env] of [[["--network", "contracts-only"], {}], [[], { SHADENET_NETWORK: "contracts-only" }]]) {
+        const got = launch(cmd, argv, env);
+        assert.deepEqual(got, { argv: ["run"], env: fromRecord }, `${cmd} ${argv} ${JSON.stringify(env)}`);
+      }
+    }
+    // An explicit chain under either prefix is kept and the record's is not added beside it.
+    assert.deepEqual(launch("elder", ["--network", "contracts-only"], { SHADENET_CHAIN_ID: "5" }).env, { ...fromRecord, SHADE_TREE_CHAIN_ID: null, SHADENET_CHAIN_ID: "5" });
+    assert.deepEqual(launch("elder", ["--network", "contracts-only"], { SHADE_TREE_CHAIN_ID: "5" }).env, { ...fromRecord, SHADE_TREE_CHAIN_ID: "5" });
+    // An explicit RPC list wins over the record's while the record's chain still arrives.
+    assert.deepEqual(launch("elder", ["--network", "contracts-only", "--rpc-url", own.url], {}), { argv: ["run", `--rpc-url=${own.url}`], env: { ...fromRecord, SHADE_TREE_RPC_URL: null } });
+    assert.deepEqual(launch("bootnode", [], { SHADENET_NETWORK: "contracts-only", SHADENET_RPC_URL: own.url }).env, { ...fromRecord, SHADE_TREE_RPC_URL: null, SHADENET_RPC_URL: own.url });
+    assert.deepEqual(launch("elder", ["--network", "contracts-only"], { SHADE_TREE_RPC_URL: own.url }).env, { ...fromRecord, SHADE_TREE_RPC_URL: own.url });
+    // A retired contracts record configures nothing, the chain included.
+    writeFileSync(join(fixture, "network/contracts-only/contracts.json"), JSON.stringify({ ...contractsRecord, status: "retired" }));
+    const retired = spawnSync(process.execPath, [launcher, "elder", "--network", "contracts-only"], { encoding: "utf8", env: { PATH: fixture } });
+    assert.equal(retired.status, 1, retired.stdout);
+    assert.equal(retired.stdout, "");
+    assert.ok(retired.stderr.includes("retired deployment record"), retired.stderr);
   } finally { rmSync(fixture, { recursive:true, force:true }); }
   const quiet = await doctor([], base);
   assert.ok(quiet.out.includes("  ok   rpc: none configured, nothing to test"), quiet.out);

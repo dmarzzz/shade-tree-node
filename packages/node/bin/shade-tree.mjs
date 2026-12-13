@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { delimiter, dirname, join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import { validateConfig, formatErrors } from "../lib/config.mjs";
-import { applyClientNetworkEnv, applyNetworkEnv, isNetworkName, networkDir, DEFAULT_CLIENT_NETWORK } from "../lib/network-record.mjs";
+import { applyClientNetworkEnv, applyNetworkEnv, isNetworkName, loadNetworkRecords, networkDir, DEFAULT_CLIENT_NETWORK } from "../lib/network-record.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "../../..");
@@ -469,9 +469,35 @@ async function main() {
   // services never inherit that client default.
   const role = COMMAND_ROLE[cmd];
   const usesClientNetwork = role === "client" || ["enroll", "identity", "register-member"].includes(cmd);
-  if (env.SHADE_TREE_NETWORK || usesClientNetwork) {
+  // The native Elder reads the record name under either prefix and refuses two different values,
+  // so the launcher does the same before it fills defaults: a name set only as SHADENET_NETWORK
+  // gets the record defaults below, a disagreement stops here with the Elder's own wording, and a
+  // path (not a record name) is left for the Elder's `Network::resolve` untouched.
+  const elder = entry.bin === "shadenet-elder";
+  if (elder) {
+    const current = env.SHADENET_NETWORK, legacy = env.SHADE_TREE_NETWORK;
+    if (current !== undefined && legacy !== undefined && current !== legacy) {
+      console.error(`shade-tree ${cmd}: SHADENET_NETWORK and SHADE_TREE_NETWORK are both set to different values; unset one`);
+      process.exit(1);
+    }
+    if (legacy === undefined && isNetworkName(current)) env.SHADE_TREE_NETWORK = current;
+  }
+  const elderPath = elder && Boolean(env.SHADE_TREE_NETWORK) && !isNetworkName(env.SHADE_TREE_NETWORK);
+  if ((env.SHADE_TREE_NETWORK && !elderPath) || usesClientNetwork) {
     try {
       const filled = usesClientNetwork ? applyClientNetworkEnv(env) : applyNetworkEnv(env);
+      // A record without deployment.json gives the Elder its registry and RPC list from
+      // contracts.json but, passing no name on (below), no chain: the onchain Elder would then
+      // refuse to start for want of a chain ID. The contracts record's chain fills it, unless
+      // either prefix already names one. A retired contracts record configures nothing.
+      if (elder && !existsSync(join(networkDir(env.SHADE_TREE_NETWORK), "deployment.json"))) {
+        const unset = (v) => v === undefined || String(v).trim() === "";
+        const { contracts } = loadNetworkRecords(env.SHADE_TREE_NETWORK);
+        if (contracts && contracts.status !== "retired" && unset(env.SHADE_TREE_CHAIN_ID) && unset(env.SHADENET_CHAIN_ID)) {
+          env.SHADE_TREE_CHAIN_ID = String(contracts.chainId);
+          filled.push("SHADE_TREE_CHAIN_ID");
+        }
+      }
       if (filled.length) {
         const network = env.SHADE_TREE_NETWORK || DEFAULT_CLIENT_NETWORK;
         console.error(`shade-tree ${cmd}: network "${network}" supplied ${filled.join(", ")}`);
@@ -509,7 +535,8 @@ async function main() {
   // name (`--network sepolia-staging`) would take its registry from the record here and then fail
   // there with `invalid stake network record`. Hand it the record's deployment.json instead: it
   // reads the chain ID and RPC list from the same file, and an explicit list still wins. A record
-  // without deployment.json keeps the list and chain ID filled above and passes no name.
+  // without deployment.json keeps the registry, list and contracts chain ID filled above and
+  // passes no name.
   if (entry.bin === "shadenet-elder" && isNetworkName(env.SHADE_TREE_NETWORK)) {
     const name = env.SHADE_TREE_NETWORK;
     const path = join(networkDir(name), "deployment.json");
