@@ -13,9 +13,9 @@ import { spawn } from "node:child_process";
 import { createConnection } from "node:net";
 import { fileURLToPath } from "node:url";
 import { delimiter, dirname, join } from "node:path";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { validateConfig, formatErrors } from "../lib/config.mjs";
-import { applyClientNetworkEnv, applyNetworkEnv, isNetworkName, loadNetworkRecords, networkDir, DEFAULT_CLIENT_NETWORK } from "../lib/network-record.mjs";
+import { applyClientNetworkEnv, applyNetworkEnv, isNetworkName, loadNetworkRecords, networkDir, validateDeploymentRecord, DEFAULT_CLIENT_NETWORK } from "../lib/network-record.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "../../..");
@@ -471,27 +471,45 @@ async function main() {
   const usesClientNetwork = role === "client" || ["enroll", "identity", "register-member"].includes(cmd);
   // The native Elder reads the record name under either prefix and refuses two different values,
   // so the launcher does the same before it fills defaults: a name set only as SHADENET_NETWORK
-  // gets the record defaults below, a disagreement stops here with the Elder's own wording, and a
-  // path (not a record name) is left for the Elder's `Network::resolve` untouched.
+  // gets the record defaults below, and a disagreement stops here with the Elder's own wording. A
+  // blank value counts as unset and is dropped, so it cannot conflict with the other prefix.
+  // Anything that is not a record name must be a deployment file, or a directory holding one, as
+  // `Network::resolve` reads it. The Elder reads that file only for onchain stake and otherwise
+  // ignores it, so the launcher checks it here: a typo, a missing path or a broken, retired or
+  // pending record stops before the Elder starts. The path is passed on and supplies nothing else.
   const elder = entry.bin === "shadenet-elder";
+  const unset = (v) => v === undefined || v === null || String(v).trim() === "";
   if (elder) {
+    for (const key of ["SHADENET_NETWORK", "SHADE_TREE_NETWORK"]) if (Object.hasOwn(env, key) && unset(env[key])) delete env[key];
     const current = env.SHADENET_NETWORK, legacy = env.SHADE_TREE_NETWORK;
     if (current !== undefined && legacy !== undefined && current !== legacy) {
       console.error(`shade-tree ${cmd}: SHADENET_NETWORK and SHADE_TREE_NETWORK are both set to different values; unset one`);
       process.exit(1);
     }
-    if (legacy === undefined && isNetworkName(current)) env.SHADE_TREE_NETWORK = current;
+    const spec = current ?? legacy;
+    if (spec !== undefined && !isNetworkName(spec)) {
+      try { checkDeploymentPath(spec); } catch (e) {
+        console.error(`shade-tree ${cmd}: ${current !== undefined ? "SHADENET_NETWORK" : "SHADE_TREE_NETWORK"}=${spec}: ${e.message}`);
+        process.exit(1);
+      }
+    } else if (legacy === undefined && current !== undefined) env.SHADE_TREE_NETWORK = current;
   }
   const elderPath = elder && Boolean(env.SHADE_TREE_NETWORK) && !isNetworkName(env.SHADE_TREE_NETWORK);
   if ((env.SHADE_TREE_NETWORK && !elderPath) || usesClientNetwork) {
     try {
       const filled = usesClientNetwork ? applyClientNetworkEnv(env) : applyNetworkEnv(env);
+      // The Elder reads SHADENET_<name> before SHADE_TREE_<name> and refuses two different values,
+      // so a record default never goes beside an explicit current-prefix value: the explicit one wins.
+      if (elder) {
+        for (let i = filled.length - 1; i >= 0; i--) {
+          if (!unset(env[`SHADENET_${filled[i].slice("SHADE_TREE_".length)}`])) { delete env[filled[i]]; filled.splice(i, 1); }
+        }
+      }
       // A record without deployment.json gives the Elder its registry and RPC list from
       // contracts.json but, passing no name on (below), no chain: the onchain Elder would then
       // refuse to start for want of a chain ID. The contracts record's chain fills it, unless
       // either prefix already names one. A retired contracts record configures nothing.
       if (elder && !existsSync(join(networkDir(env.SHADE_TREE_NETWORK), "deployment.json"))) {
-        const unset = (v) => v === undefined || String(v).trim() === "";
         const { contracts } = loadNetworkRecords(env.SHADE_TREE_NETWORK);
         if (contracts && contracts.status !== "retired" && unset(env.SHADE_TREE_CHAIN_ID) && unset(env.SHADENET_CHAIN_ID)) {
           env.SHADE_TREE_CHAIN_ID = String(contracts.chainId);
@@ -546,9 +564,23 @@ async function main() {
     } else {
       delete env.SHADE_TREE_NETWORK;
       if (env.SHADENET_NETWORK === name) delete env.SHADENET_NETWORK;
-      if (!rpcArgs.length && env.SHADE_TREE_RPC_URL === undefined && env.SHADENET_RPC_URL === undefined && recordRpc !== undefined) {
+      if (!rpcArgs.length && unset(env.SHADE_TREE_RPC_URL) && unset(env.SHADENET_RPC_URL) && recordRpc !== undefined) {
         env.SHADE_TREE_RPC_URL = recordRpc;
       }
+    }
+  }
+
+  // The Elder compares the two spellings of a variable as raw strings before it trims them, while
+  // the launcher counts a blank value as unset. So wherever one spelling is blank, it goes: a filled
+  // default never meets a blank alias in the child, and two different non-blank values are still
+  // left for the Elder to refuse with its own message.
+  if (elder) {
+    for (const key of Object.keys(env)) {
+      if (!key.startsWith("SHADE_TREE_")) continue;
+      const alias = `SHADENET_${key.slice("SHADE_TREE_".length)}`;
+      if (!Object.hasOwn(env, alias)) continue;
+      if (unset(env[alias])) delete env[alias];
+      else if (unset(env[key])) delete env[key];
     }
   }
 
@@ -557,6 +589,26 @@ async function main() {
     : [process.execPath, join(ROOT, entry.script), ...(entry.prepend || [])];
   const child = spawn(program, [...prefix, ...positionals, ...passthrough], { stdio: "inherit", env });
   forwardChild(child, `shade-tree ${cmd}`);
+}
+
+// What `Network::resolve` takes besides a name: a deployment file, or a directory holding
+// `deployment.json`, relative to the working directory the Elder inherits. The record must pass
+// the deployment schema and be live, the only status the Elder's reader accepts.
+function checkDeploymentPath(spec) {
+  const given = spec.trim();
+  const dir = existsSync(given) && statSync(given).isDirectory();
+  const file = dir ? join(given, "deployment.json") : given;
+  if (!existsSync(file) || !statSync(file).isFile()) {
+    throw new Error(dir
+      ? "the directory holds no deployment.json"
+      : "not a network record name ([a-z0-9-]) and no such deployment file or directory");
+  }
+  let record;
+  try { record = JSON.parse(readFileSync(file, "utf8")); } catch (e) { throw new Error(`${file}: invalid JSON (${e.message})`); }
+  const result = validateDeploymentRecord(record);
+  if (!result.ok) throw new Error(`${file}: invalid record\n${result.errors.map((e) => `  ${e.field}: ${e.problem}`).join("\n")}`);
+  if (record.status === "retired") throw new Error(`${file}: retired deployment record; select a current v4 record`);
+  if (record.status !== "live") throw new Error(`${file}: deployment record is ${record.status}; the Elder reads only a live one`);
 }
 
 // The node and the Elder are Rust binaries (ADR 0014, ADR 0015): a build in this checkout first,

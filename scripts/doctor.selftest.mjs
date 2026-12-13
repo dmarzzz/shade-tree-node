@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -226,6 +226,59 @@ try {
       assert.equal(child.status, 0, child.stderr);
       assert.deepEqual(JSON.parse(child.stdout), want);
     }
+    // A blank value under the other prefix is unset, not a second value: no conflict, and the
+    // blank spelling does not reach the Elder. A directory holding deployment.json is a path too.
+    for (const [argv, env, want] of [
+      [["--network", committed], { SHADENET_NETWORK: "" }, [committed, null, null, null]],
+      [[], { SHADENET_NETWORK: committed, SHADE_TREE_NETWORK: "  " }, [null, committed, null, null]],
+      [[], { SHADENET_NETWORK: " ", SHADE_TREE_NETWORK: "sepolia-staging" }, [staging, null, null, "11155111"]],
+      [["--network", dirname(committed)], {}, [dirname(committed), null, null, null]],
+    ]) {
+      const child = spawnSync(process.execPath, [launcher, "elder", ...argv], { encoding: "utf8", env: { PATH: fixture, ...env } });
+      assert.equal(child.status, 0, `${argv} ${JSON.stringify(env)}: ${child.stderr}`);
+      assert.deepEqual(JSON.parse(child.stdout), want, `${argv} ${JSON.stringify(env)}`);
+    }
+    // Not a record name and not a live deployment file: refused before a child starts, even with
+    // no registry or stake mode set, where the Elder itself would never read the file.
+    const badRecords = join(fixture, "bad-records");
+    mkdirSync(join(badRecords, "empty-dir"), { recursive: true });
+    const stagingRecord = JSON.parse(readFileSync(committed, "utf8"));
+    writeFileSync(join(badRecords, "malformed.json"), "{not json");
+    writeFileSync(join(badRecords, "schema.json"), JSON.stringify({ ...stagingRecord, schemaVersion: 7 }));
+    writeFileSync(join(badRecords, "retired.json"), JSON.stringify({ ...stagingRecord, status: "retired" }));
+    writeFileSync(join(badRecords, "pending.json"), JSON.stringify({ ...stagingRecord, status: "pending" }));
+    const refused = (cmd, argv, env, want) => {
+      const child = spawnSync(process.execPath, [launcher, cmd, ...argv], { encoding: "utf8", cwd: fixture, env: { PATH: fixture, ...env } });
+      assert.equal(child.status, 1, `${cmd} ${argv} ${JSON.stringify(env)}: ${child.stdout}${child.stderr}`);
+      assert.equal(child.stdout, "", "no child started");
+      assert.match(child.stderr, want, `${cmd} ${argv} ${JSON.stringify(env)}`);
+    };
+    const notFound = /no such deployment file or directory/;
+    for (const cmd of ["elder", "bootnode"]) {
+      refused(cmd, ["--network", "sepolia_staging"], {}, /SHADE_TREE_NETWORK=sepolia_staging: not a network record name/);
+      refused(cmd, [], { SHADE_TREE_NETWORK: "sepolia_staging" }, /SHADE_TREE_NETWORK=sepolia_staging: not a network record name/);
+      refused(cmd, [], { SHADENET_NETWORK: "sepolia_staging" }, /SHADENET_NETWORK=sepolia_staging: not a network record name/);
+      refused(cmd, ["--network", "./missing/deployment.json"], {}, notFound);
+      refused(cmd, [], { SHADENET_NETWORK: "./missing/deployment.json" }, notFound);
+      refused(cmd, ["--network", "./bad-records/empty-dir"], {}, /holds no deployment\.json/);
+      refused(cmd, ["--network", "./bad-records/malformed.json"], {}, /invalid JSON/);
+      refused(cmd, [], { SHADENET_NETWORK: "./bad-records/schema.json" }, /invalid record\n  schemaVersion: must be 1 or 2/);
+      refused(cmd, ["--network", "./bad-records/retired.json"], {}, /retired deployment record/);
+      refused(cmd, [], { SHADE_TREE_NETWORK: join(badRecords, "retired.json") }, /retired deployment record/);
+      refused(cmd, ["--network", "./bad-records/pending.json"], {}, /deployment record is pending/);
+    }
+    // A valid path with an explicit registry: the path and the registry reach the Elder as
+    // given. The path supplies no registry and no chain of its own; the Elder reads the file.
+    writeFileSync(join(fixture, "shadenet-elder"), `#!${process.execPath}\nconsole.log(JSON.stringify(["SHADE_TREE_NETWORK","SHADENET_NETWORK","SHADE_TREE_GATEWAY_REGISTRY","SHADE_TREE_CHAIN_ID","SHADE_TREE_RPC_URL"].map(k => process.env[k] ?? null)));`);
+    const explicitRegistry = "0x" + "cd".repeat(20);
+    for (const [argv, env, want] of [
+      [["--network", committed], { SHADE_TREE_GATEWAY_REGISTRY: explicitRegistry }, [committed, null, explicitRegistry, null, null]],
+      [[], { SHADENET_NETWORK: committed, SHADE_TREE_NETWORK: "", SHADE_TREE_GATEWAY_REGISTRY: explicitRegistry }, [null, committed, explicitRegistry, null, null]],
+    ]) {
+      const child = spawnSync(process.execPath, [launcher, "elder", ...argv], { encoding: "utf8", env: { PATH: fixture, ...env } });
+      assert.equal(child.status, 0, child.stderr);
+      assert.deepEqual(JSON.parse(child.stdout), want);
+    }
     // A record with contracts.json and no deployment.json: the launcher passes no name on, so
     // the record's registry, RPC and chain must all arrive as variables. Without the chain an
     // onchain Elder refuses to start.
@@ -251,6 +304,23 @@ try {
     // An explicit chain under either prefix is kept and the record's is not added beside it.
     assert.deepEqual(launch("elder", ["--network", "contracts-only"], { SHADENET_CHAIN_ID: "5" }).env, { ...fromRecord, SHADE_TREE_CHAIN_ID: null, SHADENET_CHAIN_ID: "5" });
     assert.deepEqual(launch("elder", ["--network", "contracts-only"], { SHADE_TREE_CHAIN_ID: "5" }).env, { ...fromRecord, SHADE_TREE_CHAIN_ID: "5" });
+    // A blank chain under either prefix is unset: the record's chain fills the legacy one and the
+    // blank spelling is removed, since the Elder compares the raw strings and would refuse ""
+    // beside "17000" as two different values.
+    for (const env of [{ SHADENET_CHAIN_ID: "" }, { SHADENET_CHAIN_ID: "   " }, { SHADENET_CHAIN_ID: "", SHADE_TREE_CHAIN_ID: "" }, { SHADENET_CHAIN_ID: " ", SHADE_TREE_CHAIN_ID: "\t" }, { SHADE_TREE_CHAIN_ID: "" }]) {
+      for (const [cmd, argv, extra] of [["elder", ["--network", "contracts-only"], {}], ["bootnode", [], { SHADENET_NETWORK: "contracts-only" }]]) {
+        assert.deepEqual(launch(cmd, argv, { ...extra, ...env }).env, fromRecord, `${cmd} ${JSON.stringify(env)}`);
+      }
+    }
+    // The same for the RPC list and the registry: a blank current spelling is dropped and the
+    // record fills the legacy one.
+    assert.deepEqual(launch("elder", ["--network", "contracts-only"], { SHADENET_RPC_URL: " ", SHADENET_GATEWAY_REGISTRY: "" }).env, fromRecord);
+    // An explicit current-prefix registry wins over the record's, which is then not filled beside it.
+    const ownRegistry = "0x" + "ef".repeat(20);
+    assert.deepEqual(launch("elder", ["--network", "contracts-only"], { SHADENET_GATEWAY_REGISTRY: ownRegistry }).env, { ...fromRecord, SHADE_TREE_GATEWAY_REGISTRY: null });
+    // Two different non-blank chains are the operator's conflict, not the launcher's: both reach
+    // the Elder unchanged, which refuses them with its own message.
+    assert.deepEqual(launch("elder", ["--network", "contracts-only"], { SHADENET_CHAIN_ID: "5", SHADE_TREE_CHAIN_ID: "7" }).env, { ...fromRecord, SHADE_TREE_CHAIN_ID: "7", SHADENET_CHAIN_ID: "5" });
     // An explicit RPC list wins over the record's while the record's chain still arrives.
     assert.deepEqual(launch("elder", ["--network", "contracts-only", "--rpc-url", own.url], {}), { argv: ["run", `--rpc-url=${own.url}`], env: { ...fromRecord, SHADE_TREE_RPC_URL: null } });
     assert.deepEqual(launch("bootnode", [], { SHADENET_NETWORK: "contracts-only", SHADENET_RPC_URL: own.url }).env, { ...fromRecord, SHADE_TREE_RPC_URL: null, SHADENET_RPC_URL: own.url });
