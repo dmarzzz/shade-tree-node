@@ -37,6 +37,8 @@ serde_json = "1"
 clap = { version = "4", features = ["derive", "wrap_help", "string"] }
 thiserror = "2"
 tracing = "0.1"
+# Exclusive, private snapshot files in the destination directory, with cleanup on failure.
+tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 # SIGTERM to the tor child, free disk space for `check`

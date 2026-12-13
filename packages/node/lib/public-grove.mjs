@@ -12,7 +12,7 @@ import {
   verify as verifyBytes,
 } from "node:crypto";
 import { GROVE_RELAY_SCHEMA, validPublicRelay } from "./relay-telemetry.mjs";
-import { onchainSigningPayload, validPublicOnchainActivity } from "./grove-onchain.mjs";
+import { groveChainId, onchainSigningPayload, validPublicOnchainActivity } from "./grove-onchain.mjs";
 
 export const GROVE_SCHEMA = "shade-tree-public-grove-v1";
 export const GROVE_SCHEMA_V2 = GROVE_RELAY_SCHEMA;
@@ -122,7 +122,7 @@ export function buildPublicGroveSnapshot({
 
   if (relay !== null && !validPublicRelay(relay, { observedAt: observed })) throw new Error("invalid public relay aggregate");
   if (onchain !== null && relay === null) throw new Error("Grove v2 onchain activity requires the v2 relay envelope");
-  if (onchain !== null && !validPublicOnchainActivity(onchain, { observedAt: observed })) throw new Error("invalid public onchain aggregate");
+  if (onchain !== null && !validPublicOnchainActivity(onchain, { observedAt: observed, expectedChainId: groveChainId(publicNetwork) })) throw new Error("invalid public onchain aggregate");
   return {
     schema: relay === null ? GROVE_SCHEMA : GROVE_SCHEMA_V2,
     network: publicNetwork,

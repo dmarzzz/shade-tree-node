@@ -19,6 +19,7 @@ services:
       # SHADENET_CONNS: "1024"
       # SHADENET_SESSIONS: "256"
       # SHADENET_BANDWIDTH: "2m"      # bytes per second across every tunnel; unset = unlimited
+      # SHADENET_EGRESS_JITTER_MS: "250"   # each tunnel waits a random 0..N ms before its first response bytes; unset = off
       # SHADENET_DENY_FILE: /blocklists/hosts.txt   # hosts-format blocklist, mounted read-only
       # SHADENET_CANARY: "on"
       # SHADENET_REGION: eu

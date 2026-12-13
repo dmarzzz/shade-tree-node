@@ -9,9 +9,15 @@
 // only the secret-holder can ever spend or exit it. In production the bond is
 // funded from a Layer-0 shielded (Railgun / Privacy Pools) fresh address so the
 // funding identity never links to the member (R1). For the local anvil demo we
-// fund from a well-known anvil dev key.
+// fund from a well-known anvil dev key: only on a local development chain, which is a loopback
+// RPC that reports chain id 31337. The host alone is not enough (#478 MN1): a mainnet or Sepolia
+// node of one's own listens on 127.0.0.1 too, and there the funding wallet below pays.
 //
-// With no SHADE_TREE_REGISTER_KEY on a remote RPC, the command pays from a funding wallet of its
+// The chain is checked before any key is chosen (packages/node/lib/registration-chain.mjs):
+// SHADE_TREE_CHAIN_ID, the selected network record or a local deploy file names it, and a
+// contract given with no network is held to the bundled network's chain.
+//
+// With no SHADE_TREE_REGISTER_KEY off a development chain, the command pays from a funding wallet of its
 // own, the way zkAPI's client and the Rust `shadenet register-member` do: it creates an
 // owner-only key at --funding-key (SHADE_TREE_FUNDING_KEY; default
 // $XDG_CONFIG_HOME/shade-tree/funding.key, i.e. ~/.config/shade-tree/funding.key, so the same
@@ -32,7 +38,8 @@
 // Config (all overridable by env; defaults read contracts/deployed.local.json):
 //   SHADE_TREE_RPC_URL        JSON-RPC endpoint         (default: deployed.rpcUrl or anvil)
 //   SHADE_TREE_GROUP_CONTRACT StakedReputationSet addr  (default: deployed.StakedReputationSet)
-//   SHADE_TREE_REGISTER_KEY   funding private key       (default: anvil account #0)
+//   SHADE_TREE_REGISTER_KEY   funding private key       (default: anvil account #0 on a loopback RPC with chain id 31337; else the funding wallet)
+//   SHADE_TREE_CHAIN_ID       chain the RPC must report (default: the network record's; see above)
 //   SHADE_TREE_LIMIT          tier limit (== --limit)   (default: 8)
 //   SHADE_TREE_BOND           bond in wei               (default: on-chain bondFor(limit) / BOND())
 //   SHADE_TREE_FUNDING_KEY    funding wallet key file   (default: ~/.config/shade-tree/funding.key; == --funding-key)
@@ -47,7 +54,8 @@ import { dirname, join } from "node:path";
 import { poseidon2 } from "poseidon-lite";
 import { normLimit, K_SLOTS, FIELD } from "../packages/node/lib/rln.mjs";
 import { parseContractList } from "../packages/node/lib/root-provider.mjs";
-import { isLoopbackRpcUrl, makeBoundedJsonRpcProvider, requireRpcChainId, waitForTransactionReceipt } from "../packages/node/lib/rpc-safety.mjs";
+import { isDevChain, makeBoundedJsonRpcProvider, waitForTransactionReceipt } from "../packages/node/lib/rpc-safety.mjs";
+import { requireRegistrationChain } from "../packages/node/lib/registration-chain.mjs";
 import {
   DEFAULT_FUNDING_POLL_MS,
   DEFAULT_WAIT_TIMEOUT_SECS,
@@ -66,7 +74,8 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DEPLOYED_PATH = join(HERE, "..", "contracts", "deployed.local.json");
 
-// anvil's deterministic account #0 — dev only, funded on a fresh anvil.
+// anvil's deterministic account #0: dev only, funded on a fresh anvil. Selected only on a
+// local development chain (isDevChain), never by the RPC's host alone.
 const ANVIL_KEY_0 = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
 
 async function readDeployed() {
@@ -127,13 +136,6 @@ async function main() {
   // SHADE_TREE_GROUP_CONTRACT may be a comma list since T-FEAT-7 (several sets trusted by the gateway);
   // a stake goes to the FIRST — the canonical staked set. (Paid access is inserted by the operator, docs/PAYMENTS.md.)
   const address = parseContractList(process.env.SHADE_TREE_GROUP_CONTRACT)[0] || deployed.StakedReputationSet || deployed.address;
-  // An explicit key, the public Anvil key on a loopback RPC, or (remote, no key) the funding wallet.
-  let key = process.env.SHADE_TREE_REGISTER_KEY || (isLoopbackRpcUrl(rpcUrl) ? ANVIL_KEY_0 : null);
-  let funding = null;
-  if (!key) {
-    funding = loadOrCreateFundingWallet(FUNDING_KEY_PATH);
-    key = funding.key;
-  }
   if (!address) {
     console.error("no StakedReputationSet address: set SHADE_TREE_GROUP_CONTRACT or write contracts/deployed.local.json");
     process.exit(1);
@@ -148,10 +150,22 @@ async function main() {
   }
 
   const provider = await makeBoundedJsonRpcProvider(ethers, rpcUrl);
-  const expectedChainId = process.env.SHADE_TREE_CHAIN_ID || deployed.chainId || null;
-  if (expectedChainId != null && expectedChainId !== "") {
-    const actual = (await provider.getNetwork()).chainId;
-    requireRpcChainId(actual, expectedChainId, { label: "staking RPC" });
+  // The chain is settled first: a wrong chain is refused before a key is chosen or a funding
+  // wallet is created.
+  const chainId = requireRegistrationChain({
+    rpcUrl,
+    actual: (await provider.getNetwork()).chainId,
+    deployedChainId: deployed.chainId,
+    label: "staking RPC",
+  });
+  // An explicit key; the public Anvil key on a local development chain (a loopback RPC that
+  // reports chain id 31337) and nowhere else; otherwise the funding wallet. A loopback RPC on
+  // any other chain is a node of one's own for a real network.
+  let key = process.env.SHADE_TREE_REGISTER_KEY || (isDevChain(rpcUrl, chainId) ? ANVIL_KEY_0 : null);
+  let funding = null;
+  if (!key) {
+    funding = loadOrCreateFundingWallet(FUNDING_KEY_PATH);
+    key = funding.key;
   }
   const wallet = new ethers.Wallet(key, provider);
   const abi = [

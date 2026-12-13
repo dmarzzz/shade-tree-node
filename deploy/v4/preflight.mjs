@@ -12,6 +12,7 @@ import { AbiCoder, Interface } from "ethers";
 import { isOnion, isEd25519PubHex, isEthAddress } from "../../packages/node/lib/config.mjs";
 import { isNetworkName } from "../../packages/node/lib/network-record.mjs";
 import { jsonRpcCall } from "../../packages/node/lib/rpc-safety.mjs";
+import { stakeProfileAllowsChain, stakeProfileChains } from "../../packages/node/lib/stake-profiles.mjs";
 import { artifactIdOf, isArtifactId } from "../../packages/node/lib/zk-artifacts.mjs";
 
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -46,7 +47,7 @@ function validateStakedProfile(root, rate, bad) {
   const tiersOk = limits.length > 0 && limits.includes(8)
     && root.tiers.every((tier, i) => Number.isInteger(tier?.limit) && tier.limit >= 1 && tier.limit <= 65535
       && /^[1-9][0-9]*$/.test(tier.bondWei || "") && (i === 0 || tier.limit > root.tiers[i - 1].limit));
-  if (root.chainId !== 11155111) bad("admission.roots.staked.chainId", "public-stake-v1 is Sepolia-only");
+  if (!stakeProfileAllowsChain(root.profile, root.chainId)) bad("admission.roots.staked.chainId", `public-stake-v1 allows only chain ids ${stakeProfileChains(root.profile).join(", ")}`);
   if (!TX_RE.test(root.deployTx || "")) bad("admission.roots.staked.deployTx", "must pin the deployment transaction");
   if (!isEthAddress(root.hasher)) bad("admission.roots.staked.hasher", "must pin the deployed hasher");
   if (!isEthAddress(root.withdrawVerifier)) bad("admission.roots.staked.withdrawVerifier", "must pin the real exit verifier");
@@ -308,7 +309,7 @@ function loadPinnedPublicBytecodeManifest(record, repoRoot) {
   catch (error) { throw new Error(`pinned ${PUBLIC_STAKE_BYTECODE_MANIFEST} is invalid JSON (${error.message})`); }
 }
 
-function normalizedRuntime(code, spec) {
+export function normalizedRuntime(code, spec) {
   const raw = String(code || "").replace(/^0x/, "").toLowerCase();
   if (!/^[0-9a-f]+$/.test(raw) || raw.length % 2 !== 0) throw new Error("has no deployed bytecode");
   if (!isObject(spec) || !Number.isSafeInteger(spec.runtimeBytes) || spec.runtimeBytes <= 0 || !SHA256_RE.test(spec.normalizedSha256 || "") || !Array.isArray(spec.zeroRanges)) {
@@ -359,8 +360,15 @@ export async function validatePublicStakeOnchain(record, { rpcCall = jsonRpcCall
     if (Object.keys(manifest.contracts).sort().join(",") !== "groth16,hasher,staking,withdrawVerifier" || Object.keys(manifest.libraries).sort().join(",") !== "PoseidonT2,PoseidonT3") {
       throw new Error("pinned public-stake-v1 bytecode manifest must cover the exact contract and linked-library graph");
     }
+    // The chain is the one the record names (already held to the profile's allowlist by the
+    // shape check, repeated here because this function is also called on its own). An RPC on any
+    // other chain, an allowed one included, is not this record's chain.
+    if (!stakeProfileAllowsChain(root.profile, root.chainId)) {
+      bad("onchain.chainId", `record chain id ${JSON.stringify(root.chainId) ?? "undefined"} is not allowed for ${root.profile}`);
+      return { ok: false, errors };
+    }
     const chainId = BigInt(await call("eth_chainId", []));
-    if (chainId !== 11_155_111n) bad("onchain.chainId", `RPC reports ${chainId}, expected Sepolia 11155111`);
+    if (chainId !== BigInt(root.chainId)) bad("onchain.chainId", `RPC reports chain id ${chainId}, the record names ${root.chainId}`);
 
     // A public RPC pool can answer a historical receipt with null from a pruned backend (seen
     // on the M7 fleet roll, 2026-09-30, 13 000 blocks after the deploy); a second call lands on

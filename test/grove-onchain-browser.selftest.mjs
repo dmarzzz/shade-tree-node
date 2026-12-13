@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { stakeProfileChains } from "../packages/node/lib/stake-profiles.mjs";
+import { validPublicOnchain as apiValid } from "../docs/post/api/_grove-onchain-contract.mjs";
 import { onchainSigningPayload, validPublicOnchain } from "../docs/post/grove/onchain.js";
 
 const observedAt = Date.parse("2026-08-25T12:00:00.000Z");
@@ -33,6 +36,19 @@ const onchain = {
   },
 };
 
+const chains = stakeProfileChains("public-stake-v1");
+const { schemas } = JSON.parse(readFileSync(new URL("../docs/post/openapi-v2.json", import.meta.url))).components;
+assert.deepEqual(schemas.OnchainSource.properties.chainId.enum, chains);
+for (const validate of [validPublicOnchain, apiValid]) {
+  for (const chainId of chains) {
+    const aggregate = { ...onchain, source: { ...onchain.source, chainId } };
+    assert.equal(validate(aggregate, observedAt, chainId), true);
+    assert.equal(validate(aggregate, observedAt, chains.find((id) => id !== chainId)), false);
+  }
+  for (const chainId of [31337, "1", null]) {
+    assert.equal(validate({ ...onchain, source: { ...onchain.source, chainId } }, observedAt, chainId), false);
+  }
+}
 assert.equal(validPublicOnchain(onchain, observedAt), true);
 assert.deepEqual(onchainSigningPayload(onchain), onchain, "browser reconstructs the exact signed onchain fields");
 assert.equal(validPublicOnchain({ ...onchain, delayHours: 5 }, observedAt), false, "browser rejects an unsafe delay");

@@ -25,7 +25,7 @@ function validMetric(value, key, minimumCohort) {
     && value.status === "suppressed" && value.suppressionReason === "minimum-cohort";
 }
 
-export function validPublicOnchain(value, observedAt) {
+export function validPublicOnchain(value, observedAt, expectedChainId) {
   const generatedAt = isoMillis(value?.generatedAt);
   const finalizedAt = isoMillis(value?.source?.finalizedBlockTime);
   if (!exactKeys(value, ["definition", "generatedAt", "delayHours", "minimumCohort", "source", "membership", "settlements", "enforcement"])
@@ -34,7 +34,8 @@ export function validPublicOnchain(value, observedAt) {
     || !Number.isInteger(value.delayHours) || value.delayHours < 6
     || !Number.isInteger(value.minimumCohort) || value.minimumCohort < 5
     || !exactKeys(value.source, ["chainId", "finalizedBlock", "finalizedBlockHash", "finalizedBlockTime", "finalityConfirmations"])
-    || value.source.chainId !== 11155111 || decimalU64(value.source.finalizedBlock) === null
+    || ![11155111, 1].includes(value.source.chainId)
+    || (expectedChainId !== undefined && value.source.chainId !== expectedChainId) || decimalU64(value.source.finalizedBlock) === null
     || !/^0x[0-9a-f]{64}$/.test(value.source.finalizedBlockHash) || !Number.isFinite(finalizedAt)
     || finalizedAt > generatedAt - value.delayHours * 60 * 60_000
     || !Number.isInteger(value.source.finalityConfirmations) || value.source.finalityConfirmations < 1
