@@ -577,6 +577,12 @@ pub(crate) fn derive_env(
             bytes.to_string(),
         );
     }
+    match knobs.egress_jitter.trim().parse::<u64>() {
+        Ok(ms) if ms > 0 => {
+            put(&mut out, "SHADE_TREE_EGRESS_JITTER_MS", ms.to_string());
+        }
+        _ => {}
+    }
     if let Some(file) = &knobs.deny_file {
         put(&mut out, "SHADE_TREE_EGRESS_DENY_FILE", file.clone());
     }
@@ -692,6 +698,7 @@ mod tests {
             !env.contains_key("SHADE_TREE_MAX_CONNS")
                 && !env.contains_key("SHADE_TREE_SESSION_MAX")
                 && !env.contains_key("SHADE_TREE_BANDWIDTH_BYTES_PER_SECOND")
+                && !env.contains_key("SHADE_TREE_EGRESS_JITTER_MS")
                 && !env.contains_key("SHADE_TREE_EGRESS_DENY_FILE")
                 && !env.contains_key("SHADE_TREE_CANARY"),
             "unset limits leave the node's own defaults alone"

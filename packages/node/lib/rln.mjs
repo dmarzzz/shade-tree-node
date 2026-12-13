@@ -27,6 +27,8 @@
 //   - The signal/message is a STRING (rlnjs hashes it with keccak); requestSignal() now
 //     returns that string, and the circuit's public `x` = calculateSignalHash(message).
 
+import { FIELD, isWireField } from "./rln-field.mjs";
+export { FIELD };
 import { validateSessionInit, sessionSignal, normalizeOnion } from "./session-tickets.mjs";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -92,10 +94,6 @@ export function clientArtifactIds() {
 }
 
 // ---- protocol constants -----------------------------------------------------
-
-// BN254 (alt_bn128) scalar field prime — the field Poseidon + the RLN circuit operate in.
-export const FIELD =
-  21888242871839275222246405745257275088548364400416034343698204186575808495617n;
 
 // K = userMessageLimit = K_SLOTS = 8: the DEFAULT tier's per-epoch message limit. bigint
 // on-chain / in the circuit; Number here.
@@ -526,12 +524,18 @@ async function verifyBoundProof(env, ps, recentRoots, artifacts) {
   const art = resolveArtifact(env.artifact, artifacts || getArtifactSet());
   if (!art.ok) return { ok: false, reason: art.reason, label: art.label, artifacts: art.artifacts };
 
+  // Only one wire spelling may cross into admission, replay and slash state.
+  const { nullifier, y, root, x, externalNullifier } = ps;
+  const publicSignals = { nullifier, y, root, x, externalNullifier };
+  if (!Object.values(publicSignals).every(isWireField)) return { ok: false, reason: "invalid-proof" };
+  const snarkProof = { ...proof.snarkProof, publicSignals };
+
   // 4. the RLN Groth16 proof must verify under the resolved artifact's vkey (expensive — last).
   let valid = false;
   try {
     valid = await withSnarkLock(() =>
       getVerifier(art.id, art.vkey).verifyProof(RLN_IDENTIFIER, {
-        snarkProof: proof.snarkProof,
+        snarkProof,
         epoch: proof.epoch,
         rlnIdentifier: proof.rlnIdentifier ?? RLN_IDENTIFIER.toString(),
       })
@@ -544,9 +548,9 @@ async function verifyBoundProof(env, ps, recentRoots, artifacts) {
   return {
     ok: true,
     reason: "ok",
-    nullifier: String(ps.nullifier),
-    externalNullifier: String(ps.externalNullifier),
-    share: { x: String(ps.x), y: String(ps.y) },
+    nullifier,
+    externalNullifier,
+    share: { x, y },
     artifact: art.id,
   };
 }

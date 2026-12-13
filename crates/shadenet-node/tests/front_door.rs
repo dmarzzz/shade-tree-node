@@ -157,6 +157,7 @@ fn the_front_door_commands_behave_like_the_javascript_ones() {
         "SHADENET_CONNS",
         "SHADENET_SESSIONS",
         "SHADENET_BANDWIDTH",
+        "SHADENET_EGRESS_JITTER_MS",
         "SHADENET_DENY_FILE",
         "SHADENET_CANARY",
     ] {

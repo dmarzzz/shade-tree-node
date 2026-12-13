@@ -126,10 +126,16 @@ struct Node {
 
 impl Node {
     fn spawn(sink: &Sink, env: &[(&str, &str)]) -> Self {
+        // One directory per spawned node. Named from the process id and the sink port alone, every
+        // node on the shared echo sink got the same directory, so one test's Drop deleted
+        // members.json while another test's node was reading it at start, and that node exited
+        // before announcing its port.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "shadenet-node-egress-{}-{}",
+            "shadenet-node-egress-{}-{}-{}",
             std::process::id(),
-            sink.port
+            sink.port,
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let members = dir.join("members.json");
