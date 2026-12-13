@@ -47,8 +47,25 @@ mapped onto the sections below, so the roadmap reads as *remaining* work rather 
 | 7.5 gateway-bound session tickets | **implemented behind `sessionTickets`** (ADR 0011): one RLN proof buys a `research-v1` book of six single-use tunnel tickets at one node, spent with proof-less envelopes on the v4 port (not the HTTP/2 side port of the design); H2 decides whether to turn it on | `docs/adr/0011-session-tickets.md`, `docs/design/SESSION-TICKETS.md` |
 | Distributable client | **built for v0.4.0** — the checksummed Rust `-live` binary creates identities, wraps one agent process, serves a loopback CONNECT Proxy over embedded Arti, and exposes the reusable §2.6 client; npm remains an operator/contributor dependency, not an agent dependency | `rust/`, `docs/CLIENTS.md` |
 
-Not built and human-gated: the production trusted-setup ceremony and the first live
-deployment (see SHIP-PLAN T-HARD-1 / T-DEPLOY-*).
+Since that table was written, the two items it listed as not built and human-gated have both
+happened (SHIP-PLAN T-HARD-1 / T-DEPLOY-*):
+
+- **Trusted setup.** The checked-in `circuits/rln/` keys are the output of PSE's RLN Trusted
+  Setup Ceremony (2023): `rln-20` with 60 contributions plus a beacon and `rln-withdraw` with 62
+  contributions plus a beacon, over the Hermez phase 1 transcript
+  (`powersOfTau28_hez_final_13.ptau`; PSE set up `rln-withdraw` from its power-8 prefix).
+  They were adopted on 2026-09-30 under launch decision D3 and re-verified by this project; it
+  was not a ShadeNet-run event. [The lock](../testdata/zk-artifacts.lock.json) records
+  `trust: "CEREMONY"` and `ceremony.status: "complete"`, with the evidence in
+  [ceremony/PSE-ADOPTION.md](ceremony/PSE-ADOPTION.md) and
+  [ceremony/PSE-VERIFICATION.md](ceremony/PSE-VERIFICATION.md). One line is still open: the
+  lock's `ceremony.independentVerifierStatement.status` is `"pending"` (a signed statement from
+  a verifier outside the core team, `docs/LAUNCH-RUNBOOK.md` H3 step 2). The community phase-2
+  runbook in [CEREMONY.md](CEREMONY.md) is kept as the fallback and has not run as a real
+  event. Ceremony provenance does not make the system production grade or audited.
+- **First live deployment.** Done on 2026-08-17 (SHIP-PLAN T-DEPLOY-1). The current live record
+  is [`network/sepolia/deployment.json`](../network/sepolia/deployment.json): `status: "live"`,
+  `security.proofArtifacts: "trusted-ceremony"`, `security.scope: "disposable-research"`.
 
 ---
 

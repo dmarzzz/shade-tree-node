@@ -46,12 +46,15 @@ import {PoseidonT3} from "./PoseidonT3.sol";
 /// (rather than reverting) for an invalid proof or an out-of-field public signal.
 /// ============================================================================
 ///
-/// TESTNET-ONLY / UNTRUSTED SETUP: the wrapped `WithdrawGroth16Verifier` embeds a VK
-/// from circom-rln's DEV phase-2 setup (untrusted; two hard-coded contributions + a
-/// fixed beacon), NOT a real multi-party ceremony. This is genuine on-chain ZK
-/// verification, but it is only trustworthy for TESTNET until ship-plan T-HARD-1 runs a
-/// proper ceremony and re-generates `withdraw_final.zkey` + this verifier as a set. See
-/// circuits/rln/ARTIFACTS.md.
+/// TESTNET-ONLY / CEREMONY KEYS: the wrapped `WithdrawGroth16Verifier` embeds the VK of
+/// circuits/rln/withdraw_final.zkey, which is PSE's `rln-withdraw` output of the RLN
+/// Trusted Setup Ceremony (62 contributions + beacon, Hermez phase 1), adopted under
+/// launch decision D3 (ship-plan T-HARD-1) and re-verified by this project. It was not a
+/// ShadeNet-run ceremony, and the outside verifier's signed statement is still pending.
+/// Ceremony provenance is not an audit: the contracts remain unaudited and testnet-only.
+/// `withdraw_final.zkey` and the verifier must be swapped as a set. See
+/// circuits/rln/ARTIFACTS.md, docs/ceremony/PSE-ADOPTION.md and the `ceremony` block of
+/// testdata/zk-artifacts.lock.json.
 contract WithdrawVerifier is IWithdrawVerifier {
     /// BN254 scalar field. `context` is reduced mod FIELD before it is used as the
     /// circuit's public `address` input (a keccak256 can exceed the field).
