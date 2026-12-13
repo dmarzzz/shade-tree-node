@@ -595,11 +595,13 @@ export function applyClientNetworkEnv(env = process.env, { root, defaultNetwork 
 // Copy the network defaults into `env` for every key NOT already set (empty string counts as
 // unset). Returns the list of keys it filled. No-op (returns []) when SHADE_TREE_NETWORK is unset.
 // Throws on a bad/invalid record — the caller decides whether that is fatal (shade-tree: yes).
-export function applyNetworkEnv(env = process.env, { name = env.SHADE_TREE_NETWORK, root, allowRetired = false } = {}) {
+// `blank(value)` replaces the unset test for a reader whose own rule differs from trim(): the
+// Elder launcher passes the native binary's, so a default never replaces a value that binary reads.
+export function applyNetworkEnv(env = process.env, { name = env.SHADE_TREE_NETWORK, root, allowRetired = false, blank } = {}) {
   if (!name) return [];
   const defaults = networkEnvDefaults(name, { ...(root ? { root } : {}), allowRetired });
   const applied = [];
-  const unset = (k) => env[k] === undefined || env[k] === null || String(env[k]).trim() === "";
+  const unset = (k) => (blank ? blank(env[k]) : env[k] === undefined || env[k] === null || String(env[k]).trim() === "");
   // SHADE_TREE_FROM_BLOCK / SHADE_TREE_FROM_BLOCKS are ONE setting with two spellings: an operator who pins
   // either explicitly has decided where scans start, so neither is filled from the record then
   // (otherwise a derived per-contract map would silently out-rank an explicit SHADE_TREE_FROM_BLOCK).

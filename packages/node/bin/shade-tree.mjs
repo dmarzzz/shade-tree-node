@@ -12,7 +12,7 @@
 import { spawn } from "node:child_process";
 import { createConnection } from "node:net";
 import { fileURLToPath } from "node:url";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, sep } from "node:path";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { validateConfig, formatErrors } from "../lib/config.mjs";
 import { applyClientNetworkEnv, applyNetworkEnv, isNetworkName, loadNetworkRecords, networkDir, validateDeploymentRecord, DEFAULT_CLIENT_NETWORK } from "../lib/network-record.mjs";
@@ -21,6 +21,11 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "../../..");
 const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
 const DEFAULT_NO_PROXY = ["127.0.0.1", "localhost", "::1", "host.docker.internal"];
+// What the Elder's `str::trim` removes: the Unicode White_Space property. JavaScript's trim()
+// differs at two code points (it keeps U+0085 and strips U+FEFF), so a value the Elder reads is
+// never judged blank, or trimmed, with trim() here.
+const WHITE_SPACE_ONLY = /^\p{White_Space}*$/u;
+const WHITE_SPACE_ENDS = /^\p{White_Space}+|\p{White_Space}+$/gu;
 
 // flag -> SHADE_TREE_ env var. A flag is valid for any command; it simply sets env, which is
 // harmless where unused, and keeps the surface small and uniform.
@@ -473,12 +478,13 @@ async function main() {
   // so the launcher does the same before it fills defaults: a name set only as SHADENET_NETWORK
   // gets the record defaults below, and a disagreement stops here with the Elder's own wording. A
   // blank value counts as unset and is dropped, so it cannot conflict with the other prefix.
+  // Blank is what the Elder trims to nothing, so the two never disagree on which values are set.
   // Anything that is not a record name must be a deployment file, or a directory holding one, as
   // `Network::resolve` reads it. The Elder reads that file only for onchain stake and otherwise
   // ignores it, so the launcher checks it here: a typo, a missing path or a broken, retired or
   // pending record stops before the Elder starts. The path is passed on and supplies nothing else.
   const elder = entry.bin === "shadenet-elder";
-  const unset = (v) => v === undefined || v === null || String(v).trim() === "";
+  const unset = (v) => v === undefined || v === null || WHITE_SPACE_ONLY.test(String(v));
   if (elder) {
     for (const key of ["SHADENET_NETWORK", "SHADE_TREE_NETWORK"]) if (Object.hasOwn(env, key) && unset(env[key])) delete env[key];
     const current = env.SHADENET_NETWORK, legacy = env.SHADE_TREE_NETWORK;
@@ -497,7 +503,9 @@ async function main() {
   const elderPath = elder && Boolean(env.SHADE_TREE_NETWORK) && !isNetworkName(env.SHADE_TREE_NETWORK);
   if ((env.SHADE_TREE_NETWORK && !elderPath) || usesClientNetwork) {
     try {
-      const filled = usesClientNetwork ? applyClientNetworkEnv(env) : applyNetworkEnv(env);
+      // For the Elder the record fills exactly what the Elder would read as unset: a value it
+      // reads as set is never replaced, and one it trims to nothing never blocks a default.
+      const filled = usesClientNetwork ? applyClientNetworkEnv(env) : applyNetworkEnv(env, elder ? { blank: unset } : {});
       // The Elder reads SHADENET_<name> before SHADE_TREE_<name> and refuses two different values,
       // so a record default never goes beside an explicit current-prefix value: the explicit one wins.
       if (elder) {
@@ -594,10 +602,13 @@ async function main() {
 // What `Network::resolve` takes besides a name: a deployment file, or a directory holding
 // `deployment.json`, relative to the working directory the Elder inherits. The record must pass
 // the deployment schema and be live, the only status the Elder's reader accepts.
+// The file name is appended to the directory as given, the way `Path::join` does it. path.join()
+// would first cancel `link/..` textually, and where `link` is a symlink that names another
+// directory than the one the operating system, and so the Elder, opens.
 function checkDeploymentPath(spec) {
-  const given = spec.trim();
+  const given = spec.replace(WHITE_SPACE_ENDS, "");
   const dir = existsSync(given) && statSync(given).isDirectory();
-  const file = dir ? join(given, "deployment.json") : given;
+  const file = dir ? `${given}${given.endsWith("/") || given.endsWith(sep) ? "" : sep}deployment.json` : given;
   if (!existsSync(file) || !statSync(file).isFile()) {
     throw new Error(dir
       ? "the directory holds no deployment.json"

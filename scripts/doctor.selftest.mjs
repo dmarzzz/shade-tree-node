@@ -233,6 +233,11 @@ try {
       [[], { SHADENET_NETWORK: committed, SHADE_TREE_NETWORK: "  " }, [null, committed, null, null]],
       [[], { SHADENET_NETWORK: " ", SHADE_TREE_NETWORK: "sepolia-staging" }, [staging, null, null, "11155111"]],
       [["--network", dirname(committed)], {}, [dirname(committed), null, null, null]],
+      // Blank is what the Elder's trim leaves empty. U+0085 (NEXT LINE) is whitespace to it and
+      // not to JavaScript's trim(): alone it is a dropped blank, and around a path it is trimmed
+      // by the Elder, so the launcher checks the same file and passes the value on untouched.
+      [[], { SHADENET_NETWORK: "\u0085", SHADE_TREE_NETWORK: "sepolia-staging" }, [staging, null, null, "11155111"]],
+      [["--network", `\u0085${committed}\u0085`], {}, [`\u0085${committed}\u0085`, null, null, null]],
     ]) {
       const child = spawnSync(process.execPath, [launcher, "elder", ...argv], { encoding: "utf8", env: { PATH: fixture, ...env } });
       assert.equal(child.status, 0, `${argv} ${JSON.stringify(env)}: ${child.stderr}`);
@@ -254,7 +259,35 @@ try {
       assert.match(child.stderr, want, `${cmd} ${argv} ${JSON.stringify(env)}`);
     };
     const notFound = /no such deployment file or directory/;
+    // A directory reached through a symlink and `..`: the Elder appends deployment.json to the
+    // path as given, so the operating system follows `link` before it applies `..`. In `live-here`
+    // the directory holds a live record and the link's real parent a retired one; in `live-there`
+    // it is the other way round. Cancelling `link/..` textually would read the wrong one of each.
+    const live = JSON.stringify(stagingRecord), retiredRecord = JSON.stringify({ ...stagingRecord, status: "retired" });
+    for (const [name, here, there] of [["live-here", live, retiredRecord], ["live-there", retiredRecord, live]]) {
+      const base = join(fixture, "symlinks", name);
+      mkdirSync(join(base, "other/subdir"), { recursive: true });
+      writeFileSync(join(base, "deployment.json"), here);
+      writeFileSync(join(base, "other/deployment.json"), there);
+      symlinkSync("other/subdir", join(base, "link"));
+    }
     for (const cmd of ["elder", "bootnode"]) {
+      for (const tail of ["", "/"]) {
+        refused(cmd, ["--network", `./symlinks/live-here/link/..${tail}`], {}, /\.\/symlinks\/live-here\/link\/\.\.\/deployment\.json: retired deployment record/);
+        refused(cmd, [], { SHADENET_NETWORK: `./symlinks/live-here/link/..${tail}` }, /link\/\.\.\/deployment\.json: retired deployment record/);
+        for (const [argv, env, want] of [
+          [["--network", `./symlinks/live-there/link/..${tail}`], {}, [`./symlinks/live-there/link/..${tail}`, null, null, null]],
+          [[], { SHADENET_NETWORK: `./symlinks/live-there/link/..${tail}` }, [null, `./symlinks/live-there/link/..${tail}`, null, null]],
+        ]) {
+          const child = spawnSync(process.execPath, [launcher, cmd, ...argv], { encoding: "utf8", cwd: fixture, env: { PATH: fixture, ...env } });
+          assert.equal(child.status, 0, `${cmd} ${argv} ${JSON.stringify(env)}: ${child.stderr}`);
+          assert.deepEqual(JSON.parse(child.stdout), want, `${cmd} ${argv} ${JSON.stringify(env)}`);
+        }
+      }
+      // U+FEFF is not whitespace to the Elder: it stays part of the value, so a path behind it
+      // names no file, and alone it is a second, different network value.
+      refused(cmd, ["--network", `\uFEFF${committed}`], {}, notFound);
+      refused(cmd, ["--network", "sepolia-staging"], { SHADENET_NETWORK: "\uFEFF" }, /SHADENET_NETWORK and SHADE_TREE_NETWORK are both set to different values; unset one/);
       refused(cmd, ["--network", "sepolia_staging"], {}, /SHADE_TREE_NETWORK=sepolia_staging: not a network record name/);
       refused(cmd, [], { SHADE_TREE_NETWORK: "sepolia_staging" }, /SHADE_TREE_NETWORK=sepolia_staging: not a network record name/);
       refused(cmd, [], { SHADENET_NETWORK: "sepolia_staging" }, /SHADENET_NETWORK=sepolia_staging: not a network record name/);
@@ -307,11 +340,31 @@ try {
     // A blank chain under either prefix is unset: the record's chain fills the legacy one and the
     // blank spelling is removed, since the Elder compares the raw strings and would refuse ""
     // beside "17000" as two different values.
-    for (const env of [{ SHADENET_CHAIN_ID: "" }, { SHADENET_CHAIN_ID: "   " }, { SHADENET_CHAIN_ID: "", SHADE_TREE_CHAIN_ID: "" }, { SHADENET_CHAIN_ID: " ", SHADE_TREE_CHAIN_ID: "\t" }, { SHADE_TREE_CHAIN_ID: "" }]) {
+    // Blank is judged as the Elder's trim does: U+0085 alone is blank, also beside a filled or
+    // an explicit spelling, and beside a blank registry or RPC list the record still fills them.
+    const NEL = "\u0085", BOM = "\uFEFF";
+    for (const env of [{ SHADENET_CHAIN_ID: "" }, { SHADENET_CHAIN_ID: "   " }, { SHADENET_CHAIN_ID: "", SHADE_TREE_CHAIN_ID: "" }, { SHADENET_CHAIN_ID: " ", SHADE_TREE_CHAIN_ID: "\t" }, { SHADE_TREE_CHAIN_ID: "" },
+      { SHADENET_CHAIN_ID: NEL }, { SHADE_TREE_CHAIN_ID: NEL }, { SHADENET_CHAIN_ID: `${NEL}\u2003`, SHADE_TREE_CHAIN_ID: NEL }, { SHADENET_CHAIN_ID: NEL, SHADE_TREE_CHAIN_ID: "17000" },
+      { SHADENET_GATEWAY_REGISTRY: NEL }, { SHADE_TREE_GATEWAY_REGISTRY: NEL }, { SHADENET_RPC_URL: NEL }, { SHADE_TREE_RPC_URL: NEL }]) {
       for (const [cmd, argv, extra] of [["elder", ["--network", "contracts-only"], {}], ["bootnode", [], { SHADENET_NETWORK: "contracts-only" }]]) {
         assert.deepEqual(launch(cmd, argv, { ...extra, ...env }).env, fromRecord, `${cmd} ${JSON.stringify(env)}`);
       }
     }
+    // An explicit chain beside a U+0085 alias is kept and reaches the Elder alone, in either order.
+    assert.deepEqual(launch("elder", ["--network", "contracts-only"], { SHADENET_CHAIN_ID: NEL, SHADE_TREE_CHAIN_ID: "5" }).env, { ...fromRecord, SHADE_TREE_CHAIN_ID: "5" });
+    assert.deepEqual(launch("bootnode", [], { SHADENET_NETWORK: "contracts-only", SHADENET_CHAIN_ID: "5", SHADE_TREE_CHAIN_ID: NEL }).env, { ...fromRecord, SHADE_TREE_CHAIN_ID: null, SHADENET_CHAIN_ID: "5" });
+    // U+FEFF is not whitespace to the Elder, so it is a value: nothing is filled beside or over
+    // it and it is not removed, also where it disagrees with the other spelling. The Elder then
+    // refuses it with its own message. (The config check is skipped for the registry case
+    // because it would stop the launcher first; the point is that the record does not replace it.)
+    assert.deepEqual(launch("elder", ["--network", "contracts-only"], { SHADENET_CHAIN_ID: BOM }).env, { ...fromRecord, SHADE_TREE_CHAIN_ID: null, SHADENET_CHAIN_ID: BOM });
+    assert.deepEqual(launch("elder", ["--network", "contracts-only"], { SHADE_TREE_CHAIN_ID: BOM }).env, { ...fromRecord, SHADE_TREE_CHAIN_ID: BOM });
+    assert.deepEqual(launch("elder", ["--network", "contracts-only"], { SHADENET_CHAIN_ID: BOM, SHADE_TREE_CHAIN_ID: "17000" }).env, { ...fromRecord, SHADENET_CHAIN_ID: BOM });
+    assert.deepEqual(launch("bootnode", [], { SHADENET_NETWORK: "contracts-only", SHADENET_CHAIN_ID: "17000", SHADE_TREE_CHAIN_ID: BOM }).env, { ...fromRecord, SHADE_TREE_CHAIN_ID: BOM, SHADENET_CHAIN_ID: "17000" });
+    assert.deepEqual(launch("elder", ["--network", "contracts-only"], { SHADE_TREE_RPC_URL: BOM }).env, { ...fromRecord, SHADE_TREE_RPC_URL: BOM });
+    assert.deepEqual(launch("elder", ["--network", "contracts-only"], { SHADENET_RPC_URL: BOM }).env, { ...fromRecord, SHADE_TREE_RPC_URL: null, SHADENET_RPC_URL: BOM });
+    assert.deepEqual(launch("elder", ["--network", "contracts-only"], { SHADE_TREE_SKIP_VALIDATE: "1", SHADE_TREE_GATEWAY_REGISTRY: BOM }).env, { ...fromRecord, SHADE_TREE_GATEWAY_REGISTRY: BOM });
+    assert.deepEqual(launch("elder", ["--network", "contracts-only"], { SHADENET_GATEWAY_REGISTRY: BOM }).env, { ...fromRecord, SHADE_TREE_GATEWAY_REGISTRY: null });
     // The same for the RPC list and the registry: a blank current spelling is dropped and the
     // record fills the legacy one.
     assert.deepEqual(launch("elder", ["--network", "contracts-only"], { SHADENET_RPC_URL: " ", SHADENET_GATEWAY_REGISTRY: "" }).env, fromRecord);
