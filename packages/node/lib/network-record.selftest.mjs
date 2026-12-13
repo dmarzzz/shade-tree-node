@@ -300,6 +300,15 @@ function main() {
     ok(env.SHADE_TREE_BOOTNODE_ONION === ONION && filled.includes("SHADE_TREE_BOOTNODE_ONION"), "empty-string env counts as unset and is filled");
     ok(env.SHADE_TREE_GATEWAY_REGISTRY === ADDR2, "unset SHADE_TREE_GATEWAY_REGISTRY filled from the record");
     ok(applyNetworkEnv({}, { root }).length === 0, "no SHADE_TREE_NETWORK -> applyNetworkEnv is a no-op");
+    // a caller's own blank rule (the Elder launcher passes the native binary's) decides what is unset
+    const rustBlank = (v) => v === undefined || /^\p{White_Space}*$/u.test(String(v));
+    const strict = { SHADE_TREE_NETWORK: "testnet", SHADE_TREE_GATEWAY_REGISTRY: "\uFEFF", SHADE_TREE_BOOTNODE_ONION: "\u0085" };
+    const strictFilled = applyNetworkEnv(strict, { root, blank: rustBlank });
+    ok(strict.SHADE_TREE_GATEWAY_REGISTRY === "\uFEFF" && !strictFilled.includes("SHADE_TREE_GATEWAY_REGISTRY"), "blank option: a value the caller's rule reads as set (U+FEFF) is NOT overwritten");
+    ok(strict.SHADE_TREE_BOOTNODE_ONION === ONION && strictFilled.includes("SHADE_TREE_BOOTNODE_ONION"), "blank option: a value the caller's rule reads as blank (U+0085) is filled");
+    const loose = { SHADE_TREE_NETWORK: "testnet", SHADE_TREE_GATEWAY_REGISTRY: "\uFEFF", SHADE_TREE_BOOTNODE_ONION: "\u0085" };
+    applyNetworkEnv(loose, { root });
+    ok(loose.SHADE_TREE_GATEWAY_REGISTRY === ADDR2 && loose.SHADE_TREE_BOOTNODE_ONION === "\u0085", "without the option the default trim() rule is unchanged");
     const clientDefault = {};
     applyClientNetworkEnv(clientDefault, { root, defaultNetwork: "testnet" });
     ok(clientDefault.SHADE_TREE_BOOTNODE_ONION === ONION && clientDefault.SHADE_TREE_DIR_SIGNER === `${SIGNER},${SIGNER2}`,

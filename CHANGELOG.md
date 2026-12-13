@@ -4,6 +4,27 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### Own Ethereum node: `check` and `doctor` test the RPC in use; the Elder takes an RPC list (#478)
+
+- `shadenet-node check` probed the record's public `rpcUrls` even when `SHADENET_RPC_URL` /
+  `SHADE_TREE_RPC_URL` pointed the node at another endpoint, so it could print `ok` for RPCs the
+  node would never use and say nothing about the one it would. It now probes the list in use and
+  does not contact the record's endpoints when overridden. Each endpoint is also asked for the
+  `finalized` block (unless `SHADE_TREE_CONFIRMATIONS` is above 0) and, for the `light` root
+  provider, for `eth_getProof` at that block. Overridden URLs print by origin only.
+- `shade-tree-node doctor` (`scripts/doctor.mjs`) gains the same RPC check for `--rpc-url`, else
+  `SHADENET_RPC_URL` / `SHADE_TREE_RPC_URL`, else the record `SHADENET_NETWORK` names. With no
+  endpoint configured it tests none.
+- `shadenet-elder` treated `SHADE_TREE_RPC_URL` as one URL: a comma list (which
+  `deploy/v4/ansible` renders from the record) failed every stake check with
+  `stake-check-failed`. The Elder now takes a list of at most five from `--rpc-url` (repeatable
+  or comma-separated), else the environment, else the `rpcUrls` of the record `SHADENET_NETWORK`
+  names, and fails over across it. Each uncached verdict checks chain ID, recent block and ABI boolean on one provider. A header may lead the Elder's clock by up to 120 seconds, the announce skew. Onchain Elders refuse confirmation depths above 24 at startup and in `check` (the block must be at most 300 seconds old), and log an error naming the depth when a read is dropped for age while the head is fresh. A dropped endpoint is counted in `shade_tree_rpc_failovers_total` under its real list index (another chain also in `shade_tree_rpc_wrong_chain_endpoints_total`) and logged with its origin and reason; a change of answering endpoint is logged. `shade-tree-node elder --network <record>` (or `SHADENET_NETWORK=<record>` alone) hands the Elder the record's `deployment.json`, so records the binary does not bundle work; a record with only `contracts.json` supplies its registry, RPC and `chainId` instead, and different record names under the two prefixes are refused before the Elder starts. Any other `--network` / `SHADENET_NETWORK` value must be a live `deployment.json` (or a directory holding one): a typo, a missing path, or an invalid, retired or pending file is refused before the Elder starts, and a valid path does not supply the gateway registry. A record name with whitespace around it (`" sepolia "`) is refused with a pointer to `sepolia` or `./sepolia`, since the Elder would trim it to its bundled record whatever directory of that name the working directory holds. A blank value under either prefix (empty, or only Unicode whitespace as the Elder trims it) beside a set one is dropped before the launcher's config check and is not passed to the Elder, and a blank network value counts as unset; a blank value with no set partner is left as it is. Without a deployment or contracts record supplying a chain ID, onchain Elders must now set `SHADENET_CHAIN_ID`. See the clock, cache and provider trust assumptions in `docs/OPERATOR.md`.
+- Both plan formats of the native check and the text doctor show RPC origins, not userinfo, paths, queries or provider error text. The shared Rust RPC client keeps the provider's JSON-RPC error message (one line, at most 240 characters including the truncation marker, hex runs longer than 32 bytes replaced by their length) and the endpoint origin on transport errors, so a refused slash transaction or a pruned node's refusal says why. The Elder's announce reply still carries a fixed reason. Empty entries, non-HTTP(S) URLs and fragments are rejected before probing; duplicates are tried once.
+- `docs/OPERATOR.md` "Use your own Ethereum node" lists what the endpoint must serve: the
+  `finalized` tag, log history from the set's deploy block, and `eth_getProof` at finalized for
+  the light provider.
+
 ### The member lifecycle on a fork of mainnet, in CI (#478 MN1, the last exit criterion)
 
 No contract source and no deployed bytecode changes. Nothing is sent to mainnet by anything here.

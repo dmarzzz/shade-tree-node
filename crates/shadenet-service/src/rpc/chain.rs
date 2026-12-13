@@ -400,6 +400,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chain_probe_and_history_failures_keep_the_provider_reason() {
+        let (url, _) = stub(|method| match method {
+            "eth_chainId" => json!({"error":{"code":-32601,"message":"chain lookup disabled"}}),
+            _ => json!({"error":{"code":-32000,"message":"history pruned before block 123"}}),
+        })
+        .await;
+        let rpc = client(vec![url], None);
+        let error = rpc.call("eth_getLogs", json!([{}])).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("history pruned before block 123"),
+            "{error}"
+        );
+        let bound = rpc.bind_chain(Some(1));
+        let error = bound.call("eth_getLogs", json!([{}])).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no chain id: chain lookup disabled"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn an_endpoint_that_gives_no_chain_id_serves_nothing_and_is_asked_again() {
         let registry = Arc::new(Registry::new("node", "0.0.0", "test", &[]));
         // a JSON-RPC error no endpoint would retry, then garbage, then the bound chain
