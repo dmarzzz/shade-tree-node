@@ -78,6 +78,44 @@ impl slot::SlotStore for FailSave<'_> {
     }
 }
 
+#[cfg(unix)]
+fn fail_locked_save(path: &Path, epoch: u64, before: Option<&[u8]>) {
+    use std::io::ErrorKind::NotFound;
+
+    let dir = path.parent().unwrap();
+    // TEMP_ID starts at zero and is shared by both tests. Even in parallel,
+    // three replays of 40 transitions use at most two IDs per transition
+    // (failed save plus retry), so block every possible create_new target.
+    let pid = std::process::id();
+    let blockers = (0..3 * 40 * 2).map(|id| dir.join(format!(".{pid}-{id}.slot-state.tmp")));
+    for temp in blockers.clone() {
+        fs::File::create_new(temp).unwrap();
+    }
+    assert!(matches!(
+        slot::allocate(path, epoch, 3),
+        Err(slot::Error::Unavailable(msg)) if msg.contains("cannot create temporary state")
+    ));
+    match before {
+        Some(bytes) => assert_eq!(fs::read(path).unwrap(), bytes),
+        None => assert_eq!(fs::symlink_metadata(path).unwrap_err().kind(), NotFound),
+    }
+    let fence = path.with_extension("lock");
+    assert_eq!(fs::symlink_metadata(fence).unwrap_err().kind(), NotFound);
+    // The guard persists, but the failed writer must no longer hold it.
+    let guard = fs::File::open(path.with_extension("lock.guard")).unwrap();
+    guard.try_lock().unwrap();
+    for temp in blockers {
+        fs::remove_file(temp).unwrap();
+    }
+    for entry in fs::read_dir(dir).unwrap() {
+        let name = entry.unwrap().file_name();
+        assert!(
+            !name.as_encoded_bytes().ends_with(b".slot-state.tmp"),
+            "leftover {name:?}"
+        );
+    }
+}
+
 fn replay(states: &[Value], hits: &mut BTreeSet<String>) {
     let dir = std::env::temp_dir().join(format!(
         "slot-itf-{}-{:?}",
@@ -121,8 +159,10 @@ fn replay(states: &[Value], hits: &mut BTreeSet<String>) {
                         slot::allocate_with(&mut FailSave(&path), epoch, 3),
                         Err(slot::Error::Unavailable(msg)) if msg == "injected save failure"
                     ));
-                    // Retry on a copy so the trace cursor stays unadvanced.
                     assert_eq!(fs::read(&path).ok(), before);
+                    #[cfg(unix)]
+                    fail_locked_save(&path, epoch, before.as_deref());
+                    // Retry on a copy so the trace cursor stays unadvanced.
                     let retry = scratch.0.join("retry");
                     if let Some(bytes) = &before {
                         fs::write(&retry, bytes).unwrap();
