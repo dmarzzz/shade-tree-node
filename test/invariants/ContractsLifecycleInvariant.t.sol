@@ -25,8 +25,13 @@ contract LifecycleHandler is Lifecycle {
         exercise(d, Op.Join, neighbor, true);
         if (d != Kind.Paid) {
             exercise(d, Op.Exit, k, true);
-            vm.warp(block.timestamp + 2);
-            exercise(d, Op.Withdraw, k, true);
+            uint256 boundary = block.timestamp + 2; // Both deployments use a two-second unbonding period.
+            vm.warp(boundary - 1);
+            require(!applyStep(d, Op.Withdraw, k, true, true), "model accepted early withdrawal");
+            check(d);
+            vm.warp(boundary);
+            require(applyStep(d, Op.Withdraw, k, true, true), "boundary withdrawal");
+            check(d);
             exercise(d, Op.Join, k, true);
         }
         exercise(d, Op.Slash, k, true);
@@ -63,6 +68,11 @@ contract ContractsLifecycleInvariant {
 
     function setUp() public {
         handler = new LifecycleHandler();
+    }
+
+    function test_unbondingBoundaries() public {
+        handler.advance(0, 0, 0, 0, true);
+        handler.verify(true);
     }
 
     function targetContracts() public view returns (address[] memory targets) {

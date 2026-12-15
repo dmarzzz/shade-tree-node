@@ -104,6 +104,40 @@ abstract contract Lifecycle is Cheats {
         return n != 0 && !w.history[n - 1].settled;
     }
 
+    // Match guard precedence when multiple preconditions fail.
+    function rejection(Kind d, Op op, uint256 k, bool auth) private view returns (bytes4) {
+        World storage w = worlds[uint256(d)];
+        if (op == Op.Join) {
+            if (!auth) return d == Kind.Paid ? PaidAccessSet.NotOperator.selector : GatewayRegistry.BadBond.selector;
+            if (d == Kind.Gateway) return GatewayRegistry.AlreadyStaked.selector;
+            if (d == Kind.Staked) return StakedReputationSet.AlreadyMember.selector;
+            return w.burned[secret(d, k)] ? PaidAccessSet.BurnedCommitment.selector : PaidAccessSet.AlreadyInserted.selector;
+        }
+        if (d == Kind.Paid) return PaidAccessSet.NotInserted.selector;
+        if (d == Kind.Gateway && !auth) {
+            return op == Op.Slash ? GatewayRegistry.NotOwner.selector : GatewayRegistry.NotStaked.selector;
+        }
+        if (!live(w, k)) return d == Kind.Gateway ? GatewayRegistry.NotStaked.selector : StakedReputationSet.NotMember.selector;
+        uint256 exit = w.history[w.latestPlusOne[k] - 1].exitAt;
+        if (op == Op.Exit && exit != 0) return GatewayRegistry.AlreadyExiting.selector;
+        if (op == Op.Withdraw) {
+            if (exit == 0) return GatewayRegistry.NotExiting.selector;
+            if (block.timestamp < exit + 2) return GatewayRegistry.StillBonded.selector;
+        }
+        require(d == Kind.Staked && !auth && op != Op.Slash, "unexpected rejection");
+        return StakedReputationSet.BadProof.selector;
+    }
+
+    function eventTopic(Kind d, Op op) private pure returns (bytes32) {
+        if (d == Kind.Gateway) return op == Op.Join ? GatewayRegistry.GatewayStaked.selector : GatewayRegistry.GatewaySlashed.selector;
+        if (d == Kind.Staked) return op == Op.Join ? StakedReputationSet.MemberRegistered.selector : StakedReputationSet.MemberSlashed.selector;
+        return op == Op.Join ? PaidAccessSet.Inserted.selector : PaidAccessSet.Slashed.selector;
+    }
+
+    function leafSlot(uint256 i) private pure returns (bytes32) {
+        return keccak256(abi.encode(i, keccak256(abi.encode(uint256(0), uint256(25)))));
+    }
+
     function submit(Kind d, Op op, uint256 k, bool auth) private returns (bool ok) {
         address target = worlds[uint256(d)].target;
         uint256 c = commitments[k][uint256(d)];
@@ -111,8 +145,8 @@ abstract contract Lifecycle is Cheats {
         bytes memory data;
         address sender = address(this);
         uint256 value;
+        if (op == Op.Join || op == Op.Slash) logs.recordLogs();
         if (op == Op.Join) {
-            logs.recordLogs();
             if (d != Kind.Paid) {
                 sender = actor(k);
                 value = auth ? 10 : 9;
@@ -146,13 +180,22 @@ abstract contract Lifecycle is Cheats {
         vm.prank(sender);
         bytes memory result;
         (ok, result) = target.call{value: value}(data);
-        if (!ok) require(result.length >= 4, "missing revert reason");
-        if (d == Kind.Gateway && op == Op.Slash && !auth) {
-            require(bytes4(result) == GatewayRegistry.NotOwner.selector, "owner check");
+        if (!ok) {
+            require(result.length >= 4, "missing revert reason");
+            require(bytes4(result) != 0x4e487b71, "unexpected panic");
+            require(bytes4(result) == rejection(d, op, k, auth), "wrong rejection selector");
         }
-        if (op == Op.Join) {
+        if (op == Op.Join || op == Op.Slash) {
             Logs.Log[] memory entries = logs.getRecordedLogs();
-            if (!ok) require(entries.length == 0, "failed insertion log");
+            if (!ok) require(entries.length == 0, "failed operation log");
+            else {
+                bytes32 topic = eventTopic(d, op);
+                for (uint256 i; i < entries.length; i++) {
+                    Logs.Log memory entry = entries[i];
+                    if (entry.emitter == target && entry.topics.length != 0 && entry.topics[0] == topic) return true;
+                }
+                revert("missing lifecycle event");
+            }
         }
     }
 
@@ -173,10 +216,15 @@ abstract contract Lifecycle is Cheats {
                 ok = auth && exists && (op == Op.Exit ? exit == 0 : exit != 0 && block.timestamp >= exit + 2);
             }
         }
-        require(submit(d, op, k, auth) == ok, "transition result");
+        bool actual = submit(d, op, k, auth);
+        if (op == Op.Withdraw && !ok) require(!actual, "invalid withdrawal accepted");
+        require(actual == ok, "transition result");
         if (!ok) return false;
         w.successes[uint256(op)]++;
         if (op == Op.Join) {
+            if (d != Kind.Gateway && w.history.length == 0) {
+                require(uint256(vm.load(w.target, leafSlot(0))) == commitments[k][uint256(d)], "tree layout: first leaf not at slot 25 mapping");
+            }
             w.history.push(Member(k, 0, false));
             w.latestPlusOne[k] = w.history.length;
         } else if (op == Op.Exit) {
@@ -187,6 +235,7 @@ abstract contract Lifecycle is Cheats {
                 w.burned[secret(d, k)] = true;
             } else {
                 w.paidOut += op == Op.Slash && d == Kind.Staked ? 1 : 10;
+                if (op == Op.Slash) checkMember(d, w, k);
                 require(!submit(d, Op.Withdraw, k, true), "repeat withdrawal");
                 w.rejectedWithdraw++;
             }
@@ -235,7 +284,7 @@ abstract contract Lifecycle is Cheats {
             }
             if (d != Kind.Gateway) {
                 // _treeNode[0][i] follows currentRoot (slot 3) and 21 zeroes in both sets.
-                bytes32 slot = keccak256(abi.encode(i, keccak256(abi.encode(uint256(0), uint256(25)))));
+                bytes32 slot = leafSlot(i);
                 uint256 expected = visible
                     ? commitments[m.key][uint256(d)]
                     : uint256(keccak256(abi.encode(uint256(1)))) >> 8;
