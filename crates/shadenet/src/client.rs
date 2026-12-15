@@ -2924,7 +2924,7 @@ mod tests {
         key.from_block = 7;
         let ttl = Duration::from_secs(60);
         assert_eq!(client.members_for(&key, ttl).await.unwrap().live_count, 0);
-        assert!(client.checkpoints.lock().await.contains_key(&key));
+        assert!(!client.checkpoints.lock().await.contains_key(&key));
         client.forget_members().await;
         assert_eq!(
             client

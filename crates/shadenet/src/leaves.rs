@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use shadenet_rln::replay::range_error;
 pub use shadenet_rln::replay::{
     apply_logs_incremental, is_incomplete, reconstruct, DiscoveredMembers, MembersCheckpoint,
-    MembersDocument, ACTIVE_COUNT_SELECTOR, ALL_TOPICS, NEXT_INDEX_SELECTOR,
+    MembersDocument, ACTIVE_COUNT_SELECTOR, ALL_TOPICS, CURRENT_ROOT_SELECTOR, NEXT_INDEX_SELECTOR,
 };
 
 const MIN_CHUNK: u64 = 64;
@@ -56,23 +56,100 @@ impl Rpc {
     }
 }
 
-/// The contract's `(nextIndex, activeCount)` at `block`, or `None` for a set without those views.
-fn contract_counters(
+/// What the contract itself says about its member set at the pinned block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Verification {
+    /// `(nextIndex, activeCount)`: the staked set's slot and live counters.
+    Counters(u64, u64),
+    /// `currentRoot()` in decimal, for a set without `activeCount()` (PaidAccessSet).
+    Root(String, Option<u64>),
+    /// Neither view answered: a replay cannot be told apart from one with dropped logs, so it
+    /// is never promoted to a reusable checkpoint.
+    Unverified,
+}
+
+impl Verification {
+    /// True when the contract confirms `cp` as the member set at the pinned block.
+    fn confirms(&self, cp: &MembersCheckpoint) -> bool {
+        match self {
+            Self::Counters(next_index, active) => {
+                (cp.next_index(), cp.active_count()) == (*next_index, *active)
+            }
+            Self::Root(root, next) => cp.root == *root && next.is_none_or(|n| n == cp.next_index()),
+            Self::Unverified => false,
+        }
+    }
+
+    /// Reject a replay the contract disagrees with as an incomplete log scan.
+    fn check(&self, set: DiscoveredMembers, to: u64) -> Result<DiscoveredMembers, String> {
+        match self {
+            Self::Counters(next_index, active)
+                if set.document.members.len() as u64 != *next_index
+                    || set.live_count as u64 != *active =>
+            {
+                Err(format!(
+                    "incomplete member log: {} slots and {} live members replayed from logs, but the contract reports nextIndex {next_index} and activeCount {active} at block {to} (the RPC dropped logs)",
+                    set.document.members.len(),
+                    set.live_count
+                ))
+            }
+            Self::Root(root, next) if set.root != *root || next.is_some_and(|n| n != set.document.members.len() as u64) => Err(format!(
+                "incomplete member log: root {} replayed from logs, but the contract reports currentRoot {root} and nextIndex {next:?} at block {to} (the RPC dropped logs)",
+                set.root
+            )),
+            _ => Ok(set),
+        }
+    }
+}
+
+/// The contract's own account of its member set at `block`. Every view is read with one block
+/// selector: the hash when known, the number only when the endpoint rejects the hash form.
+fn contract_verification(
     rpc: &mut Rpc,
     address: &str,
     block: &str,
     target: &str,
-) -> Result<Option<(u64, u64)>, String> {
-    // Retry the entire pair, never combine values from different selectors of block state.
+) -> Result<Verification, String> {
     if !target.is_empty() {
-        match read_counters(rpc, address, json!({"blockHash":target})) {
+        match read_verification(rpc, address, json!({"blockHash":target})) {
             Err(error) if unsupported_hash_parameter(&error) => (),
             result => return result,
         }
     }
-    read_counters(rpc, address, json!(block))
+    read_verification(rpc, address, json!(block))
 }
 
+/// Error texts that mean the endpoint does not have the block (or its state). Falling back to
+/// a block number there could read a sibling block at the same height.
+const MISSING_BLOCK: &[&str] = &[
+    "is unknown",
+    "unknown block hash",
+    "unknown block",
+    "unknown header",
+    "header not found",
+    "block not found",
+    "not found",
+    "missing block",
+    "missing header",
+    "missing trie node",
+    "pruned",
+    "not available",
+    "does not exist",
+];
+
+/// Error texts that say the request's shape was refused, not the block it named.
+const PARAMETER_FORMAT: &[&str] = &[
+    "cannot unmarshal",
+    "unmarshal",
+    "cannot decode",
+    "invalid type",
+    "expected string",
+    "unsupported block identifier",
+    "unsupported block parameter",
+];
+
+/// True only when an `eth_call` error says the endpoint does not accept the EIP-1898
+/// `{"blockHash": ..}` selector. Anything that may mean a missing block fails closed.
 fn unsupported_hash_parameter(error: &str) -> bool {
     let Some(raw) = error.strip_prefix("eth_call: RPC error ") else {
         return false;
@@ -83,63 +160,73 @@ fn unsupported_hash_parameter(error: &str) -> bool {
     let message = details["message"]
         .as_str()
         .unwrap_or_default()
+        .trim()
         .to_ascii_lowercase();
-    // Some providers report missing blocks as invalid parameters.
-    if details["code"] == -32001
-        || [
-            "not found",
-            "unknown block",
-            "unknown header",
-            "missing block",
-            "missing header",
-            "not available",
-            "does not exist",
-        ]
-        .iter()
-        .any(|text| message.contains(text))
-    {
+    let data = match &details["data"] {
+        Value::Null => String::new(),
+        Value::String(text) => text.trim().to_ascii_lowercase(),
+        value => value.to_string().to_ascii_lowercase(),
+    };
+    let names = |text: &str, needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
+    // Some providers report missing blocks as invalid parameters, in the message or the data.
+    if details["code"] == -32001 || names(&message, MISSING_BLOCK) || names(&data, MISSING_BLOCK) {
         return false;
     }
-    details["code"] == -32602
-        || [
-            "invalid params",
-            "unmarshal",
-            "cannot decode",
-            "invalid argument",
-            "invalid type",
-            "unsupported block identifier",
-        ]
-        .iter()
-        .any(|text| message.contains(text))
+    // Detail that is not about the parameter's format may mean anything; do not guess.
+    if !data.is_empty() {
+        return names(&data, PARAMETER_FORMAT);
+    }
+    // Older nodes reject the object selector without giving a reason.
+    (details["code"] == -32602 && matches!(message.as_str(), "invalid params" | "invalid argument"))
+        || names(&message, PARAMETER_FORMAT)
 }
 
-fn read_counters(rpc: &mut Rpc, address: &str, at: Value) -> Result<Option<(u64, u64)>, String> {
-    let mut counters = [0u64; 2];
-    for (slot, selector) in [NEXT_INDEX_SELECTOR, ACTIVE_COUNT_SELECTOR]
-        .iter()
-        .enumerate()
-    {
-        let result = rpc.call("eth_call", json!([{ "to": address, "data": selector }, at]));
-        let word = match result {
-            Ok(Value::String(word)) => word,
-            Ok(_) => return Ok(None),
-            Err(error) if error.to_ascii_lowercase().contains("revert") => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let raw = word.trim_start_matches("0x");
-        if raw.len() != 64 {
-            return Ok(None);
-        }
-        let value = BigUint::parse_bytes(raw.as_bytes(), 16)
-            .ok_or_else(|| format!("contract counter is not a number: {word}"))?;
-        let digits = value.to_u64_digits();
-        counters[slot] = match digits.len() {
-            0 => 0,
-            1 => digits[0],
-            _ => return Err(format!("contract counter out of range: {word}")),
-        };
+/// One 32-byte word from a view, or `None` when the contract has no such view.
+fn read_word(
+    rpc: &mut Rpc,
+    address: &str,
+    selector: &str,
+    at: &Value,
+) -> Result<Option<BigUint>, String> {
+    let result = rpc.call("eth_call", json!([{ "to": address, "data": selector }, at]));
+    let word = match result {
+        Ok(Value::String(word)) => word,
+        Ok(_) => return Ok(None),
+        Err(error) if error.to_ascii_lowercase().contains("revert") => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let raw = word.trim_start_matches("0x");
+    if raw.len() != 64 {
+        return Ok(None);
     }
-    Ok(Some((counters[0], counters[1])))
+    BigUint::parse_bytes(raw.as_bytes(), 16)
+        .map(Some)
+        .ok_or_else(|| format!("contract view is not a number: {word}"))
+}
+
+fn read_verification(rpc: &mut Rpc, address: &str, at: Value) -> Result<Verification, String> {
+    let mut counter = |selector: &str| -> Result<Option<u64>, String> {
+        let Some(value) = read_word(rpc, address, selector, &at)? else {
+            return Ok(None);
+        };
+        match value.to_u64_digits().as_slice() {
+            [] => Ok(Some(0)),
+            [n] => Ok(Some(*n)),
+            _ => Err(format!("contract counter out of range: 0x{value:x}")),
+        }
+    };
+    // An append followed by a slash can restore the old root but still consume a slot.
+    let next = counter(NEXT_INDEX_SELECTOR)?;
+    if let Some(n) = next {
+        if let Some(active) = counter(ACTIVE_COUNT_SELECTOR)? {
+            return Ok(Verification::Counters(n, active));
+        }
+    }
+    // A big-endian uint256 word, compared in the decimal form the replay reports.
+    Ok(match read_word(rpc, address, CURRENT_ROOT_SELECTOR, &at)? {
+        Some(root) => Verification::Root(root.to_str_radix(10), next),
+        None => Verification::Unverified,
+    })
 }
 
 /// Prefix of the error for an endpoint that serves another chain than the caller named.
@@ -326,8 +413,10 @@ pub(crate) fn sync(
         if from_block > to {
             return reconstruct(&[], rln_identifier).map(checkpoint);
         }
-        let counters = contract_counters(&mut rpc, &address, to_hex, &target)?;
+        let verification = contract_verification(&mut rpc, &address, to_hex, &target)?;
         let mut prefix = None;
+        // An unverified set is always rebuilt from deployment: no earlier result is trusted.
+        let base = base.filter(|_| verification != Verification::Unverified);
         if let Some(cp) = base.filter(|c| {
             c.chain_id == expected_chain_id
                 && c.contract == address
@@ -335,11 +424,7 @@ pub(crate) fn sync(
                 && c.rln_identifier == rln_identifier
                 && c.last_block >= from_block
         }) {
-            let counts = Some((cp.next_index(), cp.active_count()));
-            if to == cp.last_block
-                && target == cp.block_hash
-                && (counters.is_none() || counters == counts)
-            {
+            if to == cp.last_block && target == cp.block_hash && verification.confirms(cp) {
                 return Ok(cp.clone());
             }
             if to > cp.last_block {
@@ -349,9 +434,10 @@ pub(crate) fn sync(
                     .unwrap_or(Value::Null);
                 if anchor["number"] == height && hash(&anchor).ok().as_ref() == Some(&cp.block_hash)
                 {
-                    // Every admission increments both counters. Only an exit or active slash
-                    // decreases activeCount; withdrawal and a second removal leave the tree alone.
-                    if counters == counts {
+                    // Every admission increments both counters and moves the root. Only an exit
+                    // or active slash decreases activeCount; withdrawal and a second removal
+                    // leave the tree alone. A paid slash leaves nextIndex but moves the root.
+                    if verification.confirms(cp) {
                         return Ok(MembersCheckpoint {
                             last_block: to,
                             block_hash: target,
@@ -396,18 +482,7 @@ pub(crate) fn sync(
                     .map(|cp| cp.to_discovered()),
                 None => reconstruct(&logs, rln_identifier),
             };
-            let outcome = replayed.and_then(|set| match counters {
-            Some((next_index, active))
-                if set.document.members.len() as u64 != next_index || set.live_count as u64 != active =>
-            {
-                Err(format!(
-                    "incomplete member log: {} slots and {} live members replayed from logs, but the contract reports nextIndex {next_index} and activeCount {active} at block {to} (the RPC dropped logs)",
-                    set.document.members.len(),
-                    set.live_count
-                ))
-            }
-            _ => Ok(set),
-        });
+            let outcome = replayed.and_then(|set| verification.check(set, to));
             match outcome {
                 Ok(set) => {
                     if !target.is_empty() {
@@ -426,12 +501,21 @@ pub(crate) fn sync(
                             return Err("chain changed during member scan".into());
                         }
                     }
-                    return Ok(checkpoint(set));
+                    let mut cp = checkpoint(set);
+                    if verification == Verification::Unverified {
+                        cp.block_hash.clear();
+                    }
+                    return Ok(cp);
                 }
                 // A public RPC pool can answer a wide eth_getLogs with a silently empty page: smaller
                 // pages reach a backend that has the history. Give up only at the floor.
                 Err(error) if is_incomplete(&error) && chunk > MIN_CHUNK => {
                     chunk = (chunk / 2).max(MIN_CHUNK);
+                }
+                // The suffix may sit on a base that no longer matches: rebuild once from deployment.
+                Err(error) if is_incomplete(&error) && prefix.is_some() && !retry => {
+                    retry = true;
+                    continue 'scan;
                 }
                 Err(error) if is_incomplete(&error) => {
                     return Err(format!("{error}; {rpc_url} returned partial history even in {chunk}-block pages, use another RPC"));

@@ -26,10 +26,15 @@ pub const REMOVED: &[&str] = &[
 // counters. A reconstruction that disagrees with them was built from an incomplete log
 // scan (M7 rehearsal 2026-09-30: a public RPC pool answered a 10 000-block eth_getLogs with an
 // EMPTY array from a pruned backend, so the client built a 3-slot tree, presented a root no
-// node knew, and every tunnel was refused `gate:wrong-group-root`). PaidAccessSet has no such
-// views; the check is skipped when the calls do not return a word.
+// node knew, and every tunnel was refused `gate:wrong-group-root`). PaidAccessSet has no
+// `activeCount()`; see `CURRENT_ROOT_SELECTOR`.
 pub const NEXT_INDEX_SELECTOR: &str = "0xfc7e9c6f";
 pub const ACTIVE_COUNT_SELECTOR: &str = "0x4331ed1f";
+// `currentRoot()` of both sets: the depth-20 Poseidon2 root the contract keeps in storage slot 3,
+// updated on every append and zero-in-place removal with the same zero value and hash as the
+// off-chain tree. PaidAccessSet has no `activeCount()`, so a reader checks its replayed root
+// against this word instead (a dropped slash leaves `nextIndex` unchanged but moves the root).
+pub const CURRENT_ROOT_SELECTOR: &str = "0xfdab463d";
 
 /// Every membership event topic a reader filters on.
 pub const ALL_TOPICS: &[&str] = &[
