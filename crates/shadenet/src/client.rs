@@ -358,6 +358,7 @@ pub struct Client {
     /// Highest `issued` accepted per canopy source (keyed by its signer set).
     canopy_floors: StdMutex<std::collections::HashMap<String, u64>>,
     members: Mutex<BTreeMap<MemberKey, MemberSnapshot>>,
+    checkpoints: Mutex<BTreeMap<MemberKey, Arc<leaves::MembersCheckpoint>>>,
     health: StdMutex<(HealthCache, HashSet<String>)>,
     rotation: StdMutex<SmoothWeightedState>,
     artifact: OnceCell<String>,
@@ -484,6 +485,7 @@ impl Client {
             canopy: Mutex::new(None),
             canopy_floors: StdMutex::new(std::collections::HashMap::new()),
             members: Mutex::new(BTreeMap::new()),
+            checkpoints: Mutex::new(BTreeMap::new()),
             health: StdMutex::new((cache, HashSet::new())),
             rotation: StdMutex::new(SmoothWeightedState::default()),
             artifact: OnceCell::new(),
@@ -984,9 +986,14 @@ impl Client {
         }))
     }
 
-    async fn fetch_members(&self, key: &MemberKey) -> Result<Arc<DiscoveredMembers>, Error> {
+    /// The member set for `key`, and whether the contract confirmed it (see [`leaves::sync`]).
+    async fn fetch_members(
+        &self,
+        key: &MemberKey,
+    ) -> Result<(Arc<DiscoveredMembers>, bool), Error> {
         self.counters.member_fetches.fetch_add(1, Ordering::Relaxed);
         let rln_identifier = self.config.rln_identifier.parse::<u64>().unwrap_or(1);
+        let base = self.checkpoints.lock().await.get(key).cloned();
         let request = key.clone();
         let result = tokio::task::spawn_blocking(move || {
             // ADR 0012: try every RPC endpoint in the record's order; the first complete member set
@@ -994,13 +1001,14 @@ impl Client {
             // So is an endpoint on another chain than the record's, before a log is read from it.
             let mut failures = Vec::new();
             for rpc_url in &request.rpc_urls {
-                match leaves::fetch_members_on_chain(
+                match leaves::sync(
                     rpc_url,
                     &request.contract,
                     request.from_block,
                     &request.block_tag,
                     rln_identifier,
                     request.chain_id,
+                    leaves::Cache::Verified(base.as_deref()),
                 ) {
                     Ok(set) => return Ok(set),
                     Err(error) => {
@@ -1016,7 +1024,14 @@ impl Client {
         .await
         .map_err(|e| Error::Internal(e.to_string()))?;
         match result {
-            Ok(set) => {
+            Ok((cp, verified)) => {
+                let set = cp.to_discovered();
+                if verified && !cp.block_hash.is_empty() && cp.last_block >= key.from_block {
+                    self.checkpoints
+                        .lock()
+                        .await
+                        .insert(key.clone(), Arc::new(cp));
+                }
                 tracing::debug!(
                     contract = %key.contract,
                     tag = %key.block_tag,
@@ -1024,7 +1039,7 @@ impl Client {
                     root = %set.root,
                     "member set fetched"
                 );
-                Ok(Arc::new(set))
+                Ok((Arc::new(set), verified))
             }
             Err(error) => {
                 self.counters
@@ -1048,19 +1063,24 @@ impl Client {
                 }
             }
         }
-        let set = self.fetch_members(key).await?;
-        self.members.lock().await.insert(
-            key.clone(),
-            MemberSnapshot {
-                set: Arc::clone(&set),
-                fetched_at: Instant::now(),
-            },
-        );
+        let (set, verified) = self.fetch_members(key).await?;
+        // An unverified replay may be missing logs the RPC dropped: it is used for this read and
+        // never served again, so the next read asks the RPC afresh.
+        if verified {
+            self.members.lock().await.insert(
+                key.clone(),
+                MemberSnapshot {
+                    set: Arc::clone(&set),
+                    fetched_at: Instant::now(),
+                },
+            );
+        }
         Ok(set)
     }
 
     async fn forget_members(&self) {
         self.members.lock().await.clear();
+        self.checkpoints.lock().await.clear();
     }
 
     /// The ordered member set to prove against, checking the leaf is in it. A leaf missing from a
@@ -2888,6 +2908,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unverified_set_is_read_again_instead_of_served_from_the_snapshot() {
+        use serde_json::json;
+        let starts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = starts.clone();
+        let (url, _) = crate::leaves::tests::fake_rpc(move |method, p| match method {
+            "eth_getBlockByNumber" => json!({"number":"0xa","hash":format!("0x{:064x}",10)}),
+            "eth_call" => json!("0x"),
+            "eth_getLogs" => {
+                let mut scans = seen.lock().unwrap();
+                scans.push(p[0]["fromBlock"].clone());
+                if scans.len() == 1 {
+                    json!([])
+                } else {
+                    json!([{"blockNumber":"0x9","logIndex":"0x0","topics":[shadenet_rln::replay::REGISTERED[2],"0x2a"]}])
+                }
+            }
+            _ => panic!(),
+        });
+        let client = pinned(|builder| builder.rpc_url(Some(url)));
+        let mut key = client.member_key(None).unwrap().unwrap();
+        key.chain_id = None;
+        key.from_block = 7;
+        let ttl = Duration::from_secs(60);
+        // Neither counters nor a root: the first scan, which lost the admission, is kept nowhere.
+        assert_eq!(client.members_for(&key, ttl).await.unwrap().live_count, 0);
+        assert!(!client.checkpoints.lock().await.contains_key(&key));
+        assert!(!client.members.lock().await.contains_key(&key));
+        // The next read inside the TTL reaches the recovered RPC with nothing invalidated by hand.
+        assert_eq!(
+            client
+                .members_for(&key, ttl)
+                .await
+                .unwrap()
+                .document
+                .members,
+            ["42"]
+        );
+        assert_eq!(*starts.lock().unwrap(), [json!("0x7"), json!("0x7")]);
+    }
+
+    #[tokio::test]
+    async fn a_verified_set_is_served_from_the_snapshot_until_forgotten() {
+        use serde_json::json;
+        let starts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = starts.clone();
+        let (url, asked) = crate::leaves::tests::fake_rpc(move |method, p| match method {
+            "eth_getBlockByNumber" => json!({"number":"0xa","hash":format!("0x{:064x}",10)}),
+            // nextIndex 1 and activeCount 1: the contract confirms the one replayed member.
+            "eth_call" => json!(format!("0x{:064x}", 1)),
+            "eth_getLogs" => {
+                seen.lock().unwrap().push(p[0]["fromBlock"].clone());
+                json!([{"blockNumber":"0x9","logIndex":"0x0","topics":[shadenet_rln::replay::REGISTERED[2],"0x2a"]}])
+            }
+            _ => panic!(),
+        });
+        let client = pinned(|builder| builder.rpc_url(Some(url)));
+        let mut key = client.member_key(None).unwrap().unwrap();
+        key.chain_id = None;
+        key.from_block = 7;
+        let ttl = Duration::from_secs(60);
+        let set = client.members_for(&key, ttl).await.unwrap();
+        assert_eq!(set.document.members, ["42"]);
+        assert!(client.checkpoints.lock().await.contains_key(&key));
+        // The second read inside the TTL is the snapshot: the RPC is not asked anything at all,
+        // not even the header a checkpoint reuse would need.
+        let calls = asked.lock().unwrap().len();
+        let set = client.members_for(&key, ttl).await.unwrap();
+        assert_eq!(set.document.members, ["42"]);
+        assert_eq!(asked.lock().unwrap().len(), calls);
+        assert_eq!(*starts.lock().unwrap(), [json!("0x7")]);
+        // Forgetting drops the checkpoint with the snapshot: the next read starts at deployment.
+        client.forget_members().await;
+        let set = client.members_for(&key, ttl).await.unwrap();
+        assert_eq!(set.document.members, ["42"]);
+        assert_eq!(*starts.lock().unwrap(), [json!("0x7"), json!("0x7")]);
+    }
+
+    #[tokio::test]
     async fn an_rpc_on_another_chain_is_skipped_for_the_next_one() {
         // #478 MN1: the record's set is read on the record's chain. The first endpoint here
         // serves mainnet: it is asked for its chain id and nothing else, and the next is read.
@@ -2903,7 +3001,7 @@ mod tests {
         let client = pinned(|builder| builder.rpc_url(Some(format!("{mainnet},{sepolia}"))));
         let key = client.member_key(None).unwrap().unwrap();
         assert_eq!(key.chain_id, Some(record_chain));
-        let set = client.fetch_members(&key).await.unwrap();
+        let (set, _) = client.fetch_members(&key).await.unwrap();
         assert_eq!(set.live_count, 0);
         assert_eq!(*mainnet_asked.lock().unwrap(), ["eth_chainId"]);
         assert_eq!(
