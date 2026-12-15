@@ -206,7 +206,7 @@ function main() {
 //     halving; small ranges stay ONE call; a non-range error is NOT retried; NodeRootProvider
 //     reconstructs the same root through the paged path and then scans INCREMENTALLY (finalized).
 //     Plus the start-block resolution: SHADE_TREE_FROM_BLOCKS > SHADE_TREE_FROM_BLOCK > network record > 0.
-function fakeRpc({ logs, cap, head, storage = "0x0", message = (c) => `exceed maximum block range: ${c}`, resultCap = null, fail = null }) {
+function fakeRpc({ logs, cap, head, views = null, storage = "0x0", message = (c) => `exceed maximum block range: ${c}`, resultCap = null, fail = null }) {
   const seen = []; // every eth_getLogs [from, to] asked, in order
   const blockTags = [];
   const state = { head, storage };
@@ -233,7 +233,14 @@ function fakeRpc({ logs, cap, head, storage = "0x0", message = (c) => `exceed ma
         if (resultCap != null && hit.length > resultCap) return reply(null, { code: -32005, message: `query returned more than ${resultCap} results. Try with this block range [0x${from.toString(16)}, 0x${to.toString(16)}]` });
         return reply(hit);
       }
-      if (j.method === "eth_call") return reply("0x");
+      if (j.method === "eth_call") {
+        if (!views) return reply("0x");
+        const data = j.params[0].data;
+        if (data === "0x4331ed1f") return reply(null, { code: 3, message: "execution reverted" });
+        const replay = reconstructGroup(views.filter(l => Number(l.blockNumber) <= state.head));
+        const value = data === "0xfc7e9c6f" ? replay.group.members.length : data === "0xfdab463d" ? replay.group.root : null;
+        return reply(value == null ? "0x" : "0x" + BigInt(value).toString(16).padStart(64, "0"));
+      }
       if (j.method === "eth_getStorageAt") return reply(state.storage);
       reply(null);
     });
@@ -364,11 +371,36 @@ async function pagedLogs() {
     ok(!isLogRangeError("exceeds limit of 5") && !isLogRangeError("is over limit of 5") && !isLogRangeError("range") && !isLogRangeError("") && !isLogRangeError(null) && !isLogRangeError(undefined),
       "a bare limit phrase, the bare word range, and an empty or missing error are not caps");
   }
+  for (const verified of [true, false]) {
+    const history = [evlog(T.deposit, 123, 100, 0), evlog(T.deposit, 456, 101, 0)];
+    const visible = history.slice(0, 1);
+    const rpc = await fakeRpc({ logs: visible, views: verified ? history : null, head: 90 });
+    const saved = process.env.SHADE_TREE_FROM_BLOCK;
+    process.env.SHADE_TREE_FROM_BLOCK = "0x64";
+    try {
+      const p = NodeRootProvider({ rpcUrl: rpc.url, contract: CONTRACT });
+      await p.currentRoots();
+      rpc.setHead(95);
+      await p.currentRoots();
+      rpc.setHead(105);
+      const partial = await p.currentRoots();
+      ok(verified ? partial.stale && /incomplete/.test(partial.error) : partial.leafCount === 1,
+        `dropped paid event with views=${verified} cannot establish a checkpoint`);
+      visible.push(history[1]);
+      const repaired = await p.currentRoots();
+      ok(!repaired.stale && repaired.roots[0] === reconstructRoot(history) && rpc.seen.length >= 2 && rpc.seen.every(([from]) => from === 100),
+        `cold recovery respects deployment after two earlier polls, views=${verified}`);
+    } finally {
+      if (saved == null) delete process.env.SHADE_TREE_FROM_BLOCK;
+      else process.env.SHADE_TREE_FROM_BLOCK = saved;
+      rpc.close();
+    }
+  }
   // h. NodeRootProvider end to end over the capped RPC: same root as the oracle, then INCREMENTAL
   //    (finalized): an unchanged head is no eth_getLogs at all; a moved head fetches only the new
   //    blocks; a head that moved BACKWARDS (RPC switched/behind) triggers a full rescan.
   {
-    const rpc = await fakeRpc({ logs, cap: 50_000, head: 101_000 });
+    const rpc = await fakeRpc({ logs, views: logs, cap: 50_000, head: 101_000 });
     const saved = { SHADE_TREE_FROM_BLOCK: process.env.SHADE_TREE_FROM_BLOCK, SHADE_TREE_FROM_BLOCKS: process.env.SHADE_TREE_FROM_BLOCKS, SHADE_TREE_LOGS_CHUNK: process.env.SHADE_TREE_LOGS_CHUNK, SHADE_TREE_CONFIRMATIONS: process.env.SHADE_TREE_CONFIRMATIONS };
     process.env.SHADE_TREE_FROM_BLOCK = "0x0"; process.env.SHADE_TREE_LOGS_CHUNK = "10000"; delete process.env.SHADE_TREE_FROM_BLOCKS; delete process.env.SHADE_TREE_CONFIRMATIONS;
     try {

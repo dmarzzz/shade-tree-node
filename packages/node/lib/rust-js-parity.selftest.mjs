@@ -36,6 +36,7 @@ try {
 console.log('Rust file fence: PASS');
 
 let head = 1, fork = 0, failure = false, badParent = false, changeDuringReplay = false;
+let delaySuffix = false;
 const logs = [], ranges = [];
 const word = n => '0x' + BigInt(n).toString(16).padStart(64, '0');
 const hash = n => word(n + fork * 10000);
@@ -54,6 +55,7 @@ globalThis.fetch = async (_, { body }) => {
     assert.equal(method, 'eth_getLogs');
     const { fromBlock, toBlock } = params[0];
     ranges.push(Number(fromBlock));
+    if (delaySuffix) await new Promise(resolve => setTimeout(resolve, 30));
     result = failure ? null : logs.filter(l => l.blockNumber >= Number(fromBlock) && l.blockNumber <= Number(toBlock))
       .map(l => ({ ...l, blockHash: hash(l.blockNumber) }));
     if (changeDuringReplay) fork++;
@@ -72,11 +74,15 @@ try {
   await check();
   for (const leaf of leaves) { append(leaf); await check(); assert.equal(ranges.at(-1), head); }
   append(leaves[1], TOPIC.slashedV4);
-  const roots = await check();
-  assert.equal(roots[0], vector.root);
+  assert.equal((await check())[0], vector.root);
   const count = ranges.length;
-  await Promise.all([check(), check()]);
-  assert.equal(ranges.length, count);
+  append(76);
+  delaySuffix = true;
+  const [roots, second] = await Promise.all([check(), check()]);
+  delaySuffix = false;
+  assert.deepEqual(ranges.slice(count), [head]);
+  assert.deepEqual(roots, second);
+  assert.notEqual(roots[0], vector.root);
   append(77);
   failure = true;
   const stale = await provider.currentRoots();
@@ -126,7 +132,12 @@ try {
   }
 } finally { globalThis.fetch = originalFetch; }
 
-if (process.env.SHADENET_PARITY_ORACLE) {
+if (!process.env.SHADENET_PARITY_ORACLE) {
+  if (process.env.SHADENET_PARITY_REQUIRE_ORACLE === '1' || process.argv.includes('--require-oracle')) {
+    throw new Error('SHADENET_PARITY_ORACLE is required');
+  }
+  console.log('JS proof -> Rust: SKIP (SHADENET_PARITY_ORACLE unset)');
+} else {
   const p = await proveForSlot(42n, 123n, 0, requestSignal('example.org:443', 'test'), { group, limit: 32 });
   const run = spawnSync(process.env.SHADENET_PARITY_ORACLE, ['verify'], { input: JSON.stringify(p.proof.snarkProof), encoding: 'utf8' });
   cleanUp();

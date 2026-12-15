@@ -1,5 +1,6 @@
 // Optional standalone oracle linked against the workspace build of shadenet-rln.
 use serde_json::{json, Value};
+use shadenet_proto::{calculate_signal_hash, request_signal};
 use shadenet_rln::{identity::*, tree::*, verify::*};
 fn main() {
     let id = derive_identity("42", 8).unwrap();
@@ -25,6 +26,11 @@ fn main() {
         let proof = parse_proof(&snark["proof"]).unwrap();
         let inputs = ["y", "root", "nullifier", "x", "externalNullifier"]
             .map(|k| parse_fr(snark["publicSignals"][k].as_str().unwrap()).unwrap());
+        let x = |nonce| calculate_signal_hash(&request_signal("example.org:443", nonce));
+        assert_eq!(inputs[3], parse_fr(&x("test")).unwrap());
+        assert_ne!(inputs[3], parse_fr(&x("changed")).unwrap());
+        assert_eq!(inputs[4], external_nullifier(123, &1u32.into()));
+        assert_eq!(inputs[1], tree.root());
         assert!(verify(&key, &proof, &inputs).unwrap());
         eprintln!("JS proof -> Rust: PASS");
     }
