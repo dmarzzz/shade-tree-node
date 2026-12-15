@@ -10,14 +10,14 @@ Revision `985f4c6c456baf64e897ef937859add683e0ec10`. The strongest claims here a
 | Quint 0.33.1 | 18 invariants across four models; all 25 required witness categories observed. Each model: 2,000 sampled traces × 40 steps, simulation seed 42, one thread. Each ITF fixture: 41 states. |
 | Dafny 4.11.0+fcb2042d6d043a2634f0854338c08feeaaaf4ae2, Z3 4.12.6 | Merkle 12 verified, Shamir 7, WAL 14; zero errors. These are verifier counts, not distinct named lemmas. |
 | Forge 1.5.1-stable (`b0a9dd9ceda36f63e2326ce530c10e6916f4b8a2`), configured solc 0.8.24 | 187/187 across 20 suites; `scripts/foundry_invariant_gate.py` baseline true, 6/6 compiled mutants killed |
-| rustc 1.98.0 (`88d9e12ae`), Cargo 1.98.0 (`797e8a9bc`) | Formatting clean; Clippy clean with warnings denied, default and no-default builds |
+| rustc 1.98.0 (`88d9e12ae`), Cargo 1.98.0 (`797e8a9bc`) | Clippy (`shadenet`, `shadenet-node`) clean with warnings denied, default and `--no-default-features` builds; `rustfmt --check` clean |
 | `shadenet` | Default / no-default: lib 177/177 and 87/87; `client_det_sim` 5/5 each; `itf_replay` 2/2 each. Default `leaves_sync_oracle` 6/6. |
 | `shadenet-node` | Lib 106/106; `itf_replay` 6/6; `session` 10/10; `multiplex_tunnel` 5/5; `verify_oracle` 6/6 |
 | `shadenet-proto`, `shadenet-service` | Protocol 93/93 (14 + 52 + 27); service 23/23 |
 | `shadenet-rln` | `prove,embedded-artifacts` 39/39 (18 + 1 + 1 + 3 + 7 + 7 + 2); no-default 28/28 (13 + 1 + 7 + 7). Witness suite runs only in the former. |
 | Node.js v24.14.0 | 2/2 targeted selftests: four parity groups including live Rust proof verification, seven removal assertions, zero failures. Not a full npm run. |
 
-The formal, protocol, service, RLN and JS results were rechecked for this report. Foundry, client, node and lint results are from independent verification of the same revision. Counts overlap across configurations; do not sum them as unique properties.
+All ledger results were recorded against `985f4c6c456baf64e897ef937859add683e0ec10` using the commands in [Reproduce](#reproduce). The formal, protocol, service, RLN and JS checks were rerun for this report; the Foundry, client, node and lint counts come from an earlier run on that revision. Counts overlap across configurations; do not sum them as unique properties.
 
 ## Property-to-code matrix
 
@@ -27,8 +27,8 @@ Model paths below are relative to `specs/formal/quint/` or `specs/formal/dafny/`
 
 | Property | Implementation and evidence |
 |---|---|
-| `node_admission.qnt`: no unslashed double spend; slashing is monotone for retained entries; replay requires matching share and window | `shadenet-node/src/spent.rs` (`SpentSet::admit`, `sweep`); `shadenet-node/tests/itf_replay.rs::node_traces` seeds 42 and 1337; `first_then_replay_then_over_spend`, `a_replay_outside_the_window_is_refused` |
-| Restart does not reopen committed budget. `wal_recovery.dfy`: `IgnoreTail`, `Split`, `ReplayCorrect`, `Conservation`, `Recovery`, `Crash` | `spent.rs` (`load`, `flush_checked`, `append`, `compact`); `journal_write_and_sync_faults_retry_from_the_committed_prefix` and `compaction_never_installs_a_snapshot_the_loader_refuses`. The abstract result concerns complete ordered upserts plus an incomplete suffix, before TTL eviction. |
+| `node_admission.qnt`: no unslashed double spend; slashing is monotone for retained entries; replay requires matching share and window | `shadenet-node/src/spent.rs` (`SpentSet::admit`, `sweep`); `shadenet-node/tests/itf_replay.rs::node_traces` seeds 42 and 1337; `spent.rs::first_then_replay_then_over_spend`, `spent.rs::a_replay_outside_the_window_is_refused` |
+| Restart does not reopen committed budget. `wal_recovery.dfy`: `IgnoreTail`, `Split`, `ReplayCorrect`, `Conservation`, `Recovery`, `Crash` | `spent.rs` (`load`, `flush_checked`, `append`, `compact`); `spent.rs::journal_write_and_sync_faults_retry_from_the_committed_prefix` and `spent.rs::compaction_never_installs_a_snapshot_the_loader_refuses`. The abstract result concerns complete ordered upserts plus an incomplete suffix, before TTL eviction. |
 
 ### 2. Session tickets and multiplexed tunnel
 
@@ -49,7 +49,7 @@ Model paths below are relative to `specs/formal/quint/` or `specs/formal/dafny/`
 | Property | Implementation and evidence |
 |---|---|
 | `incremental_merkle.dfy`: `PaddingRoot`, `PathEquivalence`, `Remove`, `Insert` relate path updates to full padded trees for an arbitrary ordered pair hash | `shadenet-rln/src/tree.rs`; `shadenet/tests/leaves_sync_oracle.rs` compares canonical state after sync, paid suffix recovery, rejected unverifiable sets, bounded reorg retries, sibling tips and missing hashes. |
-| `rln_shamir.dfy`: `Recover`, `Unique`, `SameSlot` require distinct abscissae on one line; identity, external nullifier and message ID fix the slope | `shadenet-rln/src/slash.rs::reconstruct_secret`. Exact real arithmetic, not verification of BN254 operations or of cross-slot recovery. |
+| `rln_shamir.dfy`: `Recover`, `Unique`, `SameSlot` require distinct abscissae on one line; identity, external nullifier and message ID fix the slope | `shadenet-node/src/slash.rs::reconstruct_secret`. Exact real arithmetic, not verification of BN254 operations or of cross-slot recovery. |
 | Native assignment agrees with WASM and satisfies the constraints | `shadenet-rln/tests/native_witness_oracle.rs`: 34 cases comparing all wires and checking 5,820 constraints per case; `resident_reuses_keys_and_native_envelope_cross_verifies` and `invalid_slot_limit_or_path_fails_before_assignment` |
 | Wire decoding, proof coordinates, batch behavior, reload and receipt handling | `shadenet-node/tests/verify_oracle.rs`: `wire`, `coordinates`, `batches`, `reload`, `receipts`, `sparse_regrowth_and_concurrent_publication`. `shadenet-proto/tests/proto_formal.rs` checks canonical encodings, digest and signal binding against oracles and altered inputs. |
 
@@ -135,6 +135,7 @@ cargo test -p shadenet-node --lib --test itf_replay --test session --test multip
 For live parity, use matching rlibs from a single build. Without the oracle the proof group may skip. The recorded run used an isolated export of the revision with installed dependencies and the checkout's circuits.
 
 ```sh
+(
 set -e
 export CARGO_TARGET_DIR=$(mktemp -d)
 cargo build --locked -p shadenet-rln -p shadenet-proto --features prove,embedded-artifacts
@@ -147,4 +148,5 @@ rustc --edition=2021 -L dependency="$D/deps" \
 SHADENET_PARITY_ORACLE="$D/oracle" SHADENET_PARITY_REQUIRE_ORACLE=1 \
   node packages/node/lib/rust-js-parity.selftest.mjs
 node packages/node/lib/rln-removal-parity.selftest.mjs
+)
 ```
