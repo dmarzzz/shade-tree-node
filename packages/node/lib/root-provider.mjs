@@ -553,9 +553,12 @@ export async function replayVerified({ contract, rpcUrl = RPC_URL(), toBlock, fe
   let replay = reconstructGroup(logs, { trackFrom });
   while (!replayMatchesCounters(replay, counters)) {
     if (size <= LOGS_CHUNK_FLOOR) {
+      const reported = counters.activeCount != null
+        ? `nextIndex ${counters.nextIndex} / activeCount ${counters.activeCount}`
+        : `nextIndex ${counters.nextIndex ?? "n/a"} / currentRoot ${counters.currentRoot ?? "n/a"}`;
       throw new Error(
         `member log incomplete from ${rpcUrl}: ${replay.group.members.length} slots / ${replay.active} live replayed from logs, ` +
-        `the contract reports ${JSON.stringify(counters)} at ${toBlock} ` +
+        `the contract reports ${reported} at ${toBlock} ` +
         `(the RPC dropped logs even in ${size}-block pages; use another RPC)`
       );
     }
