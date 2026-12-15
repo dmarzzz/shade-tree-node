@@ -134,6 +134,12 @@ pub fn apply_logs_incremental(
     if new_last_block <= base.last_block {
         return Err("checkpoint did not advance".into());
     }
+    for log in logs {
+        let (height, _) = log_order(log);
+        if height <= BigUint::from(base.last_block) || height > BigUint::from(new_last_block) {
+            return Err(format!("membership log outside delta at block {height}"));
+        }
+    }
     let set = replay(logs, base.rln_identifier, Some(base))?;
     Ok(MembersCheckpoint {
         last_block: new_last_block,
@@ -206,11 +212,15 @@ fn replay(
             // the contract's slot for this leaf. A register that lands past the next free slot
             // means the scan skipped earlier registrations; appending it would build a tree no
             // node shares.
-            if let Some(index) = topics.get(2).and_then(Value::as_str).and_then(hex_number) {
+            if let Some(topic) = topics.get(2) {
+                let index = topic
+                    .as_str()
+                    .and_then(hex_number)
+                    .ok_or("invalid registration index")?;
                 let expected = BigUint::from(members.len());
-                if index > expected {
+                if index != expected {
                     return Err(format!(
-                        "incomplete member log: registration of slot {index} arrived with only {expected} slots replayed (the RPC dropped earlier logs)"
+                        "incomplete member log: registration of slot {index} arrived with {expected} slots replayed"
                     ));
                 }
             }

@@ -1022,10 +1022,12 @@ impl Client {
         match result {
             Ok(cp) => {
                 let set = cp.to_discovered();
-                self.checkpoints
-                    .lock()
-                    .await
-                    .insert(key.clone(), Arc::new(cp));
+                if !cp.block_hash.is_empty() && cp.last_block >= key.from_block {
+                    self.checkpoints
+                        .lock()
+                        .await
+                        .insert(key.clone(), Arc::new(cp));
+                }
                 tracing::debug!(
                     contract = %key.contract,
                     tag = %key.block_tag,
@@ -1070,6 +1072,7 @@ impl Client {
 
     async fn forget_members(&self) {
         self.members.lock().await.clear();
+        self.checkpoints.lock().await.clear();
     }
 
     /// The ordered member set to prove against, checking the leaf is in it. A leaf missing from a
@@ -2894,6 +2897,45 @@ mod tests {
         assert_eq!(key.chain_id, None);
         assert_eq!(client.epoch_seconds(), 60);
         assert_eq!(client.tier(), crate::profile::LEGACY_DEFAULT_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_pruned_counterless_set_rebuilds_from_deployment() {
+        use serde_json::json;
+        let starts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = starts.clone();
+        let (url, _) = crate::leaves::tests::fake_rpc(move |method, p| match method {
+            "eth_getBlockByNumber" => json!({"number":"0xa","hash":format!("0x{:064x}",10)}),
+            "eth_call" => json!("0x"),
+            "eth_getLogs" => {
+                let mut scans = seen.lock().unwrap();
+                scans.push(p[0]["fromBlock"].clone());
+                if scans.len() == 1 {
+                    json!([])
+                } else {
+                    json!([{"blockNumber":"0x9","logIndex":"0x0","topics":[shadenet_rln::replay::REGISTERED[2],"0x2a"]}])
+                }
+            }
+            _ => panic!(),
+        });
+        let client = pinned(|builder| builder.rpc_url(Some(url)));
+        let mut key = client.member_key(None).unwrap().unwrap();
+        key.chain_id = None;
+        key.from_block = 7;
+        let ttl = Duration::from_secs(60);
+        assert_eq!(client.members_for(&key, ttl).await.unwrap().live_count, 0);
+        assert!(client.checkpoints.lock().await.contains_key(&key));
+        client.forget_members().await;
+        assert_eq!(
+            client
+                .members_for(&key, ttl)
+                .await
+                .unwrap()
+                .document
+                .members,
+            ["42"]
+        );
+        assert_eq!(*starts.lock().unwrap(), [json!("0x7"), json!("0x7")]);
     }
 
     #[tokio::test]

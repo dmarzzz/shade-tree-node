@@ -61,16 +61,27 @@ fn contract_counters(
     rpc: &mut Rpc,
     address: &str,
     block: &str,
+    target: &str,
 ) -> Result<Option<(u64, u64)>, String> {
     let mut counters = [0u64; 2];
     for (slot, selector) in [NEXT_INDEX_SELECTOR, ACTIVE_COUNT_SELECTOR]
         .iter()
         .enumerate()
     {
-        let word = match rpc.call(
-            "eth_call",
-            json!([{ "to": address, "data": selector }, block]),
-        ) {
+        let mut call =
+            |at: Value| rpc.call("eth_call", json!([{ "to": address, "data": selector }, at]));
+        let result = if target.is_empty() {
+            call(json!(block))
+        } else {
+            call(json!({"blockHash":target})).or_else(|error| {
+                if error.to_ascii_lowercase().contains("revert") {
+                    Err(error)
+                } else {
+                    call(json!(block))
+                }
+            })
+        };
+        let word = match result {
             Ok(Value::String(word)) => word,
             Ok(_) => return Ok(None),
             Err(error) if error.to_ascii_lowercase().contains("revert") => return Ok(None),
@@ -219,7 +230,7 @@ pub fn fetch_members_incremental(
         expected_chain_id,
         Cache::Verified(base.as_ref()),
     )?;
-    if cp.last_block >= from_block {
+    if cp.last_block >= from_block && !cp.block_hash.is_empty() {
         save_checkpoint(path, &cp).map_err(|e| e.to_string())?;
     }
     Ok(cp)
@@ -246,76 +257,82 @@ pub(crate) fn sync(
     if let Some(expected) = expected_chain_id {
         require_chain(&mut rpc, expected)?;
     }
-    let block = rpc.call("eth_getBlockByNumber", json!([block_tag, false]))?;
-    let to_hex = block
-        .get("number")
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("eth_getBlockByNumber({block_tag}) returned no block"))?;
-    let to = u64::from_str_radix(to_hex.trim_start_matches("0x"), 16)
-        .map_err(|_| format!("bad block number: {to_hex}"))?;
-    let (target, base) = match cache {
-        Cache::Disabled => (String::new(), None),
-        Cache::Verified(cp) => (hash(&block)?, cp),
-    };
-    let checkpoint = |set: DiscoveredMembers| MembersCheckpoint {
-        version: 1,
-        chain_id: expected_chain_id,
-        contract: address.clone(),
-        rln_identifier,
-        from_block,
-        last_block: to,
-        block_hash: target.clone(),
-        members: set.document.members,
-        live_count: set.live_count,
-        root: set.root,
-    };
-    if from_block > to {
-        return reconstruct(&[], rln_identifier).map(checkpoint);
-    }
-    let counters = contract_counters(&mut rpc, &address, to_hex)?;
-    let mut prefix = None;
-    if let Some(cp) = base.filter(|c| {
-        c.chain_id == expected_chain_id
-            && c.contract == address
-            && c.from_block == from_block
-            && c.rln_identifier == rln_identifier
-            && c.last_block >= from_block
-    }) {
-        let counts = Some((cp.next_index(), cp.active_count()));
-        if to == cp.last_block
-            && target == cp.block_hash
-            && (counters.is_none() || counters == counts)
-        {
-            return Ok(cp.clone());
-        }
-        if to > cp.last_block {
-            let height = format!("0x{:x}", cp.last_block);
-            let anchor = rpc.call("eth_getBlockByNumber", json!([height, false]))?;
-            if anchor["number"] == height && hash(&anchor).ok().as_ref() == Some(&cp.block_hash) {
-                // Every admission increments both counters. Only an exit or active slash
-                // decreases activeCount; withdrawal and a second removal leave the tree alone.
-                if counters == counts {
-                    return Ok(MembersCheckpoint {
-                        last_block: to,
-                        block_hash: target,
-                        ..cp.clone()
-                    });
-                }
-                prefix = Some(cp);
-            }
-        }
-    }
-    let start = prefix.map_or(from_block, |cp| cp.last_block + 1);
-    let mut chunk = 10_000u64;
-    loop {
-        let logs = scan_logs(&mut rpc, &address, start, to, &mut chunk)?;
-        let replayed = match prefix {
-            Some(cp) => {
-                apply_logs_incremental(cp, &logs, to, target.clone()).map(|cp| cp.to_discovered())
-            }
-            None => reconstruct(&logs, rln_identifier),
+    let mut retry = false;
+    'scan: loop {
+        let block = rpc.call("eth_getBlockByNumber", json!([block_tag, false]))?;
+        let to_hex = block
+            .get("number")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("eth_getBlockByNumber({block_tag}) returned no block"))?;
+        let to = u64::from_str_radix(to_hex.trim_start_matches("0x"), 16)
+            .map_err(|_| format!("bad block number: {to_hex}"))?;
+        let (target, base) = match cache {
+            Cache::Disabled => (String::new(), None),
+            Cache::Verified(_) if block["hash"].is_null() => (String::new(), None),
+            Cache::Verified(_) if retry => (hash(&block)?, None),
+            Cache::Verified(cp) => (hash(&block)?, cp),
         };
-        let outcome = replayed.and_then(|set| match counters {
+        let checkpoint = |set: DiscoveredMembers| MembersCheckpoint {
+            version: 1,
+            chain_id: expected_chain_id,
+            contract: address.clone(),
+            rln_identifier,
+            from_block,
+            last_block: to,
+            block_hash: target.clone(),
+            members: set.document.members,
+            live_count: set.live_count,
+            root: set.root,
+        };
+        if from_block > to {
+            return reconstruct(&[], rln_identifier).map(checkpoint);
+        }
+        let counters = contract_counters(&mut rpc, &address, to_hex, &target)?;
+        let mut prefix = None;
+        if let Some(cp) = base.filter(|c| {
+            c.chain_id == expected_chain_id
+                && c.contract == address
+                && c.from_block == from_block
+                && c.rln_identifier == rln_identifier
+                && c.last_block >= from_block
+        }) {
+            let counts = Some((cp.next_index(), cp.active_count()));
+            if to == cp.last_block
+                && target == cp.block_hash
+                && (counters.is_none() || counters == counts)
+            {
+                return Ok(cp.clone());
+            }
+            if to > cp.last_block {
+                let height = format!("0x{:x}", cp.last_block);
+                let anchor = rpc
+                    .call("eth_getBlockByNumber", json!([height, false]))
+                    .unwrap_or(Value::Null);
+                if anchor["number"] == height && hash(&anchor).ok().as_ref() == Some(&cp.block_hash)
+                {
+                    // Every admission increments both counters. Only an exit or active slash
+                    // decreases activeCount; withdrawal and a second removal leave the tree alone.
+                    if counters == counts {
+                        return Ok(MembersCheckpoint {
+                            last_block: to,
+                            block_hash: target,
+                            ..cp.clone()
+                        });
+                    }
+                    prefix = Some(cp);
+                }
+            }
+        }
+        let start = prefix.map_or(from_block, |cp| cp.last_block + 1);
+        let mut chunk = 10_000u64;
+        loop {
+            let logs = scan_logs(&mut rpc, &address, start, to, &mut chunk)?;
+            let replayed = match prefix {
+                Some(cp) => apply_logs_incremental(cp, &logs, to, target.clone())
+                    .map(|cp| cp.to_discovered()),
+                None => reconstruct(&logs, rln_identifier),
+            };
+            let outcome = replayed.and_then(|set| match counters {
             Some((next_index, active))
                 if set.document.members.len() as u64 != next_index || set.live_count as u64 != active =>
             {
@@ -327,25 +344,36 @@ pub(crate) fn sync(
             }
             _ => Ok(set),
         });
-        match outcome {
-            Ok(set) => {
-                if !target.is_empty() {
-                    let tip = rpc.call("eth_getBlockByNumber", json!([to_hex, false]))?;
-                    if tip["number"] != to_hex || hash(&tip)? != target {
-                        return Err("chain changed during member scan".into());
+            match outcome {
+                Ok(set) => {
+                    if !target.is_empty() {
+                        let tip = rpc.call("eth_getBlockByNumber", json!([to_hex, false]))?;
+                        if tip.is_null() {
+                            // Empty hashes mark usable results that must not be checkpointed.
+                            let mut cp = checkpoint(set);
+                            cp.block_hash.clear();
+                            return Ok(cp);
+                        }
+                        if tip["number"] != to_hex || hash(&tip)? != target {
+                            if !retry {
+                                retry = true;
+                                continue 'scan;
+                            }
+                            return Err("chain changed during member scan".into());
+                        }
                     }
+                    return Ok(checkpoint(set));
                 }
-                return Ok(checkpoint(set));
+                // A public RPC pool can answer a wide eth_getLogs with a silently empty page: smaller
+                // pages reach a backend that has the history. Give up only at the floor.
+                Err(error) if is_incomplete(&error) && chunk > MIN_CHUNK => {
+                    chunk = (chunk / 2).max(MIN_CHUNK);
+                }
+                Err(error) if is_incomplete(&error) => {
+                    return Err(format!("{error}; {rpc_url} returned partial history even in {chunk}-block pages, use another RPC"));
+                }
+                Err(error) => return Err(error),
             }
-            // A public RPC pool can answer a wide eth_getLogs with a silently empty page: smaller
-            // pages reach a backend that has the history. Give up only at the floor.
-            Err(error) if is_incomplete(&error) && chunk > MIN_CHUNK => {
-                chunk = (chunk / 2).max(MIN_CHUNK);
-            }
-            Err(error) if is_incomplete(&error) => {
-                return Err(format!("{error}; {rpc_url} returned partial history even in {chunk}-block pages, use another RPC"));
-            }
-            Err(error) => return Err(error),
         }
     }
 }
