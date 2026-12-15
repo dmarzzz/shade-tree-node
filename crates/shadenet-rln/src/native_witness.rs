@@ -11,6 +11,8 @@ pub const WIRES: usize = 5844;
 /// Field-valued witness inputs. The path is bottom-up, with a one bit
 /// indicating that the member is on the right at that level.
 pub struct Inputs<'a> {
+    /// Circom accepts zero here. Identity generation and derivation in
+    /// `identity.rs` enforce nonzero secrets separately.
     pub identity_secret: Fr,
     pub user_message_limit: u64,
     pub message_id: u64,

@@ -1,5 +1,6 @@
 //! Deterministic differential checks against a fresh bottom-up fold.
 use ark_bn254::Fr;
+use ark_ff::{AdditiveGroup, Field};
 use light_poseidon::{Poseidon, PoseidonHasher};
 use num_bigint::BigUint;
 use shadenet_rln::tree::{keccak_hash_to_field, poseidon1, poseidon2, MerkleTree, TREE_DEPTH};
@@ -89,6 +90,53 @@ impl Oracle {
             }
         }
         true
+    }
+}
+
+#[test]
+#[should_panic(expected = "members exceed tree capacity")]
+fn depth_one_rejects_third_leaf() {
+    MerkleTree::new(&1u8.into(), 1, &[Fr::ZERO; 3]);
+}
+
+#[test]
+#[should_panic(expected = "members exceed tree capacity")]
+fn depth_two_rejects_fifth_leaf() {
+    MerkleTree::new(&1u8.into(), 2, &[Fr::ZERO; 5]);
+}
+
+#[test]
+fn full_tree_boundaries_and_rightmost_replacements() {
+    let id = BigUint::from(1u8);
+    assert!(MerkleTree::try_new(&id, 0, &[]).is_err());
+    let mut wide = MerkleTree::try_new(&id, usize::BITS as usize, &[Fr::ZERO]).unwrap();
+    assert_eq!(wide.insert(Fr::ONE), 1);
+    for depth in [1, 2] {
+        let size = 1 << depth;
+        let mut leaves = vec![Fr::from(7); size];
+        let mut tree = MerkleTree::new(&id, depth, &[]);
+        for &leaf in &leaves {
+            tree.insert(leaf);
+        }
+        let batch = MerkleTree::try_new(&id, depth, &leaves).unwrap();
+        assert_eq!(tree.root(), batch.root());
+        assert!(MerkleTree::try_new(&id, depth, &vec![Fr::ZERO; size + 1]).is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tree.insert(Fr::ONE);
+        }))
+        .is_err());
+        for value in [Fr::ZERO, -Fr::ONE, Fr::from(42)] {
+            leaves[size - 1] = value;
+            tree.update(size - 1, value);
+            let fresh = MerkleTree::new(&id, depth, &leaves);
+            assert!(Oracle::rebuild(&id, depth, &leaves).matches(&tree));
+            let proof = tree.create_proof(size - 1);
+            assert_eq!(proof, fresh.create_proof(size - 1));
+            assert_eq!(proof.1, vec![1; depth]);
+            let root = proof.0.into_iter().fold(value, |r, l| poseidon2(l, r));
+            assert_eq!(root, fresh.root());
+            assert_eq!(root, tree.root());
+        }
     }
 }
 

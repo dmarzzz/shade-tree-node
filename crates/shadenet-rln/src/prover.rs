@@ -180,6 +180,34 @@ fn stamp(dir: &Path) -> Result<Stamp, String> {
     Ok([a?, b?, c?])
 }
 
+type Cache = HashMap<PathBuf, (Stamp, Arc<ResidentProver>)>;
+
+#[test]
+fn disk_cache_recovers_hits_and_replaces_stale_entries_after_poison() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../circuits/rln")
+        .canonicalize()
+        .unwrap();
+    let disk = Mutex::new(Cache::new());
+    let load = || ResidentProver::load_disk(dir.clone(), &disk).unwrap();
+    let first = load();
+    assert!(std::panic::catch_unwind(|| {
+        let _guard = disk.lock().unwrap();
+        panic!("poison test cache");
+    })
+    .is_err());
+    assert!(disk.is_poisoned());
+    assert!(Arc::ptr_eq(&first, &load()));
+    {
+        let mut cache = disk.lock().unwrap_or_else(|e| e.into_inner());
+        let (stamp, _) = cache.get_mut(&dir).unwrap();
+        stamp[0].0 += 1;
+    }
+    let second = load();
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert!(Arc::ptr_eq(&second, &load()));
+}
+
 impl ResidentProver {
     /// Load trusted local circuit files, or use the embedded set with `None`.
     /// A bounded disk cache checks metadata on each lookup. For rotations
@@ -197,18 +225,22 @@ impl ResidentProver {
             #[cfg(not(feature = "embedded-artifacts"))]
             return Err("no --circuits dir and this build has no embedded artifacts".into());
         };
-        type Cache = HashMap<PathBuf, (Stamp, Arc<ResidentProver>)>;
         static DISK: OnceLock<Mutex<Cache>> = OnceLock::new();
         let dir = std::fs::canonicalize(dir).map_err(|e| format!("open {dir}: {e}"))?;
-        let mut cache = DISK
-            .get_or_init(Default::default)
-            .lock()
-            .map_err(|_| "prover cache poisoned")?;
+        Self::load_disk(dir, DISK.get_or_init(Default::default))
+    }
+
+    fn load_disk(dir: PathBuf, disk: &Mutex<Cache>) -> Result<Arc<Self>, String> {
         let before = stamp(&dir)?;
-        if let Some((previous, prover)) = cache.get(&dir) {
-            if before == *previous {
-                return Ok(Arc::clone(prover));
-            }
+        let lock = || disk.lock().unwrap_or_else(|e| e.into_inner());
+        let lookup = |cache: &Cache| {
+            cache
+                .get(&dir)
+                .filter(|(previous, _)| *previous == before)
+                .map(|(_, prover)| Arc::clone(prover))
+        };
+        if let Some(hit) = lookup(&lock()) {
+            return Ok(hit);
         }
         let [wasm, zkey, vkey] = FILES.map(|name| {
             let path = dir.join(name);
@@ -217,6 +249,10 @@ impl ResidentProver {
         let prover = Self::parse(&wasm?, &zkey?, &vkey?)?;
         if stamp(&dir)? != before {
             return Err("circuit files changed during load".into());
+        }
+        let mut cache = lock();
+        if let Some(hit) = lookup(&cache) {
+            return Ok(hit);
         }
         if cache.len() >= 8 && !cache.contains_key(&dir) {
             if let Some(key) = cache.keys().next().cloned() {
@@ -367,7 +403,7 @@ pub fn build_envelope(input: &EnvelopeInput) -> Result<BuiltEnvelope, String> {
     if input.members.is_empty() {
         return Err("members is empty".into());
     }
-    if input.members.len() > 1 << TREE_DEPTH {
+    if input.members.len() > crate::tree::max_leaves(TREE_DEPTH) {
         return Err("members exceed tree capacity".into());
     }
     let leaves: Vec<Fr> = input
@@ -376,7 +412,7 @@ pub fn build_envelope(input: &EnvelopeInput) -> Result<BuiltEnvelope, String> {
         .enumerate()
         .map(|(index, s)| parse_fr(s).map_err(|e| format!("members[{index}]: {e}")))
         .collect::<Result<_, _>>()?;
-    let tree = MerkleTree::new(&rid_big, TREE_DEPTH, &leaves);
+    let tree = MerkleTree::try_new(&rid_big, TREE_DEPTH, &leaves)?;
     build_envelope_with_tree(input, &tree)
 }
 
@@ -385,6 +421,9 @@ pub fn build_envelope_with_tree(
     input: &EnvelopeInput,
     tree: &MerkleTree,
 ) -> Result<BuiltEnvelope, String> {
+    if tree.depth() != TREE_DEPTH {
+        return Err(format!("expected tree depth {TREE_DEPTH}"));
+    }
     let leaf_fr = parse_fr(&input.member_leaf).map_err(|e| format!("member_leaf: {e}"))?;
     let index = tree
         .index_of(&leaf_fr)

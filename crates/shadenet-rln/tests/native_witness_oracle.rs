@@ -123,7 +123,7 @@ fn all_wires_and_constraints_match_and_a_mutant_fails() {
     let leaves: Vec<_> = (0..1024).map(|_| Fr::rand(&mut rng)).collect();
     let mut tree = MerkleTree::new(&group, TREE_DEPTH, &leaves);
     let mut w = vec![];
-    for case in 0..32 {
+    for case in 0..34 {
         let index = match case {
             0 => 0,
             1 => 1023,
@@ -139,9 +139,24 @@ fn all_wires_and_constraints_match_and_a_mutant_fails() {
         } else {
             rng.gen_range(0..limit)
         };
-        let secret = Fr::rand(&mut rng);
-        tree.update(index, rate_commitment(secret, limit));
-        let (siblings, path_indices) = tree.create_proof(index);
+        let edge = match case {
+            2 => Some(Fr::from(0)),
+            3 => Some(-Fr::ONE),
+            _ => None,
+        };
+        let secret = edge.unwrap_or_else(|| Fr::rand(&mut rng));
+        let leaf = rate_commitment(secret, limit);
+        tree.update(index, leaf);
+        let (mut siblings, mut path_indices) = tree.create_proof(index);
+        let root = if let Some(value) = edge {
+            siblings.fill(value);
+            path_indices.fill(1);
+            siblings.iter().fold(leaf, |node, &left| {
+                shadenet_rln::tree::poseidon2(left, node)
+            })
+        } else {
+            tree.root()
+        };
         let signal = format!("example.com:443:{}", rng.gen::<u128>());
         let input = Inputs {
             identity_secret: secret,
@@ -149,8 +164,10 @@ fn all_wires_and_constraints_match_and_a_mutant_fails() {
             message_id: message,
             siblings: &siblings,
             path_indices: &path_indices,
-            x: parse_fr(&shadenet_proto::calculate_signal_hash(&signal)).unwrap(),
-            external_nullifier: external_nullifier(rng.gen(), &group),
+            x: edge.unwrap_or_else(|| {
+                parse_fr(&shadenet_proto::calculate_signal_hash(&signal)).unwrap()
+            }),
+            external_nullifier: edge.unwrap_or_else(|| external_nullifier(rng.gen(), &group)),
         };
         w = input.calculate().unwrap();
         let expected = reference(&input, &mut calculator, &mut store);
@@ -159,7 +176,7 @@ fn all_wires_and_constraints_match_and_a_mutant_fails() {
         for i in 0..WIRES {
             assert!(w[i] == expected[i], "case {case}: wire {i} differs");
         }
-        assert_eq!(w[2], tree.root());
+        assert_eq!(w[2], root);
         assert_eq!(unsatisfied(&matrices, &w), None, "case {case}");
     }
     // Alter just the first Merkle S-box square, leaving all public inputs intact.

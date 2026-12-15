@@ -128,12 +128,30 @@ pub struct MerkleTree {
     nodes: Vec<Vec<Fr>>, // len == depth + 1; nodes[0] == leaves, nodes[depth] == [root]
 }
 
+pub(crate) fn max_leaves(depth: usize) -> usize {
+    if depth >= usize::BITS as usize {
+        usize::MAX
+    } else {
+        1usize << depth
+    }
+}
+
 impl MerkleTree {
     /// Build the tree from a group `id` (its keccak-hash seeds the zeroes), the
     /// tree `depth`, and the ordered `leaves` (rate commitments). Mirrors the
     /// `IncrementalMerkleTree` constructor's leaf-based build precisely.
     pub fn new(id: &BigUint, depth: usize, leaves: &[Fr]) -> Self {
-        assert!(depth >= 1, "tree depth must be >= 1");
+        Self::try_new(id, depth, leaves).unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// Reject invalid depth or excess leaves before allocating any tree rows.
+    pub fn try_new(id: &BigUint, depth: usize, leaves: &[Fr]) -> Result<Self, String> {
+        if depth == 0 {
+            return Err("tree depth must be >= 1".into());
+        }
+        if leaves.len() > max_leaves(depth) {
+            return Err("members exceed tree capacity".into());
+        }
 
         // zeroes[0] = hash(id); zeroes[l+1] = poseidon2(zeroes[l], zeroes[l]).
         let mut zeroes = Vec::with_capacity(depth);
@@ -151,11 +169,11 @@ impl MerkleTree {
         if leaves.is_empty() {
             // Match JS: an empty tree's root is the final zero value.
             nodes[depth].push(empty_root);
-            return MerkleTree {
+            return Ok(Self {
                 depth,
                 zeroes,
                 nodes,
-            };
+            });
         }
 
         for level in 0..depth {
@@ -170,11 +188,11 @@ impl MerkleTree {
             nodes[level + 1] = children.chunks(2).map(parent).collect();
         }
 
-        MerkleTree {
+        Ok(Self {
             depth,
             zeroes,
             nodes,
-        }
+        })
     }
 
     /// The tree depth.
@@ -240,10 +258,7 @@ impl MerkleTree {
     /// Append, without recycling deleted indices. Panics if the tree is full.
     pub fn insert(&mut self, leaf: Fr) -> usize {
         let index = self.nodes[0].len();
-        assert!(
-            self.depth >= usize::BITS as usize || index < 1usize << self.depth,
-            "tree is full"
-        );
+        assert!(index < max_leaves(self.depth), "tree is full");
         self.nodes[0].push(leaf);
         self.refresh_path(index);
         index
