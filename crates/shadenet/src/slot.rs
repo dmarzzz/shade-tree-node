@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -152,78 +152,130 @@ pub fn default_path_with(
 /// epoch on the old binary is not retroactively merged, which is why the same secret must not be
 /// used on a second set within the same epoch even after this change.
 pub fn migrate_leaf_cursor(new: &Path, legacy: &Path) -> Result<(), Error> {
-    if new.exists() || !legacy.exists() {
+    // Avoid creating a lock directory on a cold start. Recheck under the lock.
+    if load(&Disk(new))?.is_some() || load(&Disk(legacy))?.is_none() {
         return Ok(());
     }
-    fs::create_dir_all(parent(new))
-        .map_err(|e| unavailable(new, "cannot create parent directory", e))?;
-    let lock = Lock::acquire(new)?;
-    let result = (|| {
-        if new.exists() {
-            return Ok(());
-        }
-        match load(legacy)? {
-            Some(state) => save(new, state),
-            None => Ok(()),
-        }
-    })();
-    let unlock = lock.release(new);
-    match (result, unlock) {
-        (_, Err(error)) => Err(error),
-        (result, Ok(())) => result,
-    }
-}
-
-/// Slots already used in `epoch`, without taking the lock. Informational only (status output);
-/// allocation always goes through [`allocate`].
-pub fn peek(path: &Path, epoch: u64) -> Result<u64, Error> {
-    Ok(match load(path)? {
-        Some(state) if state.epoch == epoch => state.next_slot,
-        _ => 0,
+    locked(new, &RealTime(Instant::now()), |store| {
+        migrate_with(store, &Disk(legacy))
     })
 }
 
-fn load(path: &Path) -> Result<Option<State>, Error> {
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(unavailable(path, "cannot read", error)),
+/// An exclusive cursor transaction. Only genuine absence may return None. Implementations
+/// must serialize all writers across read + replace, and durably publish the entire new
+/// record before returning success. An error may leave either whole record visible.
+pub trait SlotStore {
+    fn read(&self) -> Result<Option<Vec<u8>>, Error>;
+    fn replace(&mut self, body: &[u8]) -> Result<(), Error>;
+}
+
+struct Disk<'a>(&'a Path);
+impl SlotStore for Disk<'_> {
+    fn read(&self) -> Result<Option<Vec<u8>>, Error> {
+        // A dangling link is not an absent cursor. Replacing any link would also
+        // split a shared cursor into two independently advancing files.
+        match fs::symlink_metadata(self.0) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(unavailable(self.0, "cannot stat", e)),
+            Ok(m) if !m.is_file() => {
+                return Err(Error::Unavailable(format!(
+                    "{}: expected regular cursor file",
+                    self.0.display()
+                )))
+            }
+            _ => {}
+        }
+        fs::read(self.0)
+            .map(Some)
+            .map_err(|e| unavailable(self.0, "cannot read", e))
+    }
+    fn replace(&mut self, body: &[u8]) -> Result<(), Error> {
+        save_bytes(self.0, body)
+    }
+}
+
+fn load(store: &impl SlotStore) -> Result<Option<State>, Error> {
+    let Some(raw) = store.read()? else {
+        return Ok(None);
     };
-    let state: State = serde_json::from_str(&raw)
-        .map_err(|e| Error::Corrupt(format!("{}: invalid JSON or shape: {e}", path.display())))?;
-    if state.version != STATE_VERSION {
+    // Serde also accepts positional arrays for structs. The shared cursor format
+    // is strictly an object; do not reinterpret a damaged record as a cursor.
+    if !raw.trim_ascii_start().starts_with(b"{") {
+        return Err(Error::Corrupt("expected cursor object".into()));
+    }
+    let state: State = serde_json::from_slice(&raw)
+        .map_err(|e| Error::Corrupt(format!("invalid JSON or shape: {e}")))?;
+    if state.version != STATE_VERSION || state.next_slot > MAX_LIMIT {
         return Err(Error::Corrupt(format!(
-            "{}: unsupported version {}",
-            path.display(),
-            state.version
+            "invalid version {} or nextSlot {}",
+            state.version, state.next_slot
         )));
     }
     Ok(Some(state))
 }
 
+fn publish(store: &mut impl SlotStore, state: State) -> Result<(), Error> {
+    let mut body =
+        serde_json::to_vec_pretty(&state).map_err(|e| Error::Unavailable(e.to_string()))?;
+    body.push(b'\n');
+    store.replace(&body)
+}
+
+/// Seed only an absent destination. The legacy writer must have stopped before upgrading.
+pub fn migrate_with(new: &mut impl SlotStore, legacy: &impl SlotStore) -> Result<(), Error> {
+    if load(new)?.is_none() {
+        if let Some(state) = load(legacy)? {
+            publish(new, state)?;
+        }
+    }
+    Ok(())
+}
+
+fn cursor(saved: Option<State>, epoch: u64) -> Result<u64, Error> {
+    match saved {
+        Some(s) if s.epoch > epoch => Err(Error::EpochRollback {
+            saved: s.epoch,
+            current: epoch,
+        }),
+        Some(s) if s.epoch == epoch => Ok(s.next_slot),
+        _ => Ok(0),
+    }
+}
+
+/// Informational only; never use this value as a reservation.
+pub fn peek_with(store: &impl SlotStore, epoch: u64) -> Result<u64, Error> {
+    cursor(load(store)?, epoch)
+}
+
+/// Read the current usage without taking the lock.
+pub fn peek(path: &Path, epoch: u64) -> Result<u64, Error> {
+    peek_with(&Disk(path), epoch)
+}
+
+#[cfg(test)]
+fn save(path: &Path, state: State) -> Result<(), Error> {
+    publish(&mut Disk(path), state)
+}
+
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(unix)]
-fn save(path: &Path, state: State) -> Result<(), Error> {
+fn save_bytes(path: &Path, body: &[u8]) -> Result<(), Error> {
     use std::os::unix::fs::OpenOptionsExt;
     let parent = parent(path);
     let temp = parent.join(format!(
-        ".{}-{}-{}.slot-state.tmp",
+        ".{}-{}.slot-state.tmp",
         std::process::id(),
         TEMP_ID.fetch_add(1, Ordering::Relaxed),
-        state.next_slot
     ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)
+        .map_err(|e| unavailable(path, "cannot create temporary state", e))?;
     let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)
-            .map_err(|e| unavailable(path, "cannot create temporary state", e))?;
-        let body = serde_json::to_string_pretty(&state)
-            .map_err(|e| unavailable(path, "cannot serialize", e))?
-            + "\n";
-        file.write_all(body.as_bytes())
+        file.write_all(body)
             .map_err(|e| unavailable(path, "cannot write", e))?;
         file.sync_all()
             .map_err(|e| unavailable(path, "cannot fsync", e))?;
@@ -240,17 +292,13 @@ fn save(path: &Path, state: State) -> Result<(), Error> {
 }
 
 #[cfg(windows)]
-fn save(path: &Path, state: State) -> Result<(), Error> {
-    let body = serde_json::to_string_pretty(&state)
-        .map_err(|e| unavailable(path, "cannot serialize", e))?
-        + "\n";
+fn save_bytes(path: &Path, body: &[u8]) -> Result<(), Error> {
     let parent = parent(path);
     for attempt in 0..16 {
         let temp = parent.join(format!(
-            ".{}-{}-{}-{attempt}.slot-state.tmp",
+            ".{}-{}-{attempt}.slot-state.tmp",
             std::process::id(),
             TEMP_ID.fetch_add(1, Ordering::Relaxed),
-            state.next_slot
         ));
         let mut file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
             Ok(file) => file,
@@ -258,7 +306,7 @@ fn save(path: &Path, state: State) -> Result<(), Error> {
             Err(error) => return Err(unavailable(path, "cannot create temporary state", error)),
         };
         let result = (|| {
-            file.write_all(body.as_bytes())
+            file.write_all(body)
                 .map_err(|e| unavailable(path, "cannot write", e))?;
             file.sync_all()
                 .map_err(|e| unavailable(path, "cannot fsync", e))?;
@@ -304,20 +352,30 @@ fn windows_replace(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn save(path: &Path, state: State) -> Result<(), Error> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)
-        .map_err(|e| unavailable(path, "cannot open for write", e))?;
-    let body = serde_json::to_string_pretty(&state)
-        .map_err(|e| unavailable(path, "cannot serialize", e))?
-        + "\n";
-    file.write_all(body.as_bytes())
-        .map_err(|e| unavailable(path, "cannot write", e))?;
-    file.sync_all()
-        .map_err(|e| unavailable(path, "cannot fsync", e))
+fn save_bytes(path: &Path, _body: &[u8]) -> Result<(), Error> {
+    Err(Error::Unavailable(format!(
+        "{}: no atomic cursor storage",
+        path.display()
+    )))
+}
+
+/// Monotonic elapsed time bounds contention; wall time is only for filesystem timestamps.
+pub trait LockClock {
+    fn elapsed(&self) -> Duration;
+    fn wall(&self) -> SystemTime;
+    fn wait(&self, by: Duration);
+}
+struct RealTime(Instant);
+impl LockClock for RealTime {
+    fn elapsed(&self) -> Duration {
+        self.0.elapsed()
+    }
+    fn wall(&self) -> SystemTime {
+        SystemTime::now()
+    }
+    fn wait(&self, by: Duration) {
+        thread::sleep(by)
+    }
 }
 
 /// A lock whose holder is known to be gone is removed after this long.
@@ -330,11 +388,11 @@ const OWNER_FILE: &str = "owner";
 
 struct Lock(PathBuf);
 
-fn lock_age(lock: &Path) -> Option<Duration> {
+fn lock_age(lock: &Path, clock: &impl LockClock) -> Option<Duration> {
     fs::metadata(lock)
         .and_then(|meta| meta.modified())
         .ok()
-        .and_then(|modified| modified.elapsed().ok())
+        .and_then(|modified| clock.wall().duration_since(modified).ok())
 }
 
 #[cfg(unix)]
@@ -390,14 +448,14 @@ fn read_owner(lock: &Path) -> Option<u32> {
 /// this very claim), and no other recoverer can remove it meanwhile, so the recoverer never
 /// destroys a live lock. A leftover `.gc` (a recoverer that died in the few syscalls it is held)
 /// only blocks a later recovery and fails closed with `Locked`; it never slashes.
-fn take_over_stale_lock(lock: &Path) -> Result<(), Error> {
+fn take_over_stale_lock(lock: &Path, clock: &impl LockClock) -> Result<(), Error> {
     let mut gc = lock.as_os_str().to_os_string();
     gc.push(".gc");
     let gc = PathBuf::from(gc);
     match fs::create_dir(&gc) {
         Ok(()) => {
             // Re-read under the exclusive claim; only clear a lock still judged stale now.
-            if let Some(age) = lock_age(lock) {
+            if let Some(age) = lock_age(lock, clock) {
                 if lock_is_stale(read_owner(lock), age, process_alive) {
                     tracing::warn!(
                         lock = %lock.display(),
@@ -418,11 +476,11 @@ fn take_over_stale_lock(lock: &Path) -> Result<(), Error> {
 }
 
 impl Lock {
-    fn acquire(path: &Path) -> Result<Self, Error> {
+    fn acquire(path: &Path, clock: &impl LockClock) -> Result<Self, Error> {
         let mut name = path.as_os_str().to_os_string();
         name.push(".lock");
         let lock = PathBuf::from(name);
-        let started = Instant::now();
+        let started = clock.elapsed();
         let mut recovered = false;
         loop {
             match fs::create_dir(&lock) {
@@ -434,23 +492,23 @@ impl Lock {
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     if !recovered {
-                        if let Some(age) = lock_age(&lock) {
+                        if let Some(age) = lock_age(&lock, clock) {
                             if lock_is_stale(read_owner(&lock), age, process_alive) {
                                 // At most one takeover attempt per acquirer, whatever its outcome.
                                 recovered = true;
-                                take_over_stale_lock(&lock)?;
+                                take_over_stale_lock(&lock, clock)?;
                                 continue;
                             }
                         }
                     }
-                    if started.elapsed() >= LOCK_TIMEOUT {
+                    if clock.elapsed().saturating_sub(started) >= LOCK_TIMEOUT {
                         return Err(Error::Locked(format!(
                             "{} remained locked for {}ms",
                             path.display(),
                             LOCK_TIMEOUT.as_millis()
                         )));
                     }
-                    thread::sleep(Duration::from_millis(5));
+                    clock.wait(Duration::from_millis(5));
                 }
                 Err(error) => return Err(unavailable(path, "cannot create lock", error)),
             }
@@ -477,55 +535,59 @@ impl Drop for Lock {
 /// Durably burn and return the next slot. The write and parent fsync happen
 /// before this function returns, so a crash after allocation never rewinds it.
 pub fn allocate(path: &Path, epoch: u64, limit: u64) -> Result<u64, Error> {
+    allocate_with_clock(path, epoch, limit, &RealTime(Instant::now()))
+}
+
+fn locked<T>(
+    path: &Path,
+    clock: &impl LockClock,
+    f: impl FnOnce(&mut Disk<'_>) -> Result<T, Error>,
+) -> Result<T, Error> {
+    fs::create_dir_all(parent(path))
+        .map_err(|e| unavailable(path, "cannot create parent directory", e))?;
+    let lock = Lock::acquire(path, clock)?;
+    let result = f(&mut Disk(path));
+    lock.release(path)?;
+    result
+}
+/// Filesystem allocator with a caller-provided contention clock.
+pub fn allocate_with_clock(
+    path: &Path,
+    epoch: u64,
+    limit: u64,
+    clock: &impl LockClock,
+) -> Result<u64, Error> {
+    validate_limit(limit)?;
+    locked(path, clock, |store| allocate_with(store, epoch, limit))
+}
+fn validate_limit(limit: u64) -> Result<(), Error> {
     if !(1..=MAX_LIMIT).contains(&limit) {
         return Err(Error::InvalidLimit(limit));
     }
-    fs::create_dir_all(parent(path))
-        .map_err(|e| unavailable(path, "cannot create parent directory", e))?;
-    let lock = Lock::acquire(path)?;
-    let result = (|| {
-        let saved = load(path)?;
-        if let Some(saved) = saved {
-            if saved.epoch > epoch {
-                return Err(Error::EpochRollback {
-                    saved: saved.epoch,
-                    current: epoch,
-                });
-            }
-        }
-        let next = match saved {
-            Some(saved) if saved.epoch == epoch => saved.next_slot,
-            _ => 0,
-        };
-        if next > MAX_LIMIT {
-            return Err(Error::Corrupt(format!(
-                "{}: nextSlot {next} exceeds the RLN range {MAX_LIMIT}",
-                path.display()
-            )));
-        }
-        // `>= limit`, not `== limit`: with the per-commitment cursor (migrate_leaf_cursor) a
-        // higher-tier leaf of the same secret may have advanced nextSlot past this proof's tier.
-        // Those lower messageIds are already spent for this secret+epoch, so this tier is
-        // exhausted — not corrupt. A single-leaf member only ever reaches `== limit`, so this is
-        // unchanged for them.
-        if next >= limit {
-            return Err(Error::Exhausted { epoch, limit });
-        }
-        save(
-            path,
-            State {
-                version: STATE_VERSION,
-                epoch,
-                next_slot: next + 1,
-            },
-        )?;
-        Ok(next)
-    })();
-    let unlock = lock.release(path);
-    match (result, unlock) {
-        (_, Err(error)) => Err(error),
-        (result, Ok(())) => result,
+    Ok(())
+}
+fn reserve(saved: Option<State>, epoch: u64, limit: u64) -> Result<(u64, State), Error> {
+    let next = cursor(saved, epoch)?;
+    // A higher tier of this same commitment may have advanced beyond this tier.
+    if next >= limit {
+        return Err(Error::Exhausted { epoch, limit });
     }
+    Ok((
+        next,
+        State {
+            version: STATE_VERSION,
+            epoch,
+            next_slot: next + 1,
+        },
+    ))
+}
+/// Reserve inside an exclusive transaction. A lost reply after replace burns the slot;
+/// callers must reload rather than retry publication from an in-memory cursor.
+pub fn allocate_with(store: &mut impl SlotStore, epoch: u64, limit: u64) -> Result<u64, Error> {
+    validate_limit(limit)?;
+    let (slot, state) = reserve(load(store)?, epoch, limit)?;
+    publish(store, state)?;
+    Ok(slot)
 }
 
 #[cfg(test)]

@@ -540,26 +540,27 @@ pub struct MaxAge {
     pub skew_ms: u64,
 }
 
-/// Read + verify the on-disk cache. Best-effort: any error (missing/corrupt/
-/// unverifiable) yields `None`, so a broken cache never serves an unverified
-/// directory (verify runs here too).
-fn read_verified_cache(cache_path: Option<&Path>, signer: &str) -> Option<DirectoryDocument> {
-    let raw = std::fs::read_to_string(cache_path?).ok()?;
-    parse_and_verify_document(&raw, signer).ok()
+/// Untrusted last-known-good storage. All reads are verified; writes are best effort.
+pub trait DirCacheStore {
+    fn read(&self) -> std::io::Result<String>;
+    fn write(&mut self, raw: &str) -> std::io::Result<()>;
 }
-
-/// Best-effort write-through of an accepted fresh directory to the LKG cache.
-fn write_cache(cache_path: Option<&Path>, raw: &str) {
-    let Some(path) = cache_path else { return };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+struct FileCache<'a>(Option<&'a Path>);
+impl DirCacheStore for FileCache<'_> {
+    fn read(&self) -> std::io::Result<String> {
+        std::fs::read_to_string(self.0.ok_or(std::io::ErrorKind::NotFound)?)
     }
-    let body = if raw.ends_with('\n') {
-        raw.to_string()
-    } else {
-        format!("{raw}\n")
-    };
-    let _ = std::fs::write(path, body);
+    fn write(&mut self, raw: &str) -> std::io::Result<()> {
+        let Some(path) = self.0 else { return Ok(()) };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if raw.ends_with('\n') {
+            std::fs::write(path, raw)
+        } else {
+            std::fs::write(path, format!("{raw}\n"))
+        }
+    }
 }
 
 /// Resolve the directory to use from a (maybe-failed) FRESH fetch + the LKG cache.
@@ -577,8 +578,22 @@ pub fn resolve_directory(
     max_age: MaxAge,
     now_ms: u64,
 ) -> Result<LoadOutcome, String> {
+    resolve_directory_with(fresh, &mut FileCache(cache_path), signer, max_age, now_ms)
+}
+
+/// As `resolve_directory`, using injected storage and a wall-clock snapshot in milliseconds.
+pub fn resolve_directory_with(
+    fresh: Result<String, String>,
+    cache: &mut impl DirCacheStore,
+    signer: &str,
+    max_age: MaxAge,
+    now_ms: u64,
+) -> Result<LoadOutcome, String> {
     // The LKG cache doubles as the monotonic `issued` floor for the rollback guard.
-    let cached = read_verified_cache(cache_path, signer);
+    let cached = cache
+        .read()
+        .ok()
+        .and_then(|raw| parse_and_verify_document(&raw, signer).ok());
     let floor = cached.as_ref().map(|d| d.dir.issued).unwrap_or(0);
 
     // Reason the fresh path was rejected (drives the cache-fallback message).
@@ -593,17 +608,17 @@ pub fn resolve_directory(
                     format!("directory rollback rejected: issued {issued} < cached {floor}")
                 } else if let Some(max) = max_age
                     .max_age_ms
-                    .filter(|max| age_ms > max + max_age.skew_ms)
+                    .filter(|max| age_ms > max.saturating_add(max_age.skew_ms))
                 {
                     // Absolute max-age guard (fresh only; cache is exempt).
                     format!(
                         "directory too stale: issued {issued}s is {}s old > max-age {}s (bound+skew)",
                         age_ms / 1000,
-                        (max + max_age.skew_ms) / 1000
+                        (max.saturating_add(max_age.skew_ms)) / 1000
                     )
                 } else {
                     // Accept: overwrite the LKG cache (raising the floor).
-                    write_cache(cache_path, &raw);
+                    let _ = cache.write(&raw);
                     let checked = document.check_listed(Some(now_ms / 1000));
                     return Ok(LoadOutcome::new(checked, Source::Fresh, None));
                 }
