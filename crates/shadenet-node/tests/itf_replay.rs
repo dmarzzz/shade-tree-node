@@ -27,6 +27,96 @@ use shadenet_node::det::*;
 use shadenet_proto::session::build_ticket_book;
 use std::{collections::HashMap, io::Write, sync::Arc, time::Duration};
 const SECOND: Duration = Duration::from_secs(1);
+fn check_snapshot(path: &Path, state: &Value) {
+    let snapshot: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(snapshot["version"], 1);
+    let entries = snapshot["entries"].as_array().unwrap();
+    let envs = snapshot["envs"].as_array().unwrap();
+    let mut count = 0;
+    for (i, row) in state["seen"].as_array().unwrap().iter().enumerate() {
+        let x = num(&row["x"]);
+        if x == 0 || num(&state["now"]) - num(&row["at"]) > 8 {
+            continue;
+        }
+        count += 1;
+        let at = 100_000 + num(&row["at"]) * 1000;
+        let nonce = num(&row["nonce"]);
+        let key = i.to_string();
+        let entry = entries.iter().find(|e| e["n"] == key).unwrap();
+        assert_eq!(entry["first"]["x"], x.to_string());
+        assert_eq!(entry["slashed"], row["slashed"]);
+        assert_eq!(entry["at"], at);
+        assert!(envs.contains(&json!([format!("{i}|{x}|{nonce}"), at])));
+    }
+    assert_eq!((entries.len(), envs.len()), (count, count));
+    let wal = path.with_extension("wal");
+    assert!(!wal.try_exists().unwrap() || fs::metadata(wal).unwrap().len() == 0);
+}
+
+fn check_recovery(dir: &Path, clock: &Arc<ManualClock>, state: &Value) {
+    let copy = tempfile::tempdir().unwrap();
+    for file in fs::read_dir(dir).unwrap() {
+        let file = file.unwrap();
+        fs::copy(file.path(), copy.path().join(file.file_name())).unwrap();
+    }
+    let path = copy.path().join("spent");
+    let recovered =
+        SpentSet::new_with_clock(4, SECOND * 2, Some(path.clone()), clock.clone()).unwrap();
+    for i in 0..2 {
+        let key = i.to_string();
+        let row = &state["seen"][i];
+        let x = num(&row["x"]);
+        let age = num(&state["now"]) - num(&row["at"]);
+        // Restart sweeps stale rows even on ticks where the live set hasn't swept yet.
+        if x == 0 || age > 8 {
+            assert!(!recovered.is_known(&key));
+            continue;
+        }
+        let nonce = num(&row["nonce"]);
+        let probe = |x: u64, nonce: u64| {
+            recovered.admit(
+                &key,
+                Share {
+                    x: x.to_string(),
+                    y: "9".into(),
+                },
+                Some(&nonce.to_string()),
+            )
+        };
+        let exact = probe(x, nonce);
+        if row["slashed"] == true {
+            assert!(
+                matches!(exact, Admission::Refused("rate-slashed")),
+                "recovered slash for {key}"
+            );
+        } else if age <= 2 {
+            assert!(matches!(exact, Admission::Replay));
+        } else {
+            assert!(matches!(exact, Admission::Refused("replayed-envelope")));
+        }
+    }
+    // Materialize the recovered rows before the destructive, distinct-share probes.
+    recovered.compact().unwrap();
+    check_snapshot(&path, state);
+    for (i, row) in state["seen"].as_array().unwrap().iter().enumerate() {
+        let x = num(&row["x"]);
+        if x != 0 && row["slashed"] == false && num(&state["now"]) - num(&row["at"]) <= 8 {
+            let other = Share {
+                x: (x + 1).to_string(),
+                y: "9".into(),
+            };
+            let result = recovered.admit(
+                &i.to_string(),
+                other,
+                Some(&(num(&row["nonce"]) + 1).to_string()),
+            );
+            assert!(
+                matches!(result, Admission::OverSpend { first, .. } if first.x == x.to_string())
+            );
+        }
+    }
+}
+
 fn admissions(seed: u32, states: &[Value], hits: &mut BTreeSet<String>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("spent");
@@ -34,10 +124,17 @@ fn admissions(seed: u32, states: &[Value], hits: &mut BTreeSet<String>) {
     let open =
         || SpentSet::new_with_clock(4, SECOND * 2, Some(path.clone()), clock.clone()).unwrap();
     let mut spent = open();
+    let empty = json!(vec![json!({"at":0,"x":0,"nonce":0,"slashed":false}); 2]);
+    let mut previous = &empty;
     for (step, s) in states.iter().enumerate() {
         let e = &s["event"];
         let op = e["op"].as_str().unwrap();
         assert_eq!(step == 0, op == "init");
+        assert_eq!(&s["before"], previous, "before {seed}:{step}");
+        previous = &s["seen"];
+        if step == 0 {
+            assert_eq!(previous, &empty);
+        }
         let mut variant = "none";
         let mut result = "ok";
         match op {
@@ -101,6 +198,10 @@ fn admissions(seed: u32, states: &[Value], hits: &mut BTreeSet<String>) {
         hits.insert(result.into());
         hits.insert(op.into());
         assert_eq!(clock.monotonic_ms(), num(&s["now"]) * 1000);
+        if op == "compact" {
+            check_snapshot(&path, s);
+        }
+        check_recovery(dir.path(), &clock, s);
         for i in 0..2 {
             // Native flush also sweeps. Quint retains this expired row until
             // the next crash, whereas Rust removes it after the admission.
@@ -220,6 +321,12 @@ fn sessions(seed: u32, states: &[Value], hits: &mut BTreeSet<String>) {
         let mut forwarded = 0;
         let prior = phase;
         let before = slots.clone();
+        // The init book is independently checked against the empty projection below.
+        assert_eq!(
+            s["before"],
+            states[step.saturating_sub(1)]["book"],
+            "before {seed}:{step}"
+        );
         assert_eq!(step == 0, op == "init");
         match op {
             "init" => (),
@@ -306,6 +413,8 @@ fn sessions(seed: u32, states: &[Value], hits: &mut BTreeSet<String>) {
             "add_bytes" => {
                 let r = &handles[&num(&slots[i]["stream"])];
                 assert_eq!(slots[i]["state"], "SPENT");
+                // tunnel::Budget::take is pub(crate), so allowance is ghost-checked;
+                // record_payload and close_book("payload-limit") exercise native Books.
                 r.record_payload();
                 last = now;
                 forwarded = if limit == 0 {

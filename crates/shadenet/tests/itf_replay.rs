@@ -27,6 +27,11 @@ use shadenet::slot;
 struct Scratch(std::path::PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         fs::remove_dir_all(&self.0).unwrap()
     }
 }
@@ -37,9 +42,15 @@ fn compare(tree: &shadenet_rln::tree::MerkleTree, chain: &[Value], members: &[u6
         replay::{reconstruct, REGISTERED, REMOVED},
         tree::{fr_to_dec, MerkleTree},
     };
-    let logs:Vec<_>=chain.iter().enumerate().map(|(i,b)|{
- let topic=if b["remove"]==true{REMOVED[0]}else{REGISTERED[0]};
- json!({"blockNumber":format!("0x{:x}",i+1),"logIndex":"0x0","transactionIndex":"0x0","topics":[topic,format!("0x{:064x}",num(&b["leaf"])),format!("0x{:064x}",num(&b["index"]))]})}).collect();
+    let logs: Vec<_> = chain.iter().enumerate().map(|(i,b)| {
+        let topic = if b["remove"] == true { REMOVED[0] } else { REGISTERED[0] };
+        json!({
+            "blockNumber": format!("0x{:x}", i + 1),
+            "logIndex": "0x0",
+            "transactionIndex": "0x0",
+            "topics": [topic, format!("0x{:064x}", num(&b["leaf"])), format!("0x{:064x}", num(&b["index"]))]
+        })
+    }).collect();
     let full = reconstruct(&logs, 1).unwrap();
     let leaves: Vec<_> = members
         .iter()
@@ -55,6 +66,42 @@ fn compare(tree: &shadenet_rln::tree::MerkleTree, chain: &[Value], members: &[u6
         assert_eq!(full.document.members[i], fr_to_dec(&leaf));
     }
 }
+// chmod would prevent mkdir of the lock itself. Force create_new to collide
+// inside Unix save instead, including under root. Cover every possible TEMP_ID
+// in this test binary (two 41-state traces plus the negative control and retries).
+#[cfg(unix)]
+fn fail_save(path: &Path, epoch: u64, next: u64) {
+    let dir = path.parent().unwrap();
+    let pid = std::process::id();
+    let blockers: Vec<_> = (0..256)
+        .map(|id| {
+            let p = dir.join(format!(".{pid}-{id}-{}.slot-state.tmp", next + 1));
+            fs::File::create_new(&p).unwrap();
+            p
+        })
+        .collect();
+    let err = slot::allocate(path, epoch, 3).unwrap_err();
+    assert!(
+        matches!(err,slot::Error::Unavailable(ref msg) if msg.contains("cannot create temporary state")),
+        "{err}"
+    );
+    // save cleans up the one name it tried. Remove only our remaining fixtures.
+    let mut removed = 0;
+    for p in blockers {
+        if p.try_exists().unwrap() {
+            fs::remove_file(p).unwrap();
+        } else {
+            removed += 1;
+        }
+    }
+    assert_eq!(removed, 1);
+    assert!(fs::read_dir(dir).unwrap().all(|f| !f
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .ends_with(".slot-state.tmp")));
+}
+
 fn replay(states: &[Value], hits: &mut BTreeSet<String>) {
     let dir = std::env::temp_dir().join(format!(
         "slot-itf-{}-{:?}",
@@ -93,7 +140,17 @@ fn replay(states: &[Value], hits: &mut BTreeSet<String>) {
                 if result == "CrashBeforeSave" {
                     assert_eq!(epoch, saved);
                     assert!(next < 3);
-                    fs::write(path.with_extension("tmp"), b"{unfinished").unwrap();
+                    #[cfg(unix)]
+                    fail_save(&path, epoch, next);
+                    // Other platforms use different publication mechanisms. On all
+                    // platforms verify retry on a copy, leaving the trace unadvanced.
+                    assert_eq!(fs::read(&path).ok(), before);
+                    let retry = scratch.0.join("retry");
+                    if let Some(bytes) = &before {
+                        fs::write(&retry, bytes).unwrap();
+                    }
+                    assert_eq!(slot::allocate(&retry, epoch, 3).unwrap(), next);
+                    fs::remove_file(retry).unwrap();
                 } else {
                     match slot::allocate(&path, epoch, 3) {
                         Ok(id) => {
