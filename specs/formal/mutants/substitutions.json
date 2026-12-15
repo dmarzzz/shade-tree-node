@@ -1,0 +1,51 @@
+{
+  "node_admission": {
+    "fault": "Discard the committed WAL on restart",
+    "from": "seen' = sweep(restore(snapshot,disk),now)",
+    "to": "seen' = sweep(snapshot,now)",
+    "detect": "inv_wal_crash_no_budget_reopen"
+  },
+  "session_tickets": {
+    "fault": "Accept a second commit for an established stream",
+    "from": "op == \"close_stream\" or t.state == \"RESERVED\"",
+    "to": "op == \"close_stream\" or op == \"commit\" or t.state == \"RESERVED\"",
+    "detect": "inv_single_use_tickets"
+  },
+  "client_slot_sync": {
+    "fault": "Reset the cursor on an older epoch",
+    "from": "if (epoch < disk.epoch) \"EpochRollback\"",
+    "to": "if (epoch < disk.epoch) mode",
+    "detect": "inv_epoch_monotonic"
+  },
+  "contracts_lifecycle": {
+    "fault": "Allow repeated withdrawal of a settled bond",
+    "from": "allowed and m.settlements == 0",
+    "to": "allowed and (m.settlements == 0 or op == \"withdraw\")",
+    "detect": "inv_no_double_withdraw_or_slash"
+  },
+  "incremental_merkle": {
+    "fault": "Skip writing the replacement leaf",
+    "from": "then Leaf(v) else",
+    "to": "then t else",
+    "detect": "PathEquivalence"
+  },
+  "rln_shamir": {
+    "fault": "Negate only the numerator of the recovered slope",
+    "from": "{ (y2-y1)/(x2-x1) }",
+    "to": "{ (y1-y2)/(x2-x1) }",
+    "detect": "Recover"
+  },
+  "same_slot_axiom": {
+    "fault": "Trust a false bodyless SameSlot postcondition",
+    "from": "== a0\n{\n  var a1 := derive(a0,externalNullifier,messageId);\n  Recover(a0,a1,x1,Y(a0,a1,x1),x2,Y(a0,a1,x2));\n}",
+    "to": "== a0 + 1.0",
+    "attribute": "@Axiom",
+    "detect": "SameSlot"
+  },
+  "wal_recovery": {
+    "fault": "Publish the old snapshot without the compacted prefix",
+    "from": "{ Apply(s,w) }",
+    "to": "{ s }",
+    "detect": "Recovery"
+  }
+}
