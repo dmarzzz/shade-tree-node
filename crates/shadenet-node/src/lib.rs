@@ -50,6 +50,13 @@ pub mod det {
         Ticket,
     };
     pub use crate::spent::{Admission, Share, SpentSet};
+    #[doc(hidden)]
+    pub use crate::{
+        members::MemberSet,
+        receipt::Signer,
+        roots::Roots,
+        verify::{wire_field, ArtifactSet, Binding, Refusal, Verified, Verifier},
+    };
     pub use shadenet_service::clock::{Clock, ManualClock, SystemClock};
 }
 #[cfg(feature = "bench")]
