@@ -8,7 +8,7 @@
 //! for cheap tunnels; the flag stays off unless the deployment record or the operator says so.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use shadenet_proto::session::{self as st, ClassPolicy};
@@ -43,18 +43,19 @@ pub struct LiveBook {
     pub isolation: CircuitIsolation,
     secrets: Vec<Zeroizing<[u8; 32]>>,
     unused: Vec<u16>,
-    opened_at: Instant,
-    last_use: Instant,
+    opened_at: Duration,
+    outstanding: HashMap<u16, String>,
+    last_use: Duration,
 }
 
 impl LiveBook {
-    fn expired(&self, now: Instant) -> bool {
+    fn expired(&self, now: Duration) -> bool {
         // Leave a margin under the node's clocks: a stream needs `NEW_STREAM_HEADROOM` of the
         // lifetime to finish, and an idle book closes on the node first.
         let lifetime =
             Duration::from_millis(self.class.lifetime_ms).saturating_sub(NEW_STREAM_HEADROOM);
         let idle = Duration::from_millis(self.class.idle_timeout_ms.saturating_sub(1_000));
-        now.duration_since(self.opened_at) >= lifetime || now.duration_since(self.last_use) >= idle
+        now.saturating_sub(self.opened_at) >= lifetime || now.saturating_sub(self.last_use) >= idle
     }
 
     pub fn tickets_left(&self) -> usize {
@@ -77,20 +78,31 @@ pub struct PendingBook {
 impl PendingBook {
     /// Draw `class.tickets` fresh secrets from the OS CSPRNG and commit to them.
     pub fn draw(onion: &str, class: &'static ClassPolicy) -> Result<Self, String> {
+        Self::draw_with_rng(onion, class, os_random)
+    }
+
+    /// Supply a cryptographically secure byte source in production. Predictable
+    /// generators are only suitable for offline simulation.
+    pub fn draw_with_rng(
+        onion: &str,
+        class: &'static ClassPolicy,
+        mut fill: impl FnMut(&mut [u8]) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        if !(1..=st::MAX_TICKETS as u64).contains(&class.tickets) {
+            return Err("invalid ticket count".into());
+        }
         let mut secrets = Vec::with_capacity(class.tickets as usize);
-        let mut raw = Vec::with_capacity(class.tickets as usize);
+        let mut raw = Zeroizing::new(Vec::with_capacity(class.tickets as usize));
         for _ in 0..class.tickets {
             let mut s = [0u8; 32];
-            getrandom::fill(&mut s).map_err(|e| format!("ticket randomness: {e}"))?;
+            fill(&mut s).map_err(|e| format!("ticket randomness: {e}"))?;
             raw.push(s);
             secrets.push(Zeroizing::new(s));
         }
         let book = st::build_ticket_book(&raw)?;
-        for s in raw.iter_mut() {
-            *s = [0u8; 32];
-        }
+
         let mut n = [0u8; 16];
-        getrandom::fill(&mut n).map_err(|e| format!("session nonce: {e}"))?;
+        fill(&mut n).map_err(|e| format!("session nonce: {e}"))?;
         Ok(Self {
             onion: st::normalize_onion(onion),
             class,
@@ -114,8 +126,41 @@ pub fn policy_matches(echo: &serde_json::Value, class: &ClassPolicy) -> bool {
         && u("maxConcurrentStreams") == Some(class.max_concurrent_streams)
 }
 
+fn os_random(bytes: &mut [u8]) -> Result<(), String> {
+    getrandom::fill(bytes).map_err(|e| e.to_string())
+}
+
+/// Monotonic time since an arbitrary fixed origin.
+pub trait SessionClock: Send + Sync {
+    fn now(&self) -> Duration;
+}
+struct SystemClock(Instant);
+impl SessionClock for SystemClock {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+}
 #[derive(Default)]
+pub struct ManualClock(Mutex<Duration>);
+impl ManualClock {
+    pub fn advance(&self, by: Duration) {
+        let mut t = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        *t = t.saturating_add(by);
+    }
+}
+impl SessionClock for ManualClock {
+    fn now(&self) -> Duration {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+impl Default for SessionPool {
+    fn default() -> Self {
+        Self::with_clock(Arc::new(SystemClock(Instant::now())))
+    }
+}
+
 pub struct SessionPool {
+    clock: Arc<dyn SessionClock>,
     books: Mutex<HashMap<String, LiveBook>>,
 }
 
@@ -124,10 +169,17 @@ impl SessionPool {
         Self::default()
     }
 
+    pub fn with_clock(clock: Arc<dyn SessionClock>) -> Self {
+        Self {
+            clock,
+            books: Mutex::default(),
+        }
+    }
+
     /// Install a book the node accepted (its ack carried a matching policy echo).
     pub fn install(&self, pending: PendingBook) {
-        let now = Instant::now();
-        let unused = (0..pending.class.tickets as u16).collect();
+        let now = self.clock.now();
+        let unused = (0..pending.secrets.len() as u16).collect();
         let book = LiveBook {
             onion: pending.onion.clone(),
             class: pending.class,
@@ -138,6 +190,7 @@ impl SessionPool {
             secrets: pending.secrets,
             unused,
             opened_at: now,
+            outstanding: HashMap::new(),
             last_use: now,
         };
         self.books
@@ -148,8 +201,18 @@ impl SessionPool {
 
     /// Take one unused ticket from a live, unexpired book at one of `onions` (in order).
     pub fn take(&self, onions: &[String]) -> Option<Ticket> {
-        let now = Instant::now();
+        self.take_with_rng(onions, os_random)
+    }
+
+    /// Like `take` with an injected request nonce source. Use a CSPRNG outside tests.
+    /// The callback runs under the book lock and must not reenter this pool.
+    pub fn take_with_rng(
+        &self,
+        onions: &[String],
+        mut fill: impl FnMut(&mut [u8]) -> Result<(), String>,
+    ) -> Option<Ticket> {
         let mut books = self.books.lock().unwrap_or_else(|p| p.into_inner());
+        let now = self.clock.now();
         books.retain(|_, b| !b.expired(now));
         for onion in onions {
             let key = st::normalize_onion(onion);
@@ -159,18 +222,26 @@ impl SessionPool {
             if book.unused.is_empty() {
                 continue;
             }
-            let index = book.unused.remove(0);
-            book.last_use = now;
+
             let mut n = [0u8; 16];
-            if getrandom::fill(&mut n).is_err() {
+            if fill(&mut n).is_err() {
                 return None;
             }
+            // Entropy acquisition can block across an expiry boundary.
+            let now = self.clock.now();
+            if book.expired(now) {
+                continue;
+            }
+            let index = book.unused.remove(0);
+            book.last_use = now;
+            let request_nonce = hex::encode(n);
+            book.outstanding.insert(index, request_nonce.clone());
             return Some(Ticket {
                 onion: key,
                 ticket_book_digest: book.ticket_book_digest.clone(),
                 index,
                 secret: *book.secrets[index as usize],
-                request_nonce: hex::encode(n),
+                request_nonce,
                 isolation: book.isolation,
             });
         }
@@ -182,9 +253,17 @@ impl SessionPool {
     pub fn refund(&self, ticket: &Ticket) {
         let mut books = self.books.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(book) = books.get_mut(&ticket.onion) {
-            if book.ticket_book_digest == ticket.ticket_book_digest
-                && !book.unused.contains(&ticket.index)
+            // A delayed callback for an earlier spend must not release its retry.
+            if !book.expired(self.clock.now())
+                && book.ticket_book_digest == ticket.ticket_book_digest
+                && book.isolation == ticket.isolation
+                && book.outstanding.get(&ticket.index) == Some(&ticket.request_nonce)
+                && book
+                    .secrets
+                    .get(ticket.index as usize)
+                    .is_some_and(|s| **s == ticket.secret)
             {
+                book.outstanding.remove(&ticket.index);
                 book.unused.insert(0, ticket.index);
             }
         }
@@ -200,13 +279,15 @@ impl SessionPool {
 
     /// Live books and their remaining tickets, for `status`.
     pub fn summary(&self) -> Vec<(String, usize)> {
-        let now = Instant::now();
         let books = self.books.lock().unwrap_or_else(|p| p.into_inner());
-        books
+        let now = self.clock.now();
+        let mut summary: Vec<_> = books
             .values()
             .filter(|b| !b.expired(now))
             .map(|b| (b.onion.clone(), b.tickets_left()))
-            .collect()
+            .collect();
+        summary.sort_unstable();
+        summary
     }
 }
 
@@ -276,23 +357,17 @@ mod tests {
 
     #[test]
     fn a_book_without_headroom_for_a_new_stream_is_not_spent() {
-        let pool = SessionPool::new();
+        let clock = Arc::new(ManualClock::default());
+        let pool = SessionPool::with_clock(clock.clone());
         pool.install(PendingBook::draw(ONION, &st::RESEARCH_V2).unwrap());
         let onions = vec![ONION.to_string()];
-        let age = |secs: u64| {
-            let mut books = pool.books.lock().unwrap();
-            let book = books.get_mut(ONION).unwrap();
-            let now = Instant::now();
-            book.opened_at = now.checked_sub(Duration::from_secs(secs)).unwrap();
-            book.last_use = now;
-        };
         // 90 s lifetime, 45 s headroom: second 44 still spends; from second 45 a new book opens.
-        age(44);
+        clock.advance(Duration::from_secs(44));
         assert!(
             pool.take(&onions).is_some(),
             "46 s of life left: still spent"
         );
-        age(45);
+        clock.advance(Duration::from_secs(1));
         assert!(pool.take(&onions).is_none(), "45 s left: no new tunnel");
         assert!(
             pool.summary().is_empty(),
