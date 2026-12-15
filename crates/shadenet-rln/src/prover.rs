@@ -12,7 +12,7 @@
 //!    Rust side owns the binding);
 //! 3. computes `externalNullifier = poseidon2(epoch, rlnIdentifier)` NATIVELY (matches
 //!    `lib/rln.mjs` `externalNullifierFor`);
-//! 4. runs the repo's `rln.wasm` witness calculator + `ark-groth16` over the repo's
+//! 4. runs the native witness calculator (Wasmer for custom artifacts) + `ark-groth16` over the repo's
 //!    `rln_final.zkey`, and VERIFIES the proof in-process against `verification_key.json`;
 //! 5. returns the proof pieces the wire envelope is assembled from (the caller frames the
 //!    `{ v, target, nonce, proof, nullifier, externalNullifier, share }` envelope exactly as
@@ -21,14 +21,16 @@
 //! The heavy native deps (`ark-circom` -> `wasmer`) are why `shadenet-rln` is excluded from
 //! `default-members` and `shade-tree-client` only pulls it under `--features live`.
 
+use crate::native_witness::Inputs;
+use ark_relations::r1cs::ConstraintMatrices;
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::BufReader;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ark_bn254::{Bn254, Fr, G1Affine, G2Affine};
 use ark_circom::{read_zkey, CircomReduction, WitnessCalculator};
 use ark_ff::{BigInteger, PrimeField};
-use ark_groth16::{Groth16, Proof};
+use ark_groth16::{Groth16, Proof, ProvingKey};
 use ark_std::UniformRand;
 use num_bigint::{BigInt, BigUint, Sign};
 use wasmer::{Module, Store};
@@ -131,15 +133,6 @@ fn pf_to_dec<F: PrimeField>(f: &F) -> String {
     BigUint::from_bytes_be(&f.into_bigint().to_bytes_be()).to_str_radix(10)
 }
 
-fn dec_to_bigint(s: &str, label: &str) -> Result<BigInt, String> {
-    let s = s.trim();
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("{label} must be a decimal integer"));
-    }
-    s.parse::<BigInt>()
-        .map_err(|_| format!("{label} must be a decimal integer"))
-}
-
 fn fr_to_bigint(f: &Fr) -> BigInt {
     BigInt::from_bytes_be(Sign::Plus, &f.into_bigint().to_bytes_be())
 }
@@ -156,23 +149,226 @@ fn g2_json(p: &G2Affine) -> serde_json::Value {
     ])
 }
 
-/// Build one RLN egress envelope (native tree + Groth16 prover). Errors are returned as
-/// `String` so the CLI can surface an honest failure; internal invariant breaks (a proof
-/// that does not verify against the repo VK, or public signals that disagree with the
-/// natively-computed root/x/externalNullifier) fail loud rather than shipping a bad envelope.
+/// Resident, immutable proving material. Share via `Arc` across requests.
+/// Only byte-identical PSE artifacts enable the native witness; other
+/// compatible RLN circuits retain the Wasmer calculator.
+pub struct ResidentProver {
+    pk: ProvingKey<Bn254>,
+    matrices: ConstraintMatrices<Fr>,
+    vk: crate::verify::VerifyingKey,
+    fallback_wasm: Option<Box<[u8]>>,
+}
+
+// Independent of the deployment lock: rotating the latter must NOT silently
+// opt a different compilation into a hard-coded wire layout.
+fn native_artifacts(wasm: &[u8], zkey: &[u8], vkey: &[u8]) -> bool {
+    use crate::artifacts::sha256_hex;
+    sha256_hex(vkey) == "ae43614cd02ebe951f44465924eff9882d1321b20f0cc129406bc5fa2547fe11"
+        && sha256_hex(zkey) == "ae30d3d4b29d9dab8c65ff181644a3eb57c2c0fa9f687ea3baf8c7f711d7946a"
+        && sha256_hex(wasm) == "fa9586db68a9566fd9b3af6e8d7c66f5567b35647aa63a426f220375e9fa8c04"
+}
+
+const FILES: [&str; 3] = ["rln.wasm", "rln_final.zkey", "verification_key.json"];
+type Stamp = [(u64, std::time::SystemTime); 3];
+fn stamp(dir: &Path) -> Result<Stamp, String> {
+    let [a, b, c] = FILES.map(|name| {
+        let path = dir.join(name);
+        std::fs::metadata(&path)
+            .and_then(|m| Ok((m.len(), m.modified()?)))
+            .map_err(|e| format!("stat {}: {e}", path.display()))
+    });
+    Ok([a?, b?, c?])
+}
+
+impl ResidentProver {
+    /// Load trusted local circuit files, or use the embedded set with `None`.
+    /// A bounded disk cache checks metadata on each lookup. For rotations
+    /// use a new directory, not in-place edits preserving mtimes and sizes.
+    pub fn load(circuits_dir: Option<&str>) -> Result<Arc<Self>, String> {
+        ensure_probestack_linked();
+        let Some(dir) = circuits_dir else {
+            #[cfg(feature = "embedded-artifacts")]
+            {
+                static INSTANCE: OnceLock<Result<Arc<ResidentProver>, String>> = OnceLock::new();
+                return INSTANCE
+                    .get_or_init(|| Self::parse(embedded::WASM, embedded::ZKEY, embedded::VKEY))
+                    .clone();
+            }
+            #[cfg(not(feature = "embedded-artifacts"))]
+            return Err("no --circuits dir and this build has no embedded artifacts".into());
+        };
+        type Cache = HashMap<PathBuf, (Stamp, Arc<ResidentProver>)>;
+        static DISK: OnceLock<Mutex<Cache>> = OnceLock::new();
+        let dir = std::fs::canonicalize(dir).map_err(|e| format!("open {dir}: {e}"))?;
+        let mut cache = DISK
+            .get_or_init(Default::default)
+            .lock()
+            .map_err(|_| "prover cache poisoned")?;
+        let before = stamp(&dir)?;
+        if let Some((previous, prover)) = cache.get(&dir) {
+            if before == *previous {
+                return Ok(Arc::clone(prover));
+            }
+        }
+        let [wasm, zkey, vkey] = FILES.map(|name| {
+            let path = dir.join(name);
+            std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))
+        });
+        let prover = Self::parse(&wasm?, &zkey?, &vkey?)?;
+        if stamp(&dir)? != before {
+            return Err("circuit files changed during load".into());
+        }
+        if cache.len() >= 8 && !cache.contains_key(&dir) {
+            if let Some(key) = cache.keys().next().cloned() {
+                cache.remove(&key);
+            }
+        }
+        cache.insert(dir, (before, Arc::clone(&prover)));
+        Ok(prover)
+    }
+
+    fn parse(wasm: &[u8], zkey: &[u8], vkey: &[u8]) -> Result<Arc<Self>, String> {
+        let json = serde_json::from_slice(vkey).map_err(|e| format!("parse vkey: {e}"))?;
+        let vk = crate::verify::VerifyingKey::parse(&json).map_err(|e| e.to_string())?;
+        let (pk, matrices) =
+            read_zkey(&mut std::io::Cursor::new(zkey)).map_err(|e| format!("read zkey: {e}"))?;
+        if matrices.num_instance_variables != 6 {
+            return Err("expected five RLN public signals".into());
+        }
+        let fallback_wasm = (!native_artifacts(wasm, zkey, vkey)).then(|| Box::from(wasm));
+        Ok(Arc::new(Self {
+            pk,
+            matrices,
+            vk,
+            fallback_wasm,
+        }))
+    }
+
+    pub fn uses_native_witness(&self) -> bool {
+        self.fallback_wasm.is_none()
+    }
+
+    /// Use this resident's circuit and the supplied path instead of the
+    /// input's `circuits_dir` and `members`. The proof is checked against
+    /// `root`; callers must obtain that root from a trusted group.
+    pub fn prove_with_merkle_proof(
+        &self,
+        input: &EnvelopeInput,
+        root: Fr,
+        siblings: &[Fr],
+        path_indices: &[u8],
+    ) -> Result<BuiltEnvelope, String> {
+        let rid_big = identifier(input)?;
+        let secret = input.identity_secret.trim();
+        if !secret.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("identity_secret must be a decimal integer".into());
+        }
+        let identity_secret =
+            parse_fr(secret).map_err(|_| "identity_secret must be a canonical decimal scalar")?;
+        let signal = input
+            .signal
+            .clone()
+            .unwrap_or_else(|| shadenet_proto::request_signal(&input.target, &input.nonce));
+        let x = parse_fr(&shadenet_proto::calculate_signal_hash(&signal))?;
+        let ext = external_nullifier(input.epoch, &rid_big);
+        let inputs = Inputs {
+            identity_secret,
+            user_message_limit: input.user_message_limit,
+            message_id: input.message_id,
+            siblings,
+            path_indices,
+            x,
+            external_nullifier: ext,
+        };
+        let full_assignment = match &self.fallback_wasm {
+            None => inputs.calculate()?,
+            Some(wasm) => wasmer_witness(&inputs, wasm)?,
+        };
+        if full_assignment.len() != self.pk.a_query.len() || full_assignment.len() < 6 {
+            return Err("unexpected witness length".into());
+        }
+        let leaf = parse_fr(&input.member_leaf).map_err(|e| format!("member_leaf: {e}"))?;
+        let committed = if self.uses_native_witness() {
+            full_assignment[50]
+        } else {
+            crate::tree::rate_commitment(identity_secret, input.user_message_limit)
+        };
+        if leaf != committed {
+            return Err("member_leaf does not match identity and limit".into());
+        }
+        let public_inputs = &full_assignment[1..6];
+        let y = full_assignment[1];
+        let nullifier = full_assignment[3];
+        if full_assignment[2] != root || full_assignment[4] != x || full_assignment[5] != ext {
+            return Err("witness disagrees with root, signal hash or external nullifier".into());
+        }
+        let mut rng = ark_std::rand::thread_rng();
+        let r = Fr::rand(&mut rng);
+        let s = Fr::rand(&mut rng);
+        let proof: Proof<Bn254> =
+            Groth16::<Bn254, CircomReduction>::create_proof_with_reduction_and_matrices(
+                &self.pk,
+                r,
+                s,
+                &self.matrices,
+                self.matrices.num_instance_variables,
+                self.matrices.num_constraints,
+                &full_assignment,
+            )
+            .map_err(|e| format!("create proof: {e}"))?;
+
+        if !crate::verify::verify(&self.vk, &proof, public_inputs)
+            .map_err(|e| format!("verify: {e}"))?
+        {
+            return Err("Rust proof did NOT verify against verification_key.json".into());
+        }
+        let (x, y, root, nullifier, ext) = (
+            fr_to_dec(&x),
+            fr_to_dec(&y),
+            fr_to_dec(&root),
+            fr_to_dec(&nullifier),
+            fr_to_dec(&ext),
+        );
+        Ok(BuiltEnvelope {
+            target: input.target.clone(),
+            nonce: input.nonce.clone(),
+            epoch: input.epoch.to_string(),
+            rln_identifier: input.rln_identifier.clone(),
+            proof: serde_json::json!({
+                "pi_a": g1_json(&proof.a),
+                "pi_b": g2_json(&proof.b),
+                "pi_c": g1_json(&proof.c),
+                "protocol": "groth16",
+                "curve": "bn128",
+            }),
+            public_signals: serde_json::json!({
+                "x": x,
+                "externalNullifier": ext,
+                "y": y,
+                "root": root,
+                "nullifier": nullifier,
+            }),
+            nullifier,
+            external_nullifier: ext,
+            share_x: x,
+            share_y: y,
+        })
+    }
+}
+
+fn identifier(input: &EnvelopeInput) -> Result<BigUint, String> {
+    BigUint::parse_bytes(input.rln_identifier.as_bytes(), 10)
+        .ok_or_else(|| "rln_identifier must be a decimal integer".into())
+}
+
+/// Build an envelope from the ordered group, reusing the resident keys.
 pub fn build_envelope(input: &EnvelopeInput) -> Result<BuiltEnvelope, String> {
-    ensure_probestack_linked();
-
-    // Artifact source: `Some(dir)` = external files under that dir; `None` = the artifacts
-    // EMBEDDED into this binary via `include_bytes!` (T-RUST-4, `embedded-artifacts` feature),
-    // so a released `live` client proves with no external circuit files.
-    let circuits = input.circuits_dir.as_deref();
-
-    // (1) NATIVE membership tree (T-RUST-2c): root + path from the member set.
-    let rid_big = BigUint::parse_bytes(input.rln_identifier.as_bytes(), 10)
-        .ok_or("rln_identifier must be a decimal integer")?;
+    let rid_big = identifier(input)?;
     if input.members.is_empty() {
         return Err("members is empty".into());
+    }
+    if input.members.len() > 1 << TREE_DEPTH {
+        return Err("members exceed tree capacity".into());
     }
     let leaves: Vec<Fr> = input
         .members
@@ -181,196 +377,86 @@ pub fn build_envelope(input: &EnvelopeInput) -> Result<BuiltEnvelope, String> {
         .map(|(index, s)| parse_fr(s).map_err(|e| format!("members[{index}]: {e}")))
         .collect::<Result<_, _>>()?;
     let tree = MerkleTree::new(&rid_big, TREE_DEPTH, &leaves);
+    build_envelope_with_tree(input, &tree)
+}
+
+/// Prove against a pre-built group rather than parsing `input.members`.
+pub fn build_envelope_with_tree(
+    input: &EnvelopeInput,
+    tree: &MerkleTree,
+) -> Result<BuiltEnvelope, String> {
     let leaf_fr = parse_fr(&input.member_leaf).map_err(|e| format!("member_leaf: {e}"))?;
     let index = tree
         .index_of(&leaf_fr)
         .ok_or("member_leaf not present in members (identity is not in the group)")?;
     let (siblings, path_indices) = tree.create_proof(index);
-    let native_root = fr_to_dec(&tree.root());
+    build_envelope_with_proof(input, tree.root(), &siblings, &path_indices)
+}
 
-    // (2) target binding: x = calculate_signal_hash(request_signal(target, nonce)).
-    let signal = match &input.signal {
-        Some(signal) => signal.clone(),
-        None => shadenet_proto::request_signal(&input.target, &input.nonce),
-    };
-    let x = shadenet_proto::calculate_signal_hash(&signal);
+/// As `build_envelope_with_tree`, but reuse an already extracted path.
+pub fn build_envelope_with_proof(
+    input: &EnvelopeInput,
+    root: Fr,
+    siblings: &[Fr],
+    path_indices: &[u8],
+) -> Result<BuiltEnvelope, String> {
+    ResidentProver::load(input.circuits_dir.as_deref())?.prove_with_merkle_proof(
+        input,
+        root,
+        siblings,
+        path_indices,
+    )
+}
 
-    // (3) externalNullifier = poseidon2(epoch, rlnIdentifier) — native, matches JS.
-    let ext_null = fr_to_dec(&external_nullifier(input.epoch, &rid_big));
-
-    // (4) witness via the repo's rln.wasm (same circom compile as the zkey).
-    let mut inputs: HashMap<String, Vec<BigInt>> = HashMap::new();
-    inputs.insert(
-        "identitySecret".into(),
-        vec![dec_to_bigint(&input.identity_secret, "identity_secret")?],
-    );
-    inputs.insert(
-        "userMessageLimit".into(),
-        vec![BigInt::from(input.user_message_limit)],
-    );
-    inputs.insert("messageId".into(), vec![BigInt::from(input.message_id)]);
-    inputs.insert(
-        "pathElements".into(),
-        siblings.iter().map(fr_to_bigint).collect(),
-    );
-    inputs.insert(
-        "identityPathIndex".into(),
-        path_indices.iter().map(|&i| BigInt::from(i)).collect(),
-    );
-    inputs.insert("x".into(), vec![dec_to_bigint(&x, "signal hash")?]);
-    inputs.insert(
-        "externalNullifier".into(),
-        vec![dec_to_bigint(&ext_null, "external nullifier")?],
-    );
-
-    // wasmer-wasix's virtual-fs needs a Tokio reactor in context to open the wasm.
-    let rt = tokio::runtime::Runtime::new().map_err(|e| format!("tokio runtime: {e}"))?;
-    let full_assignment: Vec<Fr> = {
-        let _guard = rt.enter();
-        let mut store = Store::default();
-        // Compile the circuit wasm from the external file, or from the EMBEDDED bytes.
-        let module = match circuits {
-            Some(dir) => {
-                let wasm_path = format!("{dir}/rln.wasm");
-                Module::from_file(&store, &wasm_path)
-                    .map_err(|e| format!("load {wasm_path}: {e}"))?
-            }
-            None => {
-                #[cfg(feature = "embedded-artifacts")]
-                {
-                    Module::from_binary(&store, embedded::WASM)
-                        .map_err(|e| format!("compile embedded rln.wasm: {e}"))?
-                }
-                #[cfg(not(feature = "embedded-artifacts"))]
-                {
-                    return Err(
-                        "no --circuits dir and this build has no embedded artifacts \
-                                (build shadenet-cli with --features live)"
-                            .into(),
-                    );
-                }
-            }
-        };
-        let mut wtns = WitnessCalculator::from_module(&mut store, module)
-            .map_err(|e| format!("witness calculator: {e}"))?;
-        wtns.calculate_witness_element::<Fr, _>(&mut store, inputs, false)
-            .map_err(|e| format!("calculate witness: {e}"))?
-    };
-
-    // circom witness layout: [1, y, root, nullifier, x, externalNullifier, ...private].
-    let y = full_assignment[1];
-    let root = full_assignment[2];
-    let nullifier = full_assignment[3];
-    let x_sig = full_assignment[4];
-    let ext_null_sig = full_assignment[5];
-    let public_inputs = &full_assignment[1..6];
-
-    // (5) invariants: the proof's public signals must agree with what we computed natively.
-    if pf_to_dec(&root) != native_root {
-        return Err(format!(
-            "witness root {} != native tree root {native_root}",
-            pf_to_dec(&root)
-        ));
-    }
-    if pf_to_dec(&x_sig) != x {
-        return Err(format!("witness x {} != bound x {x}", pf_to_dec(&x_sig)));
-    }
-    if pf_to_dec(&ext_null_sig) != ext_null {
-        return Err(format!(
-            "witness externalNullifier {} != native {ext_null}",
-            pf_to_dec(&ext_null_sig)
-        ));
-    }
-
-    // (6) prove with the repo's rln_final.zkey (external file, or the embedded bytes).
-    let (pk, matrices) = match circuits {
-        Some(dir) => {
-            let zkey_path = format!("{dir}/rln_final.zkey");
-            let mut zkey_reader = BufReader::new(
-                File::open(&zkey_path).map_err(|e| format!("open {zkey_path}: {e}"))?,
-            );
-            read_zkey(&mut zkey_reader).map_err(|e| format!("read zkey: {e}"))?
-        }
-        None => {
-            #[cfg(feature = "embedded-artifacts")]
-            {
-                let mut zkey_reader = std::io::Cursor::new(embedded::ZKEY);
-                read_zkey(&mut zkey_reader).map_err(|e| format!("read embedded zkey: {e}"))?
-            }
-            #[cfg(not(feature = "embedded-artifacts"))]
-            {
-                return Err("no embedded rln_final.zkey (build --features live)".into());
-            }
-        }
-    };
-    let mut rng = ark_std::rand::thread_rng();
-    let r = Fr::rand(&mut rng);
-    let s = Fr::rand(&mut rng);
-    let proof: Proof<Bn254> =
-        Groth16::<Bn254, CircomReduction>::create_proof_with_reduction_and_matrices(
-            &pk,
-            r,
-            s,
-            &matrices,
-            matrices.num_instance_variables,
-            matrices.num_constraints,
-            &full_assignment,
+fn wasmer_witness(input: &Inputs<'_>, wasm: &[u8]) -> Result<Vec<Fr>, String> {
+    input.validate()?;
+    let inputs: HashMap<String, Vec<BigInt>> = HashMap::from([
+        (
+            "identitySecret".into(),
+            vec![fr_to_bigint(&input.identity_secret)],
+        ),
+        (
+            "userMessageLimit".into(),
+            vec![input.user_message_limit.into()],
+        ),
+        ("messageId".into(), vec![input.message_id.into()]),
+        (
+            "pathElements".into(),
+            input.siblings.iter().map(fr_to_bigint).collect(),
+        ),
+        (
+            "identityPathIndex".into(),
+            input
+                .path_indices
+                .iter()
+                .map(|&i| BigInt::from(i))
+                .collect(),
+        ),
+        ("x".into(), vec![fr_to_bigint(&input.x)]),
+        (
+            "externalNullifier".into(),
+            vec![fr_to_bigint(&input.external_nullifier)],
+        ),
+    ]);
+    // Wasmer's virtual filesystem requires a reactor. Reuse the caller's
+    // runtime when present (dropping a nested runtime would panic).
+    let rt = if tokio::runtime::Handle::try_current().is_err() {
+        Some(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("tokio runtime: {e}"))?,
         )
-        .map_err(|e| format!("create proof: {e}"))?;
-
-    // (7) DECISIVE self-check: verify the Rust proof against the repo verification_key.json
-    // (external file, or the embedded bytes).
-    let vk_json: serde_json::Value = match circuits {
-        Some(dir) => {
-            let vkey_path = format!("{dir}/verification_key.json");
-            serde_json::from_reader(BufReader::new(
-                File::open(&vkey_path).map_err(|e| format!("open {vkey_path}: {e}"))?,
-            ))
-            .map_err(|e| format!("parse vkey: {e}"))?
-        }
-        None => {
-            #[cfg(feature = "embedded-artifacts")]
-            {
-                serde_json::from_slice(embedded::VKEY)
-                    .map_err(|e| format!("parse embedded vkey: {e}"))?
-            }
-            #[cfg(not(feature = "embedded-artifacts"))]
-            {
-                return Err("no embedded verification_key.json (build --features live)".into());
-            }
-        }
+    } else {
+        None
     };
-    let vk = crate::verify::VerifyingKey::parse(&vk_json).map_err(|e| e.to_string())?;
-    let ok =
-        crate::verify::verify(&vk, &proof, public_inputs).map_err(|e| format!("verify: {e}"))?;
-    if !ok {
-        return Err("Rust proof did NOT verify against verification_key.json".into());
-    }
-
-    Ok(BuiltEnvelope {
-        target: input.target.clone(),
-        nonce: input.nonce.clone(),
-        epoch: input.epoch.to_string(),
-        rln_identifier: input.rln_identifier.clone(),
-        proof: serde_json::json!({
-            "pi_a": g1_json(&proof.a),
-            "pi_b": g2_json(&proof.b),
-            "pi_c": g1_json(&proof.c),
-            "protocol": "groth16",
-            "curve": "bn128",
-        }),
-        public_signals: serde_json::json!({
-            "x": pf_to_dec(&x_sig),
-            "externalNullifier": pf_to_dec(&ext_null_sig),
-            "y": pf_to_dec(&y),
-            "root": pf_to_dec(&root),
-            "nullifier": pf_to_dec(&nullifier),
-        }),
-        nullifier: pf_to_dec(&nullifier),
-        external_nullifier: pf_to_dec(&ext_null_sig),
-        share_x: pf_to_dec(&x_sig),
-        share_y: pf_to_dec(&y),
-    })
+    let _guard = rt.as_ref().map(|rt| rt.enter());
+    let mut store = Store::default();
+    let module = Module::from_binary(&store, wasm).map_err(|e| format!("compile rln.wasm: {e}"))?;
+    let mut wtns = WitnessCalculator::from_module(&mut store, module)
+        .map_err(|e| format!("witness calculator: {e}"))?;
+    wtns.calculate_witness_element::<Fr, _>(&mut store, inputs, false)
+        .map_err(|e| format!("calculate witness: {e}"))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -511,3 +597,32 @@ _shade_tree_probestack_link_anchor:
     ",
     options(att_syntax)
 );
+
+#[cfg(all(test, feature = "embedded-artifacts"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_artifact_bytes_select_the_wasmer_fallback() {
+        let bytes = embedded_bytes();
+        assert!(!native_artifacts(&[], bytes.zkey, bytes.vkey));
+        assert!(!native_artifacts(bytes.wasm, &[], bytes.vkey));
+        // Same valid key, different bytes. No semantic JSON comparison is
+        // sufficient to opt an artifact set into native execution.
+        let mut vkey = bytes.vkey.to_vec();
+        vkey.push(b'\n');
+        let custom = ResidentProver::parse(bytes.wasm, bytes.zkey, &vkey).unwrap();
+        assert!(!custom.uses_native_witness());
+        let input = Inputs {
+            identity_secret: Fr::from(111),
+            user_message_limit: 8,
+            message_id: 7,
+            siblings: &[Fr::from(17); TREE_DEPTH],
+            path_indices: &[1; TREE_DEPTH],
+            x: Fr::from(9),
+            external_nullifier: Fr::from(11),
+        };
+        let wasm = custom.fallback_wasm.as_deref().unwrap();
+        assert!(wasmer_witness(&input, wasm).unwrap() == input.calculate().unwrap());
+    }
+}

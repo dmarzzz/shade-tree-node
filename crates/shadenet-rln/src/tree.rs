@@ -26,10 +26,13 @@
 //! `identityPathIndex[20]`), matching `Group.generateMerkleProof` (which flattens
 //! each arity-2 sibling list to its single element).
 
+use crate::poseidon::{POSEIDON1, POSEIDON2};
 use ark_bn254::Fr;
+use ark_ff::AdditiveGroup;
 use ark_ff::{BigInteger, PrimeField};
-use light_poseidon::{Poseidon, PoseidonHasher};
 use num_bigint::BigUint;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use sha3::{Digest, Keccak256};
 
 /// circom-rln tree depth (`RLN(20,16)`).
@@ -37,16 +40,12 @@ pub const TREE_DEPTH: usize = 20;
 
 /// `poseidon2([a, b])` over BN254 — circomlib / poseidon-lite compatible.
 pub fn poseidon2(a: Fr, b: Fr) -> Fr {
-    // `new_circom(2)` selects circomlib's t=3 (2-input) round constants + MDS,
-    // the exact parameter set poseidon-lite ships, so digests match byte-for-byte.
-    let mut hasher = Poseidon::<Fr>::new_circom(2).expect("poseidon2 circom params");
-    hasher.hash(&[a, b]).expect("poseidon2 hash")
+    POSEIDON2.with(|h| h.run([Fr::ZERO, a, b], |_, _, _, _, _| {}))
 }
 
-/// `poseidon1([a])` over BN254 — circomlib / poseidon-lite compatible (t=2 params).
+/// `poseidon1([a])` over BN254, circomlib / poseidon-lite compatible.
 pub fn poseidon1(a: Fr) -> Fr {
-    let mut hasher = Poseidon::<Fr>::new_circom(1).expect("poseidon1 circom params");
-    hasher.hash(&[a]).expect("poseidon1 hash")
+    POSEIDON1.with(|h| h.run([Fr::ZERO, a], |_, _, _, _, _| {}))
 }
 
 /// The RLN `rateCommitment` leaf for an `identitySecret` at a tier `limit`
@@ -106,8 +105,9 @@ pub fn parse_fr(s: &str) -> Result<Fr, String> {
         None => None,
     }
     .ok_or_else(|| format!("{:?} is not a decimal or 0x-hex field element", truncate(s)))?;
-    let modulus = BigUint::from_bytes_be(&Fr::MODULUS.to_bytes_be());
-    if big >= modulus {
+    static MODULUS: std::sync::LazyLock<BigUint> =
+        std::sync::LazyLock::new(|| BigUint::from_bytes_be(&Fr::MODULUS.to_bytes_be()));
+    if big >= *MODULUS {
         return Err(format!(
             "{:?} is not below the BN254 scalar field modulus",
             truncate(s)
@@ -159,20 +159,15 @@ impl MerkleTree {
         }
 
         for level in 0..depth {
-            let len = nodes[level].len();
-            let count = len.div_ceil(2); // ceil(len / arity), arity == 2
-            for index in 0..count {
-                let left = nodes[level]
-                    .get(2 * index)
-                    .copied()
-                    .unwrap_or(zeroes[level]);
-                let right = nodes[level]
-                    .get(2 * index + 1)
-                    .copied()
-                    .unwrap_or(zeroes[level]);
-                let parent = poseidon2(left, right);
-                nodes[level + 1].push(parent);
+            let children = &nodes[level];
+            let parent =
+                |pair: &[Fr]| poseidon2(pair[0], pair.get(1).copied().unwrap_or(zeroes[level]));
+            #[cfg(feature = "parallel")]
+            if children.len() >= 256 {
+                nodes[level + 1] = children.par_chunks(2).map(parent).collect();
+                continue;
             }
+            nodes[level + 1] = children.chunks(2).map(parent).collect();
         }
 
         MerkleTree {
@@ -202,6 +197,17 @@ impl MerkleTree {
         self.nodes[0].iter().position(|l| l == leaf)
     }
 
+    /// Snapshot for repeated lookups against the same root. As in `index_of`,
+    /// duplicates (including empty slots) resolve to the first index. Rebuild
+    /// after any edit; a single lookup need not pay for a map allocation.
+    pub fn leaf_index_map(&self) -> std::collections::HashMap<Fr, usize> {
+        let mut indices = std::collections::HashMap::with_capacity(self.nodes[0].len());
+        for (index, &leaf) in self.nodes[0].iter().enumerate() {
+            indices.entry(leaf).or_insert(index);
+        }
+        indices
+    }
+
     /// The leaf value at `index` (mirrors `Group.members[index]`). After a
     /// [`remove`](Self::remove) the vacated slot reads back as the tree zero
     /// value (`zeroes[0]`).
@@ -228,36 +234,49 @@ impl MerkleTree {
     /// the tree never collapses to the empty-tree special case (a fully-emptied
     /// tree still has `len` zero-valued leaves, matching the JS group).
     pub fn remove(&mut self, index: usize) {
+        self.update(index, self.zeroes[0]);
+    }
+
+    /// Append, without recycling deleted indices. Panics if the tree is full.
+    pub fn insert(&mut self, leaf: Fr) -> usize {
+        let index = self.nodes[0].len();
+        assert!(
+            self.depth >= usize::BITS as usize || index < 1usize << self.depth,
+            "tree is full"
+        );
+        self.nodes[0].push(leaf);
+        self.refresh_path(index);
+        index
+    }
+
+    /// Replace an existing slot, recomputing just its ancestors.
+    pub fn update(&mut self, index: usize, leaf: Fr) {
         assert!(
             index < self.nodes[0].len(),
             "leaf index {index} out of range"
         );
-        // Zero-in-place: set the leaf to the tree's zero value, then recompute.
-        self.nodes[0][index] = self.zeroes[0];
-        self.recompute();
+        if self.nodes[0][index] != leaf {
+            self.nodes[0][index] = leaf;
+            self.refresh_path(index);
+        }
     }
 
-    /// Recompute `nodes[1..=depth]` from the current `nodes[0]`, filling missing
-    /// right-children with `zeroes[level]` — the identical fold `new` performs, so
-    /// a zero-in-place `remove` yields exactly the root a fresh build over the same
-    /// (post-removal) leaf array would.
-    fn recompute(&mut self) {
+    fn refresh_path(&mut self, mut index: usize) {
         for level in 0..self.depth {
-            let len = self.nodes[level].len();
-            let count = len.div_ceil(2); // ceil(len / arity), arity == 2
-            let mut parents = Vec::with_capacity(count);
-            for index in 0..count {
-                let left = self.nodes[level]
-                    .get(2 * index)
-                    .copied()
-                    .unwrap_or(self.zeroes[level]);
-                let right = self.nodes[level]
-                    .get(2 * index + 1)
-                    .copied()
-                    .unwrap_or(self.zeroes[level]);
-                parents.push(poseidon2(left, right));
+            let children = &self.nodes[level];
+            let left = children[index & !1];
+            let right = children
+                .get(index | 1)
+                .copied()
+                .unwrap_or(self.zeroes[level]);
+            let parent = poseidon2(left, right);
+            index /= 2;
+            let row = &mut self.nodes[level + 1];
+            if index == row.len() {
+                row.push(parent);
+            } else {
+                row[index] = parent;
             }
-            self.nodes[level + 1] = parents;
         }
     }
 
