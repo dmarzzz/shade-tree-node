@@ -29,6 +29,8 @@ pub struct Ticket {
     pub index: u16,
     pub secret: [u8; 32],
     pub request_nonce: String,
+    // Dropped on completion or future cancellation. Only explicit refunds restore a ticket.
+    lease: Arc<()>,
     /// The book's circuit isolation group (ADR 0011).
     pub isolation: CircuitIsolation,
 }
@@ -43,10 +45,10 @@ pub struct LiveBook {
     pub isolation: CircuitIsolation,
     secrets: Vec<Zeroizing<[u8; 32]>>,
     unused: Vec<u16>,
+    started: bool,
     opened_at: Duration,
-    outstanding: HashMap<u16, String>,
+    outstanding: HashMap<u16, (String, std::sync::Weak<()>)>,
     last_use: Duration,
-    standby: Option<Box<LiveBook>>,
 }
 
 impl LiveBook {
@@ -160,9 +162,12 @@ impl Default for SessionPool {
     }
 }
 
+// Bound retained secrets even if callers hold every spend until expiry.
+const MAX_GENERATIONS: usize = 64;
+
 pub struct SessionPool {
     clock: Arc<dyn SessionClock>,
-    books: Mutex<HashMap<String, LiveBook>>,
+    books: Mutex<HashMap<String, Vec<LiveBook>>>,
 }
 
 impl SessionPool {
@@ -177,7 +182,18 @@ impl SessionPool {
         }
     }
 
+    /// Check under the initialization gate before reserving a proof slot.
+    #[cfg(any(feature = "live", test))]
+    pub(crate) fn can_install(&self, onion: &str) -> bool {
+        let mut books = self.books.lock().unwrap_or_else(|p| p.into_inner());
+        Self::prune(&mut books, self.clock.now());
+        books
+            .get(&st::normalize_onion(onion))
+            .is_none_or(|g| g.len() < MAX_GENERATIONS)
+    }
+
     /// Install a book the node accepted (its ack carried a matching policy echo).
+    /// At the generation limit, preserve existing spends rather than evicting them.
     pub fn install(&self, pending: PendingBook) {
         self.store(pending, false);
     }
@@ -194,34 +210,34 @@ impl SessionPool {
             isolation: pending.isolation,
             secrets: pending.secrets,
             unused,
+            started: false,
             opened_at: now,
             outstanding: HashMap::new(),
             last_use: now,
-            standby: None,
         };
         let mut books = self.books.lock().unwrap_or_else(|p| p.into_inner());
-        if standby {
-            if let Some(active) = books.get_mut(&pending.onion) {
-                if !active.expired(now) && !active.unused.is_empty() {
-                    active.standby = Some(Box::new(book));
-                    return;
-                }
-            }
+        Self::prune(&mut books, now);
+        let generations = books.entry(pending.onion).or_default();
+        if !standby {
+            // Replace unused inventory, but keep pending refunds and refunds that
+            // raced the proof. A never-spent standby has no outstanding spends.
+            generations.retain(|b| b.started);
         }
-        books.insert(pending.onion, book);
+        if generations.len() < MAX_GENERATIONS {
+            generations.push(book);
+        }
     }
 
-    fn rotate(books: &mut HashMap<String, LiveBook>, now: Duration) {
-        books.retain(|_, active| {
-            if active.standby.as_ref().is_some_and(|b| b.expired(now)) {
-                active.standby = None;
-            }
-            if active.expired(now) || active.unused.is_empty() {
-                if let Some(next) = active.standby.take() {
-                    *active = *next;
-                }
-            }
-            !active.expired(now)
+    // Oldest usable generation wins. Exhausted generations cost at most one
+    // entry per live spend, and expire even if the caller keeps the handle.
+    fn prune(books: &mut HashMap<String, Vec<LiveBook>>, now: Duration) {
+        books.retain(|_, generations| {
+            generations.retain_mut(|book| {
+                book.outstanding
+                    .retain(|_, (_, lease)| lease.strong_count() != 0);
+                !book.expired(now) && (!book.unused.is_empty() || !book.outstanding.is_empty())
+            });
+            !generations.is_empty()
         });
     }
 
@@ -229,9 +245,11 @@ impl SessionPool {
     pub(crate) fn needs_refill(&self) -> bool {
         let mut books = self.books.lock().unwrap_or_else(|p| p.into_inner());
         let now = self.clock.now();
-        Self::rotate(&mut books, now);
-        books.values().all(|b| {
-            b.standby.is_none()
+        Self::prune(&mut books, now);
+        books.values().all(|generations| {
+            let mut usable = generations.iter().filter(|b| !b.unused.is_empty());
+            let Some(b) = usable.next() else { return true };
+            usable.next().is_none()
                 && (b.tickets_left() <= 2 || b.expired(now.saturating_add(Duration::from_secs(10))))
         })
     }
@@ -255,15 +273,15 @@ impl SessionPool {
     ) -> Option<Ticket> {
         let mut books = self.books.lock().unwrap_or_else(|p| p.into_inner());
         let now = self.clock.now();
-        Self::rotate(&mut books, now);
+        Self::prune(&mut books, now);
         for onion in onions {
             let key = st::normalize_onion(onion);
-            let Some(book) = books.get_mut(&key) else {
+            let Some(book) = books
+                .get_mut(&key)
+                .and_then(|g| g.iter_mut().find(|b| !b.unused.is_empty()))
+            else {
                 continue;
             };
-            if book.unused.is_empty() {
-                continue;
-            }
 
             let mut n = [0u8; 16];
             if fill(&mut n).is_err() {
@@ -275,10 +293,14 @@ impl SessionPool {
                 continue;
             }
             let index = book.unused.remove(0);
+            book.started = true;
             book.last_use = now;
             let request_nonce = hex::encode(n);
-            book.outstanding.insert(index, request_nonce.clone());
+            let lease = Arc::new(());
+            book.outstanding
+                .insert(index, (request_nonce.clone(), Arc::downgrade(&lease)));
             return Some(Ticket {
+                lease,
                 onion: key,
                 ticket_book_digest: book.ticket_book_digest.clone(),
                 index,
@@ -294,12 +316,21 @@ impl SessionPool {
     /// the ticket may be tried again.
     pub fn refund(&self, ticket: &Ticket) {
         let mut books = self.books.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(book) = books.get_mut(&ticket.onion) {
+        if let Some(book) = books
+            .get_mut(&ticket.onion)
+            .and_then(|g| g.iter_mut().find(|b| b.isolation == ticket.isolation))
+        {
             // A delayed callback for an earlier spend must not release its retry.
             if !book.expired(self.clock.now())
                 && book.ticket_book_digest == ticket.ticket_book_digest
                 && book.isolation == ticket.isolation
-                && book.outstanding.get(&ticket.index) == Some(&ticket.request_nonce)
+                && book
+                    .outstanding
+                    .get(&ticket.index)
+                    .is_some_and(|(nonce, lease)| {
+                        nonce == &ticket.request_nonce
+                            && lease.ptr_eq(&Arc::downgrade(&ticket.lease))
+                    })
                 && book
                     .secrets
                     .get(ticket.index as usize)
@@ -313,19 +344,17 @@ impl SessionPool {
 
     // A late refusal must not evict the successor of the rejected book.
     #[cfg(feature = "live")]
-    pub(crate) fn forget_ticket_book(&self, ticket: &Ticket) {
+    pub(crate) fn forget_ticket_book(&self, ticket: &Ticket) -> bool {
         let mut books = self.books.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(active) = books.get_mut(&ticket.onion) {
-            if active.isolation == ticket.isolation
-                && active.ticket_book_digest == ticket.ticket_book_digest
-            {
-                if let Some(next) = active.standby.take() {
-                    *active = *next;
-                } else {
-                    books.remove(&ticket.onion);
-                }
-            }
-        }
+        let now = self.clock.now();
+        Self::prune(&mut books, now);
+        let Some(generations) = books.get_mut(&ticket.onion) else {
+            return false;
+        };
+        generations.retain(|b| {
+            b.isolation != ticket.isolation || b.ticket_book_digest != ticket.ticket_book_digest
+        });
+        generations.iter().any(|b| !b.unused.is_empty())
     }
 
     /// The node no longer knows the book (expired, idle, conflict): drop it.
@@ -338,12 +367,16 @@ impl SessionPool {
 
     /// Live books and their remaining tickets, for `status`.
     pub fn summary(&self) -> Vec<(String, usize)> {
-        let mut books = self.books.lock().unwrap_or_else(|p| p.into_inner());
+        let books = self.books.lock().unwrap_or_else(|p| p.into_inner());
         let now = self.clock.now();
-        Self::rotate(&mut books, now);
         let mut summary: Vec<_> = books
             .values()
-            .filter(|b| !b.expired(now))
+            .filter_map(|g| {
+                let mut live = g.iter().filter(|b| !b.expired(now));
+                live.clone()
+                    .find(|b| !b.unused.is_empty())
+                    .or_else(|| live.next())
+            })
             .map(|b| (b.onion.clone(), b.tickets_left()))
             .collect();
         summary.sort_unstable();
@@ -411,6 +444,71 @@ mod tests {
             st::RESEARCH_V1.idle_timeout_ms - 5000,
         ));
         assert_eq!(take().ticket_book_digest, digest);
+    }
+
+    #[test]
+    fn last_spend_can_refund_across_rotation() {
+        for late in [false, true] {
+            let pool = SessionPool::with_clock(Arc::new(ManualClock::default()));
+            let draw = || PendingBook::draw(ONION, &st::RESEARCH_V1).unwrap();
+            let take = || pool.take(&[ONION.into()]).unwrap();
+            pool.install(draw());
+            for _ in 0..5 {
+                take();
+            }
+            if !late {
+                pool.store(draw(), true);
+            }
+            let last = take();
+            if late {
+                pool.store(draw(), true);
+            }
+            assert_eq!(pool.summary()[0].1, 6);
+            assert!(!pool.needs_refill());
+            pool.refund(&last);
+            let retry = take();
+            assert_eq!(retry.isolation, last.isolation);
+            assert_eq!(retry.index, last.index);
+            drop(retry);
+            assert_eq!(pool.summary()[0].1, 6);
+            assert_ne!(take().isolation, last.isolation);
+            assert_eq!(pool.books.lock().unwrap()[ONION].len(), 1);
+        }
+    }
+
+    #[test]
+    fn stalled_generations_are_bounded_and_cancel_or_expire() {
+        let clock = Arc::new(ManualClock::default());
+        let pool = SessionPool::with_clock(clock.clone());
+        let mut held = Vec::new();
+        for _ in 0..MAX_GENERATIONS {
+            pool.install(PendingBook::draw(ONION, &st::RESEARCH_V1).unwrap());
+            for _ in 0..5 {
+                pool.take(&[ONION.into()]).unwrap();
+            }
+            held.push(pool.take(&[ONION.into()]).unwrap());
+        }
+        assert!(!pool.can_install(ONION));
+        held.pop();
+        assert!(pool.can_install(ONION));
+        clock.advance(Duration::from_secs(90));
+        pool.refund(&held[0]);
+        assert!(pool.take(&[ONION.into()]).is_none());
+        assert!(pool.books.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn near_idle_expiry_alone_triggers_refill() {
+        let clock = Arc::new(ManualClock::default());
+        let pool = SessionPool::with_clock(clock.clone());
+        pool.install(PendingBook::draw(ONION, &st::RESEARCH_V1).unwrap());
+        clock.advance(Duration::from_millis(
+            st::RESEARCH_V1.idle_timeout_ms - 11001,
+        ));
+        assert!(!pool.needs_refill());
+        clock.advance(Duration::from_millis(1));
+        assert!(pool.needs_refill());
+        assert_eq!(pool.summary()[0].1, 6);
     }
 
     #[test]

@@ -276,8 +276,8 @@ fn four_streams_spend_one_combined_allowance() {
 }
 
 #[test]
-fn simultaneous_duplicates_admit_once_and_fin_frees_capacity() {
-    let (listener, node, session) = setup("4096", "1000");
+fn simultaneous_duplicates_admit_once() {
+    let (listener, node, session) = setup("4096", "30000");
     let target = listener.local_addr().unwrap().to_string();
     let ticket = |i| ticket_envelope(&session, i, &target, "0123456789abcdef0123456789abcdef");
     let barrier = std::sync::Barrier::new(8);
@@ -317,30 +317,69 @@ fn simultaneous_duplicates_admit_once_and_fin_frees_capacity() {
         .shutdown(std::net::Shutdown::Write)
         .unwrap();
     assert_eq!(peer.read(&mut byte).unwrap(), 0);
-    let (ack, mut stream) = node.open(&ticket(1), b"");
-    assert_eq!(ack, "{\"ok\":true}\n");
-    let mut peer = accept(&listener);
-    peer.write_all(b"b").unwrap();
-    stream.read_exact(&mut byte).unwrap();
-    peer.shutdown(std::net::Shutdown::Write).unwrap();
-    assert_eq!(stream.read(&mut byte).unwrap(), 0);
+}
 
-    // A reset after payload and a silent destination before its first response
-    // must both release the stream without invalidating unrelated tickets.
-    let (ack, mut stream) = node.open(&ticket(2), b"x");
-    assert_eq!(ack, "{\"ok\":true}\n");
-    let mut peer = accept(&listener);
-    peer.read_exact(&mut byte).unwrap();
-    peer.set_nonblocking(true).unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .build()
-        .unwrap();
-    runtime.block_on(async move {
-        let peer = tokio::net::TcpStream::from_std(peer).unwrap();
-        peer.set_zero_linger().unwrap();
-    });
-    assert_eq!(stream.read(&mut byte).unwrap(), 0);
+#[test]
+fn fin_releases_a_full_book_slot() {
+    check_release(false);
+}
+
+#[test]
+fn reset_releases_a_full_book_slot() {
+    check_release(true);
+}
+
+fn check_release(reset: bool) {
+    let (listener, node, session) = setup("4096", "30000");
+    let target = listener.local_addr().unwrap().to_string();
+    let ticket = |i| ticket_envelope(&session, i, &target, "0123456789abcdef0123456789abcdef");
+    let started = std::time::Instant::now();
+    let mut held = Vec::new();
+    for i in 0..4 {
+        let (ack, stream) = node.open(&ticket(i), b"x");
+        assert_eq!(ack, "{\"ok\":true}\n");
+        let mut peer = accept(&listener);
+        peer.read_exact(&mut [0]).unwrap();
+        held.push((stream, peer));
+    }
+    let refusal: Value = serde_json::from_str(&node.ack(&ticket(4))).unwrap();
+    assert_eq!(refusal["err"], "session-streams");
+    let (mut stream, peer) = held.pop().unwrap();
+    if reset {
+        peer.set_nonblocking(true).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let peer = tokio::net::TcpStream::from_std(peer).unwrap();
+            peer.set_zero_linger().unwrap();
+        });
+    } else {
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+    }
+    assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+    // Socket EOF can precede the final pump join. Allow only that brief
+    // scheduling race, never a wait for the idle timeout.
+    let closed = std::time::Instant::now();
+    loop {
+        let ack: Value = serde_json::from_str(&node.ack(&ticket(4))).unwrap();
+        assert!(closed.elapsed() < Duration::from_millis(500), "{ack}");
+        if ack["ok"] == true {
+            break;
+        }
+        assert_eq!(ack["err"], "session-streams");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn silent_destination_times_out() {
+    let (listener, node, session) = setup("4096", "1000");
+    let target = listener.local_addr().unwrap().to_string();
+    let ticket = |i| ticket_envelope(&session, i, &target, "0123456789abcdef0123456789abcdef");
+    let mut byte = [0];
     let (ack, mut stream) = node.open(&ticket(3), b"y");
     assert_eq!(ack, "{\"ok\":true}\n");
     let mut peer = accept(&listener);
