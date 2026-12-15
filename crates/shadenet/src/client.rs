@@ -1995,7 +1995,7 @@ impl Client {
                 if standby {
                     self.sessions.preinstall(pending);
                 } else {
-                    self.sessions.install(pending);
+                    self.sessions.install_active(pending);
                 }
                 drop(connected.stream);
                 Ok(())

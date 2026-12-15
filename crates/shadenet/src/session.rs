@@ -163,6 +163,7 @@ impl Default for SessionPool {
 }
 
 // Bound retained secrets even if callers hold every spend until expiry.
+#[cfg(any(feature = "live", test))]
 pub(crate) const MAX_GENERATIONS: usize = 64;
 
 pub struct SessionPool {
@@ -192,17 +193,24 @@ impl SessionPool {
             .is_none_or(|g| g.len() < MAX_GENERATIONS)
     }
 
-    /// Install a book the node accepted (its ack carried a matching policy echo).
-    /// At the generation limit, preserve existing spends rather than evicting them.
+    /// Replace all books for this onion with the accepted book.
     pub fn install(&self, pending: PendingBook) {
+        let now = self.clock.now();
+        let book = Self::live_book(pending, now);
+        let mut books = self.books.lock().unwrap_or_else(|p| p.into_inner());
+        Self::prune(&mut books, now);
+        books.insert(book.onion.clone(), vec![book]);
+    }
+
+    #[cfg(any(feature = "live", test))]
+    pub(crate) fn install_active(&self, pending: PendingBook) {
         self.store(pending, false);
     }
 
-    fn store(&self, pending: PendingBook, standby: bool) {
-        let now = self.clock.now();
+    fn live_book(pending: PendingBook, now: Duration) -> LiveBook {
         let unused = (0..pending.secrets.len() as u16).collect();
-        let book = LiveBook {
-            onion: pending.onion.clone(),
+        LiveBook {
+            onion: pending.onion,
             class: pending.class,
             nonce: pending.nonce,
             commitments: pending.commitments,
@@ -214,10 +222,16 @@ impl SessionPool {
             opened_at: now,
             outstanding: HashMap::new(),
             last_use: now,
-        };
+        }
+    }
+
+    #[cfg(any(feature = "live", test))]
+    fn store(&self, pending: PendingBook, standby: bool) {
+        let now = self.clock.now();
+        let book = Self::live_book(pending, now);
         let mut books = self.books.lock().unwrap_or_else(|p| p.into_inner());
         Self::prune(&mut books, now);
-        let generations = books.entry(pending.onion).or_default();
+        let generations = books.entry(book.onion.clone()).or_default();
         if !standby {
             // Replace unused inventory, but keep pending refunds and refunds that
             // raced the proof. A never-spent standby has no outstanding spends.
@@ -477,12 +491,33 @@ mod tests {
     }
 
     #[test]
+    fn only_active_install_preserves_pending_refunds() {
+        for active in [false, true] {
+            let pool = SessionPool::with_clock(Arc::new(ManualClock::default()));
+            let draw = || PendingBook::draw(ONION, &st::RESEARCH_V1).unwrap();
+            let take = || pool.take(&[ONION.into()]).unwrap();
+            pool.install(draw());
+            for _ in 0..5 {
+                take();
+            }
+            let last = take();
+            if active {
+                pool.install_active(draw());
+            } else {
+                pool.install(draw());
+            }
+            pool.refund(&last);
+            assert_eq!(take().isolation == last.isolation, active);
+        }
+    }
+
+    #[test]
     fn stalled_generations_are_bounded_and_cancel_or_expire() {
         let clock = Arc::new(ManualClock::default());
         let pool = SessionPool::with_clock(clock.clone());
         let mut held = Vec::new();
         for _ in 0..MAX_GENERATIONS {
-            pool.install(PendingBook::draw(ONION, &st::RESEARCH_V1).unwrap());
+            pool.install_active(PendingBook::draw(ONION, &st::RESEARCH_V1).unwrap());
             for _ in 0..5 {
                 pool.take(&[ONION.into()]).unwrap();
             }
