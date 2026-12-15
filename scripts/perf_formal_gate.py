@@ -79,6 +79,47 @@ def dafny_code(source):
     return ''.join(parts) + source[pos:]
 
 
+def body_start(source, pos):
+    # Start inside the parameter list. Only a complete top-level operand can
+    # precede a body; braces in operand position are set displays instead.
+    clauses = {'requires', 'ensures', 'reads', 'modifies', 'decreases',
+               'returns', 'yields', 'witness'}
+    boundaries = {'lemma', 'function', 'predicate', 'method', 'class', 'trait',
+                  'module', 'datatype', 'type', 'newtype', 'const', 'iterator', 'constructor'}
+    pairs = {'(': ')', '[': ']', '{': '}'}
+    stack = [')']
+    in_clause = complete = False
+    tokens = re.compile(r"[\w'?]+|\|\||\S")
+    for mark in tokens.finditer(source, pos):
+        token = mark[0]
+        if token in boundaries or token == 'match':
+            return None
+        if token == '{' and not stack and complete:
+            return mark
+        if token == '|':  # cardinality bars, distinct from logical ||
+            if stack and stack[-1] == '|':
+                stack.pop()
+                complete = True
+            else:
+                stack.append('|')
+        elif token in pairs:
+            stack.append(pairs[token])
+        elif token in (')', ']', '}'):
+            if not stack or stack.pop() != token:
+                return None
+            complete = True
+        elif not stack:
+            if token in clauses:
+                in_clause = True
+                complete = False
+            elif token == '>':  # generic result type, not a comparison
+                complete = not in_clause
+            else:
+                complete = (token[0].isalnum() or token.startswith('_')) and token not in {
+                    'in', 'then', 'else', 'if', 'multiset', 'iset', 'old', 'fresh'}
+    return None
+
+
 def scan(source, name):
     source = dafny_code(source)
     # These proofs need neither attributes nor external declarations. Reject
@@ -86,20 +127,14 @@ def scan(source, name):
     forbidden = (r'@|\b(?:assume|expect|include|axiom|extern|verify\s+false)\b|\{\s*:'
                  r'|\brequires\s*\(*\s*false\b|\bdecreases\s*\*')
     require(not re.search(forbidden, source, re.I), 'forbidden proof construct')
-    # Restrict these arithmetic proofs to plain headers and standalone body
-    # openers. Never borrow a brace from a subsequent declaration.
     found = set()
-    boundary = re.compile(r'[{}]|\b(?:lemma|function|predicate|method|class|trait|module|'
-                          r'datatype|type|newtype|const|iterator|constructor)\b')
     for decl in re.finditer(r'\b(?:lemma|function|predicate|method)\b', source):
         kind = decl[0]
         header = re.compile(r'\s+([A-Za-z_]\w*)\s*\(').match(source, decl.end())
         require(header, f'unsupported {kind} declaration')
         symbol = header[1]
-        start = boundary.search(source, header.end())
-        require(start and start[0] == '{'
-                and (kind != 'lemma' or re.search(r'\n[ \t]*$', source[:start.start()])),
-                f'bodyless {kind} {symbol}')
+        start = body_start(source, header.end())
+        require(start, f'bodyless {kind} {symbol}')
         depth = 1
         for brace in re.finditer(r'[{}]', source[start.end():]):
             depth += 1 if brace[0] == '{' else -1
@@ -197,7 +232,14 @@ def axiom_regression(path, patch, scratch):
   var open := '"'; assume {:axiom} false; var close := '"';
 }""")
     missing = source + '\nghost function Missing(): int ensures false\n'
-    for text, reason in ((quoted, 'forbidden proof construct'),
+    scan(source + '\nlemma P() ensures {} != {1} { }', path.stem)
+    for text, reason in ((source + '\nghost function F(): int reads {}', 'bodyless function F'),
+                         (source + '\nghost function G(): int ensures {} == {1}', 'bodyless function G'),
+                         (source + '\nlemma L() ensures {} == {1}', 'bodyless lemma L'),
+                         (source + '\nmethod M() modifies {}', 'bodyless method M'),
+                         (source + '\nlemma D() decreases {}', 'bodyless lemma D'),
+                         (source + '\nlemma R(x:int) requires x in {1}', 'bodyless lemma R'),
+                         (quoted, 'forbidden proof construct'),
                          (missing, 'bodyless function Missing'),
                          (changed, 'forbidden proof construct'),
                          (attributed, 'forbidden proof construct'),

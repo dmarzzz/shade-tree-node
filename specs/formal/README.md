@@ -18,8 +18,8 @@ directory. A Quint mutant must typecheck and violate the specified invariant;
 a Dafny arithmetic or recovery mutant must fail a postcondition in the named
 lemma. The eighth control requires the scanner to reject a false, bodyless
 `SameSlot` both with `@Axiom` and without it. Both the scanner and `dafny audit` must
-independently reject an assumption between quote characters. Keep lemma body opening braces
-at the start of a line, after optional indentation. Unexpected
+independently reject an assumption between quote characters. The scanner distinguishes set displays
+in contracts and frames from declaration bodies. Unexpected
 failures, missing tools, timeouts and surviving mutants fail the gate.
 
 ## ITF handoff and scope
