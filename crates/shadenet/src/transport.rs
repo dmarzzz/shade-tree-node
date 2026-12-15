@@ -493,6 +493,7 @@ impl Prover for BlockingProver {
 pub struct Client {
     dialer: Arc<dyn Dialer>,
     prover: Arc<dyn Prover>,
+    dial_timeout: Duration,
     ack_timeout: Duration,
 }
 
@@ -509,6 +510,7 @@ impl Client {
         directories: Option<(std::path::PathBuf, std::path::PathBuf)>,
     ) -> Self {
         Self {
+            dial_timeout: tor_timeout,
             dialer: Arc::new(ArtiDialer::new(tor_timeout, directories)),
             prover: Arc::new(BlockingProver::new(max_parallel_proofs)),
             ack_timeout,
@@ -526,9 +528,31 @@ impl Client {
     ) -> Self {
         Self {
             dialer,
+            dial_timeout: Duration::from_secs(180),
             prover,
             ack_timeout,
         }
+    }
+    // One deadline covers bootstrap, service discovery and any retry for this candidate.
+    async fn dial(
+        &self,
+        dialer: &dyn Dialer,
+        gateway: &Gateway,
+        retry: bool,
+    ) -> Result<BoxStream, String> {
+        tokio::time::timeout(self.dial_timeout, async {
+            match dialer.dial(gateway).await {
+                Ok(stream) => Ok(stream),
+                Err(first) if retry && matches!(gateway, Gateway::Onion { .. }) => {
+                    tracing::debug!(gateway = %gateway.label(), error = %first, "dial failed; one more try");
+                    dialer
+                        .dial(gateway)
+                        .await
+                        .map_err(|second| format!("{first}; retry: {second}"))
+                }
+                Err(error) => Err(error),
+            }
+        }).await.map_err(|_|format!("dial timed out after {:?}",self.dial_timeout))?
     }
 
     /// Number of successful Arti bootstraps performed by this client. It is
@@ -542,7 +566,7 @@ impl Client {
     /// construction; onion calls share the exact Arti once-cell used by
     /// [`Client::connect`].
     pub async fn open(&self, gateway: &Gateway) -> Result<BoxStream, String> {
-        self.dialer.dial(gateway).await
+        self.dial(self.dialer.as_ref(), gateway, false).await
     }
 
     /// Prove once, then try candidates in order. Dial and I/O failures advance to the next
@@ -647,17 +671,7 @@ impl Client {
 
         for gateway in request.gateways {
             let started = Instant::now();
-            let dialed = match dialer.dial(&gateway).await {
-                Ok(stream) => Ok(stream),
-                Err(first) if matches!(gateway, Gateway::Onion { .. }) => {
-                    tracing::debug!(gateway = %gateway.label(), error = %first, "dial failed; one more try");
-                    dialer
-                        .dial(&gateway)
-                        .await
-                        .map_err(|second| format!("{first}; retry: {second}"))
-                }
-                Err(error) => Err(error),
-            };
+            let dialed = self.dial(dialer.as_ref(), &gateway, true).await;
             match dialed {
                 Ok(mut stream) => match tokio::time::timeout(
                     self.ack_timeout,
@@ -777,7 +791,7 @@ impl Client {
         };
         let mut attempts = Vec::with_capacity(1);
         let started = Instant::now();
-        match dialer.dial(gateway).await {
+        match self.dial(dialer.as_ref(), gateway, false).await {
             Ok(mut stream) => match tokio::time::timeout(
                 self.ack_timeout,
                 exchange_ack(&mut stream, wire.as_bytes()),
@@ -1096,6 +1110,10 @@ mod tests {
             Box::pin(async move {
                 let name = gateway.label();
                 self.dials.lock().unwrap().push(name.clone());
+                if name.starts_with("stall") {
+                    let _guard = Arc::clone(&self.dials);
+                    std::future::pending::<()>().await;
+                }
                 if name.starts_with("down") {
                     return Err(format!("connect onion {name}: no circuit"));
                 }
@@ -1263,6 +1281,29 @@ mod tests {
             .expect("a session init at a refusing node fails");
         assert!(matches!(error, Error::GatewayRefused { .. }));
         assert_eq!(dials.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_candidate_is_dropped_before_failover() {
+        let (client, dials) = scripted();
+        let baseline = Arc::strong_count(&dials);
+        let connected = client
+            .connect(ConnectRequest {
+                gateways: vec![onion("stall"), onion("accept")],
+                proof: proof_request("x.example:443"),
+                slots: SlotPolicy::UnsafeForSlashingTest { message_id: 0 },
+                artifact: "rln-test".into(),
+                session: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(connected.gateway.label(), "accept.onion:80");
+        assert!(connected.attempts[0]
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("timed out"));
+        assert_eq!(Arc::strong_count(&dials), baseline);
     }
 
     #[tokio::test(flavor = "multi_thread")]

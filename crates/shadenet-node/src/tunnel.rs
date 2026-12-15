@@ -378,7 +378,9 @@ pub(crate) async fn relay(
         () = idle => Close::IdleTimeout,
         () = cancelled => Close::Session,
     };
-    pumps.abort_all();
+    // The caller may immediately re-admit or sweep this slot. Wait for both
+    // pumps to drop their hold clones before reporting the close.
+    pumps.shutdown().await;
     drop(hold);
     close
 }
@@ -590,6 +592,82 @@ mod tests {
         );
         // The largest value a variable can carry does not overflow the draw.
         let _ = draw_response_jitter(Some(Duration::from_millis(u64::MAX)), None);
+    }
+
+    async fn pair() -> (TcpStream, TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (accepted, connected) = tokio::join!(
+            listener.accept(),
+            TcpStream::connect(listener.local_addr().unwrap())
+        );
+        (accepted.unwrap().0, connected.unwrap())
+    }
+
+    #[tokio::test]
+    async fn idle_delayed_reply_and_reset_release_every_hold_before_return() {
+        let budget = Arc::new(Budget::new(1024, 0));
+        let traffic = Arc::new(Traffic::new(
+            Arc::new(shadenet_service::metrics::Registry::new(
+                "node",
+                "0",
+                "0",
+                crate::metrics::DEFINITIONS,
+            )),
+            None,
+        ));
+        for fault in ["idle", "delayed", "reset"] {
+            let (client, mut agent) = pair().await;
+            let (upstream, mut peer) = pair().await;
+            let hold = budget.acquire(fault.into()).unwrap();
+            assert_eq!(budget.entries.lock().unwrap().len(), 1);
+            let reset = fault == "reset";
+            let idle = if reset {
+                None
+            } else {
+                Some(Duration::from_millis(50))
+            };
+            let task = tokio::spawn(relay(
+                client,
+                upstream,
+                vec![],
+                hold,
+                idle,
+                None,
+                None,
+                None,
+                traffic.clone(),
+                Duration::from_secs(10),
+            ));
+            if reset {
+                agent.write_all(b"a").await.unwrap();
+                let mut byte = [0];
+                tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut byte))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                peer.set_zero_linger().unwrap();
+                drop(peer);
+            } else if fault == "delayed" {
+                peer.write_all(b"b").await.unwrap();
+            }
+            let close = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                close,
+                if reset {
+                    Close::UpstreamError
+                } else {
+                    Close::IdleTimeout
+                }
+            );
+            let entries = budget.entries.lock().unwrap();
+            assert_eq!(entries[fault].active, 0);
+            if fault == "delayed" {
+                assert_eq!(entries[fault].left.load(Ordering::Relaxed), 1023);
+            }
+        }
     }
 
     #[tokio::test]

@@ -1870,7 +1870,7 @@ impl Client {
                 tracing::debug!(%reason, ticket = ticket.index, "ticket refused");
                 if crate::session::refusal_drops_book(&reason) {
                     // The node no longer holds the book: a fresh proof opens a new one.
-                    self.sessions.forget(&ticket.onion);
+                    self.sessions.forget_ticket_book(&ticket);
                     return Ok(None);
                 }
                 if crate::session::refusal_refunds_ticket(&reason) {
@@ -1906,7 +1906,7 @@ impl Client {
         class: &'static shadenet_proto::session::ClassPolicy,
         request: transport::ConnectRequest,
     ) -> Result<Tunnel, Error> {
-        self.session_open(&gateway, class, request).await?;
+        self.session_open(&gateway, class, request, false).await?;
         match self
             .session_spend(target, std::slice::from_ref(&gateway))
             .await?
@@ -1928,6 +1928,7 @@ impl Client {
         gateway: &Gateway,
         class: &'static shadenet_proto::session::ClassPolicy,
         mut request: transport::ConnectRequest,
+        standby: bool,
     ) -> Result<(), Error> {
         let onion = Self::onion_of(gateway)
             .ok_or_else(|| Error::Internal("session node without an onion".into()))?;
@@ -1970,7 +1971,11 @@ impl Client {
                     });
                 }
                 tracing::info!(gateway = %gateway.label(), class = class.class, tickets = class.tickets, "session book opened");
-                self.sessions.install(pending);
+                if standby {
+                    self.sessions.preinstall(pending);
+                } else {
+                    self.sessions.install(pending);
+                }
                 drop(connected.stream);
                 Ok(())
             }
@@ -1995,11 +2000,10 @@ impl Client {
     /// first request's latency, 8 s or more through a nearby node). It proves once for an
     /// initialization that carries no target, installs the book and spends no ticket, so the
     /// next request starts at a ticket. Returns the node it opened at, or `None` when it did
-    /// nothing: session tickets are off, a live book still has tickets, fewer than two proofs
+    /// nothing: session tickets are off, a book has ample headroom or a standby, fewer than two proofs
     /// are left this epoch (one stays for a request), or no candidate offers sessions.
     pub async fn preopen_book(&self) -> Result<Option<String>, Error> {
-        let has_live_book = |c: &Self| c.sessions.summary().iter().any(|(_, left)| *left > 0);
-        if !self.config.session_tickets || has_live_book(self) {
+        if !self.config.session_tickets || !self.sessions.needs_refill() {
             return Ok(None);
         }
         if self.budget_snapshot().slots_left < 2 {
@@ -2017,8 +2021,11 @@ impl Client {
             return Ok(None);
         };
         // One book per node at a time (ADR 0013): a request that got here first wins.
-        let gate = self.session_init_gate.lock().await;
-        if has_live_book(self) {
+        // The same RAII permit serializes foreground opens and is released on cancellation.
+        let Ok(gate) = self.session_init_gate.try_lock() else {
+            return Ok(None);
+        };
+        if !self.sessions.needs_refill() || self.budget_snapshot().slots_left < 2 {
             return Ok(None);
         }
         let limit = self.tier();
@@ -2065,7 +2072,7 @@ impl Client {
             session: None,
         };
         let label = gateway.label();
-        let outcome = self.session_open(&gateway, class, request).await;
+        let outcome = self.session_open(&gateway, class, request, true).await;
         drop(gate);
         match outcome {
             Ok(()) => {
@@ -2270,15 +2277,16 @@ impl Client {
         let Ok((gateways, _, _)) = self.candidates(443).await else {
             return;
         };
-        let mut attempts = Vec::new();
-        for gateway in gateways
-            .iter()
+        use futures::StreamExt;
+        let nodes = gateways
+            .into_iter()
             .filter(|g| Self::onion_of(g).is_some())
-            .take(count)
-        {
+            .take(count);
+        let mut dials = futures::stream::iter(nodes)
+        .map(|gateway| async move {
             let started = Instant::now();
             let outcome =
-                tokio::time::timeout(self.config.tor_timeout, self.transport.open(gateway)).await;
+                tokio::time::timeout(self.config.tor_timeout, self.transport.open(&gateway)).await;
             let (ok, error) = match outcome {
                 Ok(Ok(stream)) => {
                     drop(stream);
@@ -2289,14 +2297,17 @@ impl Client {
             };
             let latency = started.elapsed().as_secs_f64() * 1000.0;
             tracing::debug!(gateway = %gateway.label(), ok, latency_ms = latency as u64, "warm-up dial");
-            attempts.push(transport::Attempt {
-                gateway: gateway.clone(),
+            transport::Attempt {
+                gateway,
                 dial_succeeded: ok,
                 error,
                 latency_ms: ok.then_some(latency),
-            });
+            }
+        })
+        .buffer_unordered(8);
+        while let Some(attempt) = dials.next().await {
+            self.report_health(&[attempt]);
         }
-        self.report_health(&attempts);
     }
 
     async fn map_transport_error(&self, error: transport::Error) -> Error {
@@ -3518,6 +3529,45 @@ mod tests {
         // A live book with tickets left: nothing to pre-open.
         assert_eq!(rig.client.preopen_book().await.unwrap(), None);
         assert_eq!(rig.proofs().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_a_refill_releases_the_initialization_gate() {
+        let (_now, clock) = hand_clock();
+        let rig = Rig::with_limit("cancel-refill", None, Duration::from_secs(10), clock, 8);
+        let client = rig.client.clone();
+        let opening = tokio::spawn(async move { client.preopen_book().await });
+        until(|| !rig.proofs().is_empty()).await;
+        assert!(rig.client.session_init_gate.try_lock().is_err());
+        opening.abort();
+        assert!(opening.await.unwrap_err().is_cancelled());
+        assert!(rig.client.session_init_gate.try_lock().is_ok());
+        assert!(rig.client.sessions.needs_refill());
+    }
+
+    #[tokio::test]
+    async fn concurrent_refills_share_one_standby_and_failed_attempts_release_the_gate() {
+        let (_now, clock) = hand_clock();
+        let rig = Rig::with_limit("standby", None, Duration::ZERO, clock, 8);
+        let client = &rig.client;
+        for _ in 0..4 {
+            client.connect(TARGET).await.unwrap();
+        }
+        assert!(client.sessions.needs_refill());
+        let gate = client.session_init_gate.lock().await;
+        assert!(client.preopen_book().await.unwrap().is_none());
+        drop(gate);
+        rig.refuse.store(1, Ordering::SeqCst);
+        assert!(client.preopen_book().await.is_err());
+        assert!(client.sessions.needs_refill());
+        let (a, b) = tokio::join!(client.preopen_book(), client.preopen_book());
+        assert_ne!(a.unwrap().is_some(), b.unwrap().is_some());
+        assert_eq!(client.session_books()[0].1, 2);
+        for _ in 0..3 {
+            client.connect(TARGET).await.unwrap();
+        }
+        assert_eq!(client.session_books()[0].1, 5);
+        assert_eq!(rig.proofs().len(), 3);
     }
 
     // ---- #380: one Tor circuit per book (ADR 0011) ----

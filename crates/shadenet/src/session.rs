@@ -1,4 +1,4 @@
-//! Client-side session-ticket books (ADR 0011). A [`SessionPool`] keeps at most one live
+//! Client-side session-ticket books (ADR 0011). A [`SessionPool`] keeps one active and at most one standby
 //! book per node onion; [`Client::connect`](crate::Client::connect) spends a ticket from a
 //! live book before it proves anything, and initializes a new book (one RLN slot) only when
 //! no usable ticket is left. Secrets are zeroized when a book is dropped.
@@ -46,6 +46,7 @@ pub struct LiveBook {
     opened_at: Duration,
     outstanding: HashMap<u16, String>,
     last_use: Duration,
+    standby: Option<Box<LiveBook>>,
 }
 
 impl LiveBook {
@@ -178,6 +179,10 @@ impl SessionPool {
 
     /// Install a book the node accepted (its ack carried a matching policy echo).
     pub fn install(&self, pending: PendingBook) {
+        self.store(pending, false);
+    }
+
+    fn store(&self, pending: PendingBook, standby: bool) {
         let now = self.clock.now();
         let unused = (0..pending.secrets.len() as u16).collect();
         let book = LiveBook {
@@ -192,11 +197,48 @@ impl SessionPool {
             opened_at: now,
             outstanding: HashMap::new(),
             last_use: now,
+            standby: None,
         };
-        self.books
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(pending.onion, book);
+        let mut books = self.books.lock().unwrap_or_else(|p| p.into_inner());
+        if standby {
+            if let Some(active) = books.get_mut(&pending.onion) {
+                if !active.expired(now) && !active.unused.is_empty() {
+                    active.standby = Some(Box::new(book));
+                    return;
+                }
+            }
+        }
+        books.insert(pending.onion, book);
+    }
+
+    fn rotate(books: &mut HashMap<String, LiveBook>, now: Duration) {
+        books.retain(|_, active| {
+            if active.standby.as_ref().is_some_and(|b| b.expired(now)) {
+                active.standby = None;
+            }
+            if active.expired(now) || active.unused.is_empty() {
+                if let Some(next) = active.standby.take() {
+                    *active = *next;
+                }
+            }
+            !active.expired(now)
+        });
+    }
+
+    #[cfg(any(feature = "live", test))]
+    pub(crate) fn needs_refill(&self) -> bool {
+        let mut books = self.books.lock().unwrap_or_else(|p| p.into_inner());
+        let now = self.clock.now();
+        Self::rotate(&mut books, now);
+        books.values().all(|b| {
+            b.standby.is_none()
+                && (b.tickets_left() <= 2 || b.expired(now.saturating_add(Duration::from_secs(10))))
+        })
+    }
+
+    #[cfg(feature = "live")]
+    pub(crate) fn preinstall(&self, pending: PendingBook) {
+        self.store(pending, true);
     }
 
     /// Take one unused ticket from a live, unexpired book at one of `onions` (in order).
@@ -213,7 +255,7 @@ impl SessionPool {
     ) -> Option<Ticket> {
         let mut books = self.books.lock().unwrap_or_else(|p| p.into_inner());
         let now = self.clock.now();
-        books.retain(|_, b| !b.expired(now));
+        Self::rotate(&mut books, now);
         for onion in onions {
             let key = st::normalize_onion(onion);
             let Some(book) = books.get_mut(&key) else {
@@ -269,6 +311,23 @@ impl SessionPool {
         }
     }
 
+    // A late refusal must not evict the successor of the rejected book.
+    #[cfg(feature = "live")]
+    pub(crate) fn forget_ticket_book(&self, ticket: &Ticket) {
+        let mut books = self.books.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(active) = books.get_mut(&ticket.onion) {
+            if active.isolation == ticket.isolation
+                && active.ticket_book_digest == ticket.ticket_book_digest
+            {
+                if let Some(next) = active.standby.take() {
+                    *active = *next;
+                } else {
+                    books.remove(&ticket.onion);
+                }
+            }
+        }
+    }
+
     /// The node no longer knows the book (expired, idle, conflict): drop it.
     pub fn forget(&self, onion: &str) {
         self.books
@@ -279,8 +338,9 @@ impl SessionPool {
 
     /// Live books and their remaining tickets, for `status`.
     pub fn summary(&self) -> Vec<(String, usize)> {
-        let books = self.books.lock().unwrap_or_else(|p| p.into_inner());
+        let mut books = self.books.lock().unwrap_or_else(|p| p.into_inner());
         let now = self.clock.now();
+        Self::rotate(&mut books, now);
         let mut summary: Vec<_> = books
             .values()
             .filter(|b| !b.expired(now))
@@ -316,6 +376,42 @@ mod tests {
     use super::*;
 
     const ONION: &str = "ucnkl5d2m5myal7zkx4nyljkcss4thjdx2l7qzasp74tqncvutypp3ad.onion";
+
+    #[test]
+    fn standby_preserves_remaining_tickets_and_rotates_on_idle_expiry() {
+        let clock = Arc::new(ManualClock::default());
+        let pool = SessionPool::with_clock(clock.clone());
+        let draw = |mut seed: u8| {
+            PendingBook::draw_with_rng(ONION, &st::RESEARCH_V1, |buf| {
+                seed += 1;
+                buf.fill(seed);
+                Ok(())
+            })
+            .unwrap()
+        };
+        let take = || {
+            pool.take_with_rng(&[ONION.into()], |buf| {
+                buf.fill(7);
+                Ok(())
+            })
+            .unwrap()
+        };
+        pool.install(draw(0));
+        for _ in 0..4 {
+            assert!(!pool.needs_refill());
+            take();
+        }
+        assert!(pool.needs_refill());
+        clock.advance(Duration::from_secs(5));
+        let next = draw(20);
+        let digest = next.ticket_book_digest.clone();
+        pool.store(next, true);
+        assert!(!pool.needs_refill());
+        clock.advance(Duration::from_millis(
+            st::RESEARCH_V1.idle_timeout_ms - 5000,
+        ));
+        assert_eq!(take().ticket_book_digest, digest);
+    }
 
     #[test]
     fn a_book_hands_out_each_ticket_once_and_refunds_only_definite_failures() {
