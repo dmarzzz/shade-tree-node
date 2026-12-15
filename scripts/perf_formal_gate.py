@@ -53,12 +53,19 @@ def invoke(*args, expected=0):
 
 def dafny_code(source):
     # Consume literals and comments in lexical order. Block comments nest.
-    token = re.compile(r'//[^\r\n]*|/\*|@"(?:[^"]|"")*"|"(?:\\.|[^"\\])*"|"')
+    token = re.compile(
+        r"(?P<identifier>[A-Za-z_?][\w'?]*)|//[^\r\n]*|/\*|"
+        r"'(?:(?:\\(?:u\{[0-9a-fA-F_]+\}|u[0-9a-fA-F]{4}|.))|[^'\\\r\n])'|'|"
+        r'@"(?:[^"]|"")*"|"(?:\\.|[^"\\])*"|"')
     parts = []
     pos = 0
     while match := token.search(source, pos):
-        parts.extend((source[pos:match.start()], ' '))
+        parts.append(source[pos:match.start()])
         pos = match.end()
+        if match.lastgroup == 'identifier':
+            parts.append(match[0])
+            continue
+        require(match[0] != "'", 'unterminated character')
         require(match[0] != '"', 'unterminated string')
         if match[0] == '/*':
             depth = 1
@@ -68,6 +75,7 @@ def dafny_code(source):
                     pos += mark.end()
                     break
             require(depth == 0, 'unterminated comment')
+        parts.append(re.sub(r'[^\r\n]', ' ', source[match.start():pos]))
     return ''.join(parts) + source[pos:]
 
 
@@ -83,27 +91,39 @@ def scan(source, name):
     found = set()
     boundary = re.compile(r'[{}]|\b(?:lemma|function|predicate|method|class|trait|module|'
                           r'datatype|type|newtype|const|iterator|constructor)\b')
-    for decl in re.finditer(r'\blemma\b', source):
+    for decl in re.finditer(r'\b(?:lemma|function|predicate|method)\b', source):
+        kind = decl[0]
         header = re.compile(r'\s+([A-Za-z_]\w*)\s*\(').match(source, decl.end())
-        require(header, 'unsupported lemma declaration')
-        lemma = header[1]
+        require(header, f'unsupported {kind} declaration')
+        symbol = header[1]
         start = boundary.search(source, header.end())
-        require(start and start[0] == '{' and re.search(r'\n[ \t]*$', source[:start.start()]),
-                f'bodyless lemma {lemma}')
+        require(start and start[0] == '{'
+                and (kind != 'lemma' or re.search(r'\n[ \t]*$', source[:start.start()])),
+                f'bodyless {kind} {symbol}')
         depth = 1
         for brace in re.finditer(r'[{}]', source[start.end():]):
             depth += 1 if brace[0] == '{' else -1
             if not depth:
                 break
-        require(not depth, f'unclosed lemma {lemma}')
-        found.add(lemma)
+        require(not depth, f'unclosed {kind} {symbol}')
+        if kind == 'lemma':
+            found.add(symbol)
     for lemma in PROOFS[name].split():
         require(lemma in found, f'missing lemma {lemma}')
+
+
+def audit(path):
+    # Dafny 4.11 exits successfully even when the auditor reports assumptions.
+    out = invoke('dafny', 'audit', path)
+    require(re.fullmatch(r'Dafny auditor completed with 0 findings\s+'
+                         r'Dafny program verifier did not attempt verification', out.strip()),
+            f'Dafny audit failed: {out[-1500:]}')
 
 
 def proof(path, target=None):
     source = (ROOT / path).read_text()
     scan(source, path.stem)
+    audit(path)
     out = invoke('dafny', 'verify', path, expected=4 if target else 0)
     require(not re.search(r'warning:|timed out|timeout|inconclusive|out of resource|internal error',
                           out, re.I), out[-1500:])
@@ -113,7 +133,7 @@ def proof(path, target=None):
         # A syntax error, unrelated assertion, timeout or unsupported feature is not a kill.
         match = re.search(r'\.dfy\((\d+),\d+\): Error: a postcondition could not be proved', out)
         require(match and stats[2] == '1', out[-1500:])
-        preceding = '\n'.join(source.splitlines()[:int(match[1])])
+        preceding = '\n'.join(dafny_code(source).splitlines()[:int(match[1])])
         require(re.findall(r'^lemma (\w+)', preceding, re.M)[-1] == target, out[-1500:])
         return {'exit': 4, 'failed_postcondition': target, 'line': int(match[1])}
     require(stats[2] == '0', out[-1500:])
@@ -163,7 +183,7 @@ def mutant(path, patch, scratch):
     return proof(changed, target)
 
 
-def axiom_regression(path, patch):
+def axiom_regression(path, patch, scratch):
     source = (ROOT / path).read_text()
     old, new = patch['from'], patch['to']
     require(source.count(old) == 1 and new == '== a0 + 1.0' and patch['attribute'] == '@Axiom'
@@ -172,7 +192,14 @@ def axiom_regression(path, patch):
     changed = bodyless.replace('lemma SameSlot(', '@Axiom\nlemma SameSlot(')
     # Check each defense independently, not just the combined mutation.
     attributed = source.replace('lemma SameSlot(', '@Verify(false)\nlemma SameSlot(')
-    for text, reason in ((changed, 'forbidden proof construct'),
+    quoted = source.replace(old, new + """
+{
+  var open := '"'; assume {:axiom} false; var close := '"';
+}""")
+    missing = source + '\nghost function Missing(): int ensures false\n'
+    for text, reason in ((quoted, 'forbidden proof construct'),
+                         (missing, 'bodyless function Missing'),
+                         (changed, 'forbidden proof construct'),
                          (attributed, 'forbidden proof construct'),
                          (bodyless, 'bodyless lemma SameSlot')):
         try:
@@ -181,7 +208,16 @@ def axiom_regression(path, patch):
             require(str(exc) == reason, f'unexpected scan failure: {exc}')
         else:
             raise ValueError(f'SameSlot mutant survived: {reason}')
-    return {'rejected': '@Axiom and bodyless SameSlot'}
+    probe = scratch / 'quoted.dfy'
+    probe.write_text(quoted)
+    try:
+        audit(probe)
+    except ValueError as exc:
+        require('Warning: SameSlot: Definition has `assume {:axiom}`' in str(exc)
+                and str(exc).startswith('Dafny audit failed:'), f'unexpected audit failure: {exc}')
+    else:
+        raise ValueError('audit missed the SameSlot assumption')
+    return {'rejected': 'attributes, bodyless declarations and quoted assumption'}
 
 
 def trace(path, seed, init, scratch, update):
@@ -257,7 +293,7 @@ def main():
         for name, path in paths.items():
             check('kill:' + name, mutant, path, changes.get(name, {}), scratch)
         check('kill:same_slot_axiom', axiom_regression, paths['rln_shamir'],
-              changes.get('same_slot_axiom', {}))
+              changes.get('same_slot_axiom', {}), scratch)
         extra = {'session_tickets': (1, 2), 'contracts_lifecycle': (3,)}
         for name in MODELS:
             for seed in (42, 1337) + extra.get(name, ()):

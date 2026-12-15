@@ -5,9 +5,10 @@ python3 -B scripts/perf_formal_gate.py
 ```
 
 Tested with Quint 0.33.1 (Rust simulator), Dafny 4.11.0 and Z3 4.12.6.
-The gate writes JSON to stdout and progress to stderr. Each `quint run` checks
+The gate writes JSON to stdout and progress to stderr. Each baseline simulation checks
 the conjunction of the named invariants for **2,000 sampled traces of 40 steps**
-(seed 42, one thread), not exhaustive model checking. Each listed witness must
+(simulation seed 42, one thread), not exhaustive model checking. Fixture generation
+uses seeds 1, 2, 3, 42 and 1337. Each listed witness must
 occur at least once. The Dafny lemmas are universal over their stated domains.
 Neither result verifies compiled Rust, Solidity, circuits, filesystem behavior
 or network-wide enforcement. Native replay is a separate refinement check.
@@ -16,7 +17,8 @@ or network-wide enforcement. Native replay is a separate refinement check.
 directory. A Quint mutant must typecheck and violate the specified invariant;
 a Dafny arithmetic or recovery mutant must fail a postcondition in the named
 lemma. The eighth control requires the scanner to reject a false, bodyless
-`SameSlot` both with `@Axiom` and without it. Keep lemma body opening braces
+`SameSlot` both with `@Axiom` and without it. Both the scanner and `dafny audit` must
+independently reject an assumption between quote characters. Keep lemma body opening braces
 at the start of a line, after optional indentation. Unexpected
 failures, missing tools, timeouts and surviving mutants fail the gate.
 
