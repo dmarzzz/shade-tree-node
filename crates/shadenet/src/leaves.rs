@@ -7,8 +7,8 @@ use num_bigint::BigUint;
 use serde_json::{json, Value};
 use shadenet_rln::replay::range_error;
 pub use shadenet_rln::replay::{
-    is_incomplete, reconstruct, DiscoveredMembers, MembersDocument, ACTIVE_COUNT_SELECTOR,
-    ALL_TOPICS, NEXT_INDEX_SELECTOR,
+    apply_logs_incremental, is_incomplete, reconstruct, DiscoveredMembers, MembersCheckpoint,
+    MembersDocument, ACTIVE_COUNT_SELECTOR, ALL_TOPICS, NEXT_INDEX_SELECTOR,
 };
 
 const MIN_CHUNK: u64 = 64;
@@ -150,6 +150,94 @@ pub fn fetch_members_on_chain(
     rln_identifier: u64,
     expected_chain_id: Option<u64>,
 ) -> Result<DiscoveredMembers, String> {
+    sync(
+        rpc_url,
+        contract,
+        from_block,
+        block_tag,
+        rln_identifier,
+        expected_chain_id,
+        Cache::Disabled,
+    )
+    .map(|cp| cp.to_discovered())
+}
+
+use std::{fs, io::Write, path::Path};
+
+fn valid_hash(s: &str) -> bool {
+    s.len() == 66 && s.starts_with("0x") && s[2..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+fn hash(block: &Value) -> Result<String, String> {
+    block["hash"]
+        .as_str()
+        .filter(|s| valid_hash(s))
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| "missing or invalid block hash".into())
+}
+
+pub fn load_checkpoint(path: &Path) -> Option<MembersCheckpoint> {
+    let cp: MembersCheckpoint = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    cp.validate().ok()?;
+    valid_hash(&cp.block_hash).then_some(cp)
+}
+pub fn save_checkpoint(path: &Path, cp: &MembersCheckpoint) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ID: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = (|| {
+        file.write_all(&serde_json::to_vec(cp)?)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+pub fn fetch_members_incremental(
+    rpc_url: &str,
+    contract: &str,
+    from_block: u64,
+    block_tag: &str,
+    rln_identifier: u64,
+    expected_chain_id: Option<u64>,
+    path: &Path,
+) -> Result<MembersCheckpoint, String> {
+    let base = load_checkpoint(path);
+    let cp = sync(
+        rpc_url,
+        contract,
+        from_block,
+        block_tag,
+        rln_identifier,
+        expected_chain_id,
+        Cache::Verified(base.as_ref()),
+    )?;
+    if cp.last_block >= from_block {
+        save_checkpoint(path, &cp).map_err(|e| e.to_string())?;
+    }
+    Ok(cp)
+}
+
+pub(crate) enum Cache<'a> {
+    Disabled,
+    Verified(Option<&'a MembersCheckpoint>),
+}
+pub(crate) fn sync(
+    rpc_url: &str,
+    contract: &str,
+    from_block: u64,
+    block_tag: &str,
+    rln_identifier: u64,
+    expected_chain_id: Option<u64>,
+    cache: Cache<'_>,
+) -> Result<MembersCheckpoint, String> {
     let address = contract.to_ascii_lowercase();
     if address.len() != 42 || !address.starts_with("0x") || hex::decode(&address[2..]).is_err() {
         return Err(format!("not an Ethereum address: {contract}"));
@@ -165,15 +253,69 @@ pub fn fetch_members_on_chain(
         .ok_or_else(|| format!("eth_getBlockByNumber({block_tag}) returned no block"))?;
     let to = u64::from_str_radix(to_hex.trim_start_matches("0x"), 16)
         .map_err(|_| format!("bad block number: {to_hex}"))?;
+    let (target, base) = match cache {
+        Cache::Disabled => (String::new(), None),
+        Cache::Verified(cp) => (hash(&block)?, cp),
+    };
+    let checkpoint = |set: DiscoveredMembers| MembersCheckpoint {
+        version: 1,
+        chain_id: expected_chain_id,
+        contract: address.clone(),
+        rln_identifier,
+        from_block,
+        last_block: to,
+        block_hash: target.clone(),
+        members: set.document.members,
+        live_count: set.live_count,
+        root: set.root,
+    };
     if from_block > to {
-        return reconstruct(&[], rln_identifier);
+        return reconstruct(&[], rln_identifier).map(checkpoint);
     }
-
     let counters = contract_counters(&mut rpc, &address, to_hex)?;
+    let mut prefix = None;
+    if let Some(cp) = base.filter(|c| {
+        c.chain_id == expected_chain_id
+            && c.contract == address
+            && c.from_block == from_block
+            && c.rln_identifier == rln_identifier
+            && c.last_block >= from_block
+    }) {
+        let counts = Some((cp.next_index(), cp.active_count()));
+        if to == cp.last_block
+            && target == cp.block_hash
+            && (counters.is_none() || counters == counts)
+        {
+            return Ok(cp.clone());
+        }
+        if to > cp.last_block {
+            let height = format!("0x{:x}", cp.last_block);
+            let anchor = rpc.call("eth_getBlockByNumber", json!([height, false]))?;
+            if anchor["number"] == height && hash(&anchor).ok().as_ref() == Some(&cp.block_hash) {
+                // Every admission increments both counters. Only an exit or active slash
+                // decreases activeCount; withdrawal and a second removal leave the tree alone.
+                if counters == counts {
+                    return Ok(MembersCheckpoint {
+                        last_block: to,
+                        block_hash: target,
+                        ..cp.clone()
+                    });
+                }
+                prefix = Some(cp);
+            }
+        }
+    }
+    let start = prefix.map_or(from_block, |cp| cp.last_block + 1);
     let mut chunk = 10_000u64;
     loop {
-        let logs = scan_logs(&mut rpc, &address, from_block, to, &mut chunk)?;
-        let outcome = reconstruct(&logs, rln_identifier).and_then(|set| match counters {
+        let logs = scan_logs(&mut rpc, &address, start, to, &mut chunk)?;
+        let replayed = match prefix {
+            Some(cp) => {
+                apply_logs_incremental(cp, &logs, to, target.clone()).map(|cp| cp.to_discovered())
+            }
+            None => reconstruct(&logs, rln_identifier),
+        };
+        let outcome = replayed.and_then(|set| match counters {
             Some((next_index, active))
                 if set.document.members.len() as u64 != next_index || set.live_count as u64 != active =>
             {
@@ -186,7 +328,15 @@ pub fn fetch_members_on_chain(
             _ => Ok(set),
         });
         match outcome {
-            Ok(set) => return Ok(set),
+            Ok(set) => {
+                if !target.is_empty() {
+                    let tip = rpc.call("eth_getBlockByNumber", json!([to_hex, false]))?;
+                    if tip["number"] != to_hex || hash(&tip)? != target {
+                        return Err("chain changed during member scan".into());
+                    }
+                }
+                return Ok(checkpoint(set));
+            }
             // A public RPC pool can answer a wide eth_getLogs with a silently empty page: smaller
             // pages reach a backend that has the history. Give up only at the floor.
             Err(error) if is_incomplete(&error) && chunk > MIN_CHUNK => {
@@ -220,7 +370,10 @@ fn scan_logs(
         match rpc.call("eth_getLogs", json!([filter])) {
             Ok(Value::Array(mut page)) => {
                 logs.append(&mut page);
-                cursor = end.saturating_add(1);
+                if end == to {
+                    break;
+                }
+                cursor = end + 1;
             }
             Ok(_) => return Err("eth_getLogs returned a non-array result".into()),
             Err(e) if range_error(&e) && *chunk > 8 => {
@@ -300,7 +453,7 @@ pub(crate) mod tests {
     pub(crate) fn empty_set_on(chain: Value) -> (String, Arc<Mutex<Vec<String>>>) {
         fake_rpc(move |method, _| match method {
             "eth_chainId" => chain.clone(),
-            "eth_getBlockByNumber" => json!({"number": "0x64"}),
+            "eth_getBlockByNumber" => json!({"number": "0x64","hash":format!("0x{:064x}",100)}),
             "eth_call" => json!(format!("0x{:064x}", 0)),
             "eth_getLogs" => json!([]),
             _ => Value::Null,

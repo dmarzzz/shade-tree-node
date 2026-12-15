@@ -358,6 +358,7 @@ pub struct Client {
     /// Highest `issued` accepted per canopy source (keyed by its signer set).
     canopy_floors: StdMutex<std::collections::HashMap<String, u64>>,
     members: Mutex<BTreeMap<MemberKey, MemberSnapshot>>,
+    checkpoints: Mutex<BTreeMap<MemberKey, Arc<leaves::MembersCheckpoint>>>,
     health: StdMutex<(HealthCache, HashSet<String>)>,
     rotation: StdMutex<SmoothWeightedState>,
     artifact: OnceCell<String>,
@@ -484,6 +485,7 @@ impl Client {
             canopy: Mutex::new(None),
             canopy_floors: StdMutex::new(std::collections::HashMap::new()),
             members: Mutex::new(BTreeMap::new()),
+            checkpoints: Mutex::new(BTreeMap::new()),
             health: StdMutex::new((cache, HashSet::new())),
             rotation: StdMutex::new(SmoothWeightedState::default()),
             artifact: OnceCell::new(),
@@ -987,6 +989,7 @@ impl Client {
     async fn fetch_members(&self, key: &MemberKey) -> Result<Arc<DiscoveredMembers>, Error> {
         self.counters.member_fetches.fetch_add(1, Ordering::Relaxed);
         let rln_identifier = self.config.rln_identifier.parse::<u64>().unwrap_or(1);
+        let base = self.checkpoints.lock().await.get(key).cloned();
         let request = key.clone();
         let result = tokio::task::spawn_blocking(move || {
             // ADR 0012: try every RPC endpoint in the record's order; the first complete member set
@@ -994,13 +997,14 @@ impl Client {
             // So is an endpoint on another chain than the record's, before a log is read from it.
             let mut failures = Vec::new();
             for rpc_url in &request.rpc_urls {
-                match leaves::fetch_members_on_chain(
+                match leaves::sync(
                     rpc_url,
                     &request.contract,
                     request.from_block,
                     &request.block_tag,
                     rln_identifier,
                     request.chain_id,
+                    leaves::Cache::Verified(base.as_deref()),
                 ) {
                     Ok(set) => return Ok(set),
                     Err(error) => {
@@ -1016,7 +1020,12 @@ impl Client {
         .await
         .map_err(|e| Error::Internal(e.to_string()))?;
         match result {
-            Ok(set) => {
+            Ok(cp) => {
+                let set = cp.to_discovered();
+                self.checkpoints
+                    .lock()
+                    .await
+                    .insert(key.clone(), Arc::new(cp));
                 tracing::debug!(
                     contract = %key.contract,
                     tag = %key.block_tag,
