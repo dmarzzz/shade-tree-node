@@ -30,6 +30,33 @@ def check(ok, detail):
         raise AssertionError(detail)
 
 
+def parse_wal_puts(data: bytes) -> list[str]:
+    puts = []
+    offset = 0
+    index = 1
+    while offset < len(data):
+        check(data[offset] == 0x1e, f'missing WAL separator at {offset}')
+        end = data.find(b'\n', offset + 1)
+        check(end != -1, 'unterminated WAL frame')
+        frame = data[offset + 1:end]
+        check(b'\r' not in frame and b'\x1e' not in frame and b' ' in frame, 'invalid WAL framing')
+        body, tag = frame.rsplit(b' ', 1)
+        check(hashlib.sha3_256(body).hexdigest().encode() == tag, 'invalid WAL checksum')
+        seq, change = json.loads(body)
+        check(type(seq) is int and seq == index, 'invalid WAL sequence')
+        if 'Put' in change:
+            puts.append(change['Put'][0])
+        offset = end + 1
+        index += 1
+    return puts
+
+
+def verify_puts(data, expected):
+    puts = parse_wal_puts(data)
+    check(len(puts) == len(set(puts)) == expected, f'expected {expected} distinct durable proofs')
+    return puts
+
+
 def build(target):
     packages = re.findall(r'\[profile.release.package.([\w-]+)\]', (ROOT / 'Cargo.toml').read_text())
     flags = [arg for p in packages for arg in ('--config', f'profile.dev.package.{p}.opt-level=3')]
@@ -103,6 +130,7 @@ def suite(stack, work, binaries, results):
     env = {'HOME': str(work), 'SHADE_TREE_BANNER': 'never', 'SHADE_TREE_SLOT_STATE_DIR': str(work / 'slots')}
     wal = work / 'spent.wal'
     epoch = str(int(time.time()) // 120)
+    results['Fixture epoch'] = epoch
     common = ['--identity', 'id', '--members', 'members', '--epoch', epoch, '--limit', '16']
     children = []
 
@@ -187,7 +215,7 @@ def suite(stack, work, binaries, results):
         check(all(row['gateway'].startswith(onion + ':') for row in rows), rows)
         return [row['isolation_token'] for row in rows]
 
-    gateway, node_log = node('sessions', gw, True)
+    gateway, _ = node('sessions', gw, True)
     proxy, log = sdk('books', '--preopen')
     port = addr(log, EXAMPLE + ' listening on')
     start_time = CLOCK()
@@ -198,14 +226,24 @@ def suite(stack, work, binaries, results):
     counters(4, 5)
 
     def standby(count):
-        wait(lambda: node_log.read_text().count('session opened') >= count, 'standby')
+        def installed():
+            rows = [json.loads(line)['standby_installed'] for line in log.read_bytes().split(b'\n')[:-1]
+                    if line.startswith(b'{"standby_installed":')]
+            return len(rows) >= count and [left for _, left in rows[count - 1]] == [2]
 
-    standby(2)
+        wait(installed, f'standby {count}')
+
+    standby(1)
     hot.extend(burst(2))
+    # Let the observer see the new book before another burst returns it to two.
+    mark = log.stat().st_size
     rollover = tunnel(6)
+    wait(lambda: any([left for _, left in json.loads(line)['session_books']] == [5]
+                     for line in log.read_bytes()[mark:].split(b'\n')[:-1]
+                     if line.startswith(b'{"session_books":')), 'first rollover')
     concurrent = burst(3)
     hot.extend([rollover, *concurrent])
-    standby(3)
+    standby(2)
     hot.extend(burst(2))
     hot.append(tunnel(12))
     counters(13, 7)
@@ -219,6 +257,7 @@ def suite(stack, work, binaries, results):
     results['Standby rollover'] = {'ms': round(rollover, 3)}
     retire(gateway)
     previous = wal.read_bytes()
+    # Rebind the same port so the running SDK can reuse its dial target.
     gateway, _ = node('restart', gw, True)
     recovery = tunnel(13)
     tunnel(14)
@@ -239,16 +278,16 @@ def suite(stack, work, binaries, results):
     retire(proxy)
     retire(gateway)
     journal = wal.read_bytes()
-    check(journal.startswith(previous) and previous.count(b'"Put"') == 7, 'WAL prefix lost')
-    nullifiers = set()
-    for index, frame in enumerate(journal.split(b'\x1e')[1:], 1):
-        body, tag = frame.rstrip().rsplit(b' ', 1)
-        seq, change = json.loads(body)
-        check(seq == index and hashlib.sha3_256(body).hexdigest().encode() == tag, 'invalid WAL frame')
-        if 'Put' in change:
-            nullifiers.add(change['Put'][0])
-    check(len(nullifiers) == 9, 'expected nine durable proofs')
-    results['WAL continuity'] = dict(nullifiers=len(nullifiers))
+    check(journal.startswith(previous), 'WAL prefix lost')
+    verify_puts(previous, 7)
+    puts = verify_puts(journal, 9)
+    try:
+        parse_wal_puts(journal[:-1])
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError('accepted unterminated WAL tail')
+    results['WAL continuity'] = dict(nullifiers=len(puts))
 
 
 def main():
@@ -268,6 +307,7 @@ def main():
                 with ExitStack() as stack:
                     suite(stack, work, target / 'debug', results)
             except Exception:
+                print('Current epoch:', int(time.time()) // 120)
                 for log in work.glob('*.log'):
                     print(log.name, log.read_text()[-450:].replace(TOKEN, '[redacted]'))
                 raise

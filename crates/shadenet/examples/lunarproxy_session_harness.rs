@@ -61,6 +61,7 @@ mod live {
             })
         }
         fn successful_bootstraps(&self) -> usize {
+            // Loopback never bootstraps Tor, so /status reports tor_ready: false.
             0
         }
     }
@@ -142,9 +143,12 @@ mod live {
         tokio::runtime::Runtime::new()?.block_on(async {
             let client = Arc::new(Client::with_transport(config, transport)?);
             let listener = proxy::bind(&settings).await?;
-            if opts.contains_key("--preopen") {
-                client.spawn_preopener(Duration::from_secs(600));
-            }
+            let mut startup = if opts.contains_key("--preopen") {
+                client.spawn_preopener(Duration::from_secs(600))
+            } else {
+                None
+            };
+            let preopen = startup.is_some();
             println!(
                 "lunarproxy_session_harness listening on {}",
                 listener.local_addr()?
@@ -157,6 +161,21 @@ mod live {
                     let books = observer.session_books();
                     if books != last {
                         println!("{}", json!({"session_books":books}));
+                        // The summary exposes only the active book per gateway. After startup,
+                        // await refills directly so we can report installation after the ACK.
+                        if let Some(task) = startup.take() {
+                            task.abort();
+                            let _ = task.await;
+                        }
+                        if preopen && matches!(books.as_slice(), [(_, 2)]) {
+                            match observer.preopen_book().await {
+                                Ok(Some(_)) => println!(
+                                    "{}",
+                                    json!({"standby_installed":observer.session_books()})
+                                ),
+                                other => panic!("expected standby installation: {other:?}"),
+                            }
+                        }
                         last = books;
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
