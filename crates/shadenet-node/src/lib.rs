@@ -41,3 +41,49 @@ pub use config::Config;
 pub use error::Error;
 pub use node::ShadeNode;
 pub use operator::Operator;
+
+/// Deterministic state machines for trace replay.
+#[doc(hidden)]
+pub mod det {
+    pub use crate::session::{
+        class_policy, validate_init, validate_ticket, Books, Init, Opened, Policy, Reservation,
+        Ticket,
+    };
+    pub use crate::spent::{Admission, Share, SpentSet};
+    pub use shadenet_service::clock::{Clock, ManualClock, SystemClock};
+}
+#[cfg(feature = "bench")]
+pub mod bench {
+    use super::det::*;
+    use std::{io, path::PathBuf, sync::Arc, time::Duration};
+    pub struct Spent(Arc<SpentSet>);
+    impl Spent {
+        pub fn new(
+            epoch_seconds: u64,
+            replay_window: Duration,
+            path: impl Into<Option<PathBuf>>,
+        ) -> Result<Self, String> {
+            Ok(Self(Arc::new(SpentSet::new(
+                epoch_seconds,
+                replay_window,
+                path.into(),
+            )?)))
+        }
+        pub fn admit(&self, nullifier: &str, x: &str, y: &str, nonce: Option<&str>) -> Admission {
+            self.0.admit(
+                nullifier,
+                Share {
+                    x: x.into(),
+                    y: y.into(),
+                },
+                nonce,
+            )
+        }
+        pub fn flush(&self) -> io::Result<()> {
+            self.0.flush_checked()
+        }
+        pub fn compact(&self) -> io::Result<()> {
+            self.0.compact()
+        }
+    }
+}

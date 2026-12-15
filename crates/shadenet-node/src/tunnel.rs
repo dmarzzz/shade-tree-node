@@ -174,15 +174,24 @@ impl Cap {
 pub(crate) struct Shaping {
     up: Mutex<TokenBucket>,
     down: Mutex<TokenBucket>,
-    last_payload: Mutex<Instant>,
+    // Payload time on the book's clock, so idle time is measured on one timeline.
+    clock: Arc<dyn shadenet_service::clock::Clock>,
+    last_payload: AtomicU64,
 }
 
 impl Shaping {
-    pub(crate) fn new(up_rate: u64, up_burst: u64, down_rate: u64, down_burst: u64) -> Self {
+    pub(crate) fn new(
+        up_rate: u64,
+        up_burst: u64,
+        down_rate: u64,
+        down_burst: u64,
+        clock: Arc<dyn shadenet_service::clock::Clock>,
+    ) -> Self {
         Self {
             up: Mutex::new(TokenBucket::new(up_rate, up_burst)),
             down: Mutex::new(TokenBucket::new(down_rate, down_burst)),
-            last_payload: Mutex::new(Instant::now()),
+            last_payload: AtomicU64::new(clock.monotonic_ms()),
+            clock,
         }
     }
 
@@ -194,12 +203,14 @@ impl Shaping {
         bucket.lock().unwrap_or_else(|e| e.into_inner()).take(bytes)
     }
 
-    fn touch(&self) {
-        *self.last_payload.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    pub(crate) fn touch(&self) {
+        let now = self.clock.monotonic_ms();
+        self.last_payload.fetch_max(now, Ordering::Relaxed);
     }
 
-    pub(crate) fn last_payload(&self) -> Instant {
-        *self.last_payload.lock().unwrap_or_else(|e| e.into_inner())
+    /// The last payload, in milliseconds on the book's monotonic clock.
+    pub(crate) fn last_payload(&self) -> u64 {
+        self.last_payload.load(Ordering::Relaxed)
     }
 }
 
@@ -732,7 +743,8 @@ mod tests {
     #[tokio::test]
     async fn a_response_jitter_holds_on_a_session_book_tunnel_too() {
         // A book's shaping with room to spare asks for no delay of its own; the wait still applies.
-        let shaping = Arc::new(Shaping::new(1 << 20, 1 << 20, 1 << 20, 1 << 20));
+        let clock = Arc::new(shadenet_service::clock::SystemClock);
+        let shaping = Arc::new(Shaping::new(1 << 20, 1 << 20, 1 << 20, 1 << 20, clock));
         let wait = Duration::from_millis(150);
         let elapsed = first_reply_through_a_tunnel(Duration::ZERO, None, Some(shaping), wait).await;
         assert!(
