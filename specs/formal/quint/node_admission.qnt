@@ -86,7 +86,7 @@ module node_admission {
     ((event.result == "Replay") == (not(prior.slashed) and prior.x == event.x and
       prior.nonce == event.nonce and now-prior.at <= window))
   val replayed = event.result == "Replay"
-  val late = event.result == "replayed-envelope" and now-prior.at > window
+  val late = event.result == "replayed-envelope" and prior.nonce == event.nonce and now-prior.at > window
   val conflict = event.result == "OverSpend"
   val expired = before != seen and event.op == "compact"
   val tornReload = event.torn and wal.length() > 0

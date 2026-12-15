@@ -35,6 +35,13 @@
     "to": "{ (y1-y2)/(x2-x1) }",
     "detect": "Recover"
   },
+  "same_slot_axiom": {
+    "fault": "Trust a false bodyless SameSlot postcondition",
+    "from": "== a0\n{\n  var a1 := derive(a0,externalNullifier,messageId);\n  Recover(a0,a1,x1,Y(a0,a1,x1),x2,Y(a0,a1,x2));\n}",
+    "to": "== a0 + 1.0",
+    "attribute": "@Axiom",
+    "detect": "SameSlot"
+  },
   "wal_recovery": {
     "fault": "Publish the old snapshot without the compacted prefix",
     "from": "{ Apply(s,w) }",

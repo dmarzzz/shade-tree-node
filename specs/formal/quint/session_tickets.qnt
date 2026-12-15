@@ -123,6 +123,8 @@ module session_tickets {
     book.phase == "closed" implies opened(book).size() == 0
   }
   val raced = event.op == "commit" and event.result == "ok" and book.now >= lifetime
+  val notifiedRace = raced and before.phase == "draining"
+  val ticketConflict = event.result == "ticket-conflict"
   val spent = event.op == "commit" and event.result == "ok"
   val released = event.op == "release" and event.result == "ok"
   val drained = book.now >= lifetime and event.op == "add_bytes"

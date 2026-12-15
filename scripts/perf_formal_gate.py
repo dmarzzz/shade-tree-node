@@ -20,7 +20,7 @@ MODELS = {
     'session_tickets': (
         'single_use_tickets no_new_spend_after_expiry concurrent_stream_cap '
         'pending_connect_cap byte_ceiling active_streams_drain_after_expiry',
-        'spent released drained limited full busy denied raced'),
+        'spent released drained limited full busy denied raced notifiedRace ticketConflict'),
     'client_slot_sync': (
         'slot_never_reused epoch_monotonic slot_within_limit checkpoint_equals_full_scan',
         'rolled removed rejected exhausted crashed'),
@@ -51,13 +51,54 @@ def invoke(*args, expected=0):
     return out
 
 
+def dafny_code(source):
+    # Consume literals and comments in lexical order. Block comments nest.
+    token = re.compile(r'//[^\r\n]*|/\*|@"(?:[^"]|"")*"|"(?:\\.|[^"\\])*"|"')
+    parts = []
+    pos = 0
+    while match := token.search(source, pos):
+        parts.extend((source[pos:match.start()], ' '))
+        pos = match.end()
+        require(match[0] != '"', 'unterminated string')
+        if match[0] == '/*':
+            depth = 1
+            for mark in re.finditer(r'/\*|\*/', source[pos:]):
+                depth += 1 if mark[0] == '/*' else -1
+                if depth == 0:
+                    pos += mark.end()
+                    break
+            require(depth == 0, 'unterminated comment')
+    return ''.join(parts) + source[pos:]
+
+
 def scan(source, name):
+    source = dafny_code(source)
     # These proofs need neither attributes nor external declarations. Reject
     # all attributes, including verifier overrides, instead of parsing options.
-    forbidden = r'\b(?:assume|expect|include)\b|\{\s*:|\brequires\s*\(*\s*false\b|\bdecreases\s*\*'
+    forbidden = (r'@|\b(?:assume|expect|include|axiom|extern|verify\s+false)\b|\{\s*:'
+                 r'|\brequires\s*\(*\s*false\b|\bdecreases\s*\*')
     require(not re.search(forbidden, source, re.I), 'forbidden proof construct')
+    # Restrict these arithmetic proofs to plain headers and standalone body
+    # openers. Never borrow a brace from a subsequent declaration.
+    found = set()
+    boundary = re.compile(r'[{}]|\b(?:lemma|function|predicate|method|class|trait|module|'
+                          r'datatype|type|newtype|const|iterator|constructor)\b')
+    for decl in re.finditer(r'\blemma\b', source):
+        header = re.compile(r'\s+([A-Za-z_]\w*)\s*\(').match(source, decl.end())
+        require(header, 'unsupported lemma declaration')
+        lemma = header[1]
+        start = boundary.search(source, header.end())
+        require(start and start[0] == '{' and re.search(r'\n[ \t]*$', source[:start.start()]),
+                f'bodyless lemma {lemma}')
+        depth = 1
+        for brace in re.finditer(r'[{}]', source[start.end():]):
+            depth += 1 if brace[0] == '{' else -1
+            if not depth:
+                break
+        require(not depth, f'unclosed lemma {lemma}')
+        found.add(lemma)
     for lemma in PROOFS[name].split():
-        require(re.search(rf'^lemma {lemma}\(', source, re.M), f'missing lemma {lemma}')
+        require(lemma in found, f'missing lemma {lemma}')
 
 
 def proof(path, target=None):
@@ -122,6 +163,27 @@ def mutant(path, patch, scratch):
     return proof(changed, target)
 
 
+def axiom_regression(path, patch):
+    source = (ROOT / path).read_text()
+    old, new = patch['from'], patch['to']
+    require(source.count(old) == 1 and new == '== a0 + 1.0' and patch['attribute'] == '@Axiom'
+            and patch['detect'] == 'SameSlot', 'stale SameSlot mutation')
+    bodyless = source.replace(old, new)
+    changed = bodyless.replace('lemma SameSlot(', '@Axiom\nlemma SameSlot(')
+    # Check each defense independently, not just the combined mutation.
+    attributed = source.replace('lemma SameSlot(', '@Verify(false)\nlemma SameSlot(')
+    for text, reason in ((changed, 'forbidden proof construct'),
+                         (attributed, 'forbidden proof construct'),
+                         (bodyless, 'bodyless lemma SameSlot')):
+        try:
+            scan(text, path.stem)
+        except ValueError as exc:
+            require(str(exc) == reason, f'unexpected scan failure: {exc}')
+        else:
+            raise ValueError(f'SameSlot mutant survived: {reason}')
+    return {'rejected': '@Axiom and bodyless SameSlot'}
+
+
 def trace(path, seed, init, scratch, update):
     suffix = '' if init == 'init' else '-paid'
     filename = f'{path.stem}{suffix}-{seed}.itf.json'
@@ -139,6 +201,12 @@ def trace(path, seed, init, scratch, update):
     for i, state in enumerate(states):
         require(state['#meta']['index'] == i and set(state) == set(doc['vars']) | {'#meta'}
                 and state['event']['op'], f'malformed ITF state {i}')
+    events = [s['event'] for s in states]
+    if path.stem == 'contracts_lifecycle' and seed == 3:
+        require(any(e['op'] == 'withdraw' and e['ok'] for e in events), 'missing withdrawal')
+    if path.stem == 'session_tickets' and seed in (1, 2):
+        expected = {'session-pending'} if seed == 1 else {'payload-limit', 'ticket-conflict'}
+        require(expected <= {e['result'] for e in events}, 'missing session boundary')
     # Stable metadata and one state per line keep fixture diffs reviewable.
     head = json.dumps({k: v for k, v in doc.items() if k != 'states'}, sort_keys=True)
     body = ',\n'.join(json.dumps(s, sort_keys=True, separators=(',', ':')) for s in states)
@@ -168,7 +236,7 @@ def main():
 
     def inventory():
         patches = json.loads((ROOT / BASE / 'mutants/substitutions.json').read_text())
-        require(set(patches) == set(MODELS) | set(PROOFS), 'incorrect mutant inventory')
+        require(set(patches) == set(MODELS) | set(PROOFS) | {'same_slot_axiom'}, 'incorrect mutant inventory')
         for f in (ROOT / BASE).rglob('*.dfy'):
             require(f.parent == ROOT / BASE / 'dafny' and f.stem in PROOFS, f'unlisted proof {f.name}')
             scan(f.read_text(), f.stem)
@@ -188,18 +256,21 @@ def main():
             check('verify:' + name, proof, path)
         for name, path in paths.items():
             check('kill:' + name, mutant, path, changes.get(name, {}), scratch)
+        check('kill:same_slot_axiom', axiom_regression, paths['rln_shamir'],
+              changes.get('same_slot_axiom', {}))
+        extra = {'session_tickets': (1, 2), 'contracts_lifecycle': (3,)}
         for name in MODELS:
-            for seed in (42, 1337):
+            for seed in (42, 1337) + extra.get(name, ()):
                 check(f'itf:{name}:{seed}', trace, paths[name], seed, 'init', scratch, args.update_itf)
         check('itf:contracts_lifecycle:paid:42', trace, paths['contracts_lifecycle'], 42,
               'initPaid', scratch, args.update_itf)
     total = len(checks)
     passed = sum(v['pass'] for v in checks.values())
     kills = sum(v['pass'] for k, v in checks.items() if k.startswith('kill:'))
-    print(f'{passed}/{total} checks passed, {kills}/7 mutants killed', file=sys.stderr)
+    print(f'{passed}/{total} checks passed, {kills}/8 mutants killed', file=sys.stderr)
     print(json.dumps({'passed': passed, 'failed': total-passed, 'killed': kills,
                       'samples': SAMPLES, 'steps': STEPS, 'checks': checks}, sort_keys=True))
-    return 0 if passed == total and kills == 7 else 1
+    return 0 if passed == total and kills == 8 else 1
 
 
 if __name__ == '__main__':

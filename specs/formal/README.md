@@ -12,10 +12,12 @@ occur at least once. The Dafny lemmas are universal over their stated domains.
 Neither result verifies compiled Rust, Solidity, circuits, filesystem behavior
 or network-wide enforcement. Native replay is a separate refinement check.
 
-`mutants/substitutions.json` stores executable single-edit mutations rather
-than seven forks of the sources. The runner materializes each in a temporary
+`mutants/substitutions.json` stores executable mutations rather than source forks. The runner materializes each in a temporary
 directory. A Quint mutant must typecheck and violate the specified invariant;
-a Dafny mutant must fail a postcondition in the named lemma. Unexpected
+a Dafny arithmetic or recovery mutant must fail a postcondition in the named
+lemma. The eighth control requires the scanner to reject a false, bodyless
+`SameSlot` both with `@Axiom` and without it. Keep lemma body opening braces
+at the start of a line, after optional indentation. Unexpected
 failures, missing tools, timeouts and surviving mutants fail the gate.
 
 ## ITF handoff and scope
@@ -25,6 +27,9 @@ bytes. Use `--update-itf` for an intentional refresh and review the diff. Only
 wall-clock metadata and JSON layout are normalized; seed and initializer are
 recorded. `itf/<module>-{42,1337}.itf.json` each contain 41 states. A separate
 `contracts_lifecycle-paid-42.itf.json` selects the third contract explicitly.
+Contract seed 3 requires a successful withdrawal. Session seed 1 requires a
+pending-cap refusal; seed 2 requires both finite byte exhaustion and a ticket
+conflict. These additional fixtures use `init` and the same 40-step bound.
 Read integers from `{"#bigint":"..."}` (including negative sentinels), sets
 from `#set`, lists as arrays. State 0 is initial. For each following state,
 drive its `event` against the previous state and compare the result and current
@@ -92,6 +97,25 @@ Source baseline: `36d0032d2cd78951f85d8b133cc4b8d7208df990`.
   describe the gateway evidence path. On-chain membership slash checks only
   the secret and tier, not share provenance. No self-slash path, reentrant
   transfers, failed payouts, forced ETH, batch calls or role changes modeled.
+
+### Foundry replay boundary
+
+* For `PaidAccessSet` exit and withdrawal, assert unsupported in preflight,
+  make **no call**, and check unchanged state. Neither selector exists, so
+  these refusals are not Solidity reverts.
+* On a failed `join`, `index` is the candidate next index before the attempt.
+  Assert no insertion event and no index advance, not an emitted leaf index.
+* For staked and paid slashes, `distinct` means distinct share x coordinates
+  and `recovered` represents successful secret recovery in the off-chain
+  evidence path. Require both before submitting `slash`. In particular,
+  `distinct=false, recovered=true` is a preflight rejection, not a valid
+  submission. With both true, call with the recovered secret and applicable
+  tier, even for an already settled entry, and compare against `ok`.
+  `authorized` is irrelevant to this evidence path.
+* For the owner-only registry slash (the AccessRegistry adapter role,
+  `GatewayRegistry.sol` here), ignore both share flags. Call as owner for
+  `authorized=true`; for `authorized=false` call as a non-owner and expect
+  an authorization revert. Do not substitute a no-call preflight rejection.
 
 ## Mathematical boundary
 
