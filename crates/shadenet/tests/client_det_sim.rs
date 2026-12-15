@@ -148,7 +148,7 @@ fn corrupt_legacy_and_old_epochs_fail_closed() {
     }
 }
 #[test]
-fn stale_lock_with_virtual_wait() {
+fn legacy_lock_never_expires_with_virtual_wait() {
     struct Clock(SystemTime, Cell<Duration>);
     impl slot::LockClock for Clock {
         fn elapsed(&self) -> Duration {
@@ -161,8 +161,20 @@ fn stale_lock_with_virtual_wait() {
             self.1.set(self.1.get() + d)
         }
     }
-    let dir = std::env::temp_dir().join(format!("slot-sim-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = loop {
+        let dir = std::env::temp_dir().join(format!(
+            "slot-sim-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::create_dir(&dir) {
+            Ok(()) => break dir,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("cannot create scratch directory: {e}"),
+        }
+    };
     let path = dir.join("state");
     let lock = dir.join("state.lock");
     fs::create_dir(&lock).unwrap();
@@ -175,9 +187,14 @@ fn stale_lock_with_virtual_wait() {
         Err(Error::Locked(_))
     ));
     assert_eq!(clock.1.get(), Duration::from_secs(10));
-    clock.1.set(Duration::from_millis(599995));
+    clock.1.set(Duration::from_secs(3600));
+    assert!(matches!(
+        slot::allocate_with_clock(&path, 3, 2, &clock),
+        Err(Error::Locked(_))
+    ));
+    assert_eq!(clock.1.get(), Duration::from_secs(3610));
+    fs::remove_dir(lock).unwrap();
     assert_eq!(slot::allocate_with_clock(&path, 3, 2, &clock), Ok(0));
-    assert_eq!(clock.1.get(), Duration::from_secs(600));
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -453,13 +470,21 @@ fn quint_cursor_traces() {
     fn number(v: &serde_json::Value) -> u64 {
         v["#bigint"].as_str().unwrap().parse().unwrap()
     }
-    for raw in [
-        include_str!("../../../specs/formal/itf/client_slot_sync-42.itf.json"),
-        include_str!("../../../specs/formal/itf/client_slot_sync-1337.itf.json"),
+    let mut outcomes = BTreeSet::new();
+    for (raw, expected_count) in [
+        (
+            include_str!("../../../specs/formal/itf/client_slot_sync-42.itf.json"),
+            21,
+        ),
+        (
+            include_str!("../../../specs/formal/itf/client_slot_sync-1337.itf.json"),
+            29,
+        ),
     ] {
         let trace: serde_json::Value = serde_json::from_str(raw).unwrap();
         let mut disk = Disk::default();
         let mut burned = BTreeSet::new();
+        let mut reservations = 0;
         for state in trace["states"].as_array().unwrap() {
             let event = &state["event"];
             if event["op"] != "reserve" {
@@ -467,6 +492,8 @@ fn quint_cursor_traces() {
             }
             let epoch = number(&event["epoch"]);
             let result = event["result"].as_str().unwrap();
+            reservations += 1;
+            outcomes.insert(result.to_owned());
             disk.fault = match result {
                 "CrashBeforeSave" => 2,
                 "CrashAfterSave" => 3,
@@ -495,5 +522,19 @@ fn quint_cursor_traces() {
                 assert_eq!(durable[key], number(&expected[key]));
             }
         }
+        assert_eq!(reservations, expected_count);
     }
+    assert_eq!(
+        outcomes,
+        [
+            "Allocated",
+            "CrashBeforeSave",
+            "CrashAfterSave",
+            "EpochRollback",
+            "Exhausted"
+        ]
+        .map(String::from)
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+    );
 }

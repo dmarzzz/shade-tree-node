@@ -152,7 +152,7 @@ pub fn default_path_with(
 /// epoch on the old binary is not retroactively merged, which is why the same secret must not be
 /// used on a second set within the same epoch even after this change.
 pub fn migrate_leaf_cursor(new: &Path, legacy: &Path) -> Result<(), Error> {
-    // Avoid creating a lock directory on a cold start. Recheck under the lock.
+    // Avoid creating lock files on a cold start. Recheck under the lock.
     if load(&Disk(new))?.is_some() || load(&Disk(legacy))?.is_none() {
         return Ok(());
     }
@@ -326,7 +326,7 @@ fn save_bytes(path: &Path, body: &[u8]) -> Result<(), Error> {
 }
 
 #[cfg(windows)]
-fn windows_replace(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn windows_replace(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
@@ -359,9 +359,10 @@ fn save_bytes(path: &Path, _body: &[u8]) -> Result<(), Error> {
     )))
 }
 
-/// Monotonic elapsed time bounds contention; wall time is only for filesystem timestamps.
+/// Monotonic elapsed time bounds contention. Wall time never determines ownership.
 pub trait LockClock {
     fn elapsed(&self) -> Duration;
+    /// Retained for compatibility; the lock protocol does not consult this.
     fn wall(&self) -> SystemTime;
     fn wait(&self, by: Duration);
 }
@@ -378,100 +379,42 @@ impl LockClock for RealTime {
     }
 }
 
-/// A lock whose holder is known to be gone is removed after this long.
-const STALE_OWNED_LOCK: Duration = Duration::from_secs(60);
-/// A lock with no owner record (written by the JS client or an older Rust client) is only removed
-/// after this long. The critical section is a read, a write and two fsyncs, so a live holder never
-/// comes close.
-const STALE_ANONYMOUS_LOCK: Duration = Duration::from_secs(600);
-const OWNER_FILE: &str = "owner";
-
-struct Lock(PathBuf);
-
-fn lock_age(lock: &Path, clock: &impl LockClock) -> Option<Duration> {
-    fs::metadata(lock)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|modified| clock.wall().duration_since(modified).ok())
-}
-
-#[cfg(unix)]
-fn process_alive(pid: u32) -> bool {
-    unsafe extern "C" {
-        fn kill(pid: i32, signal: i32) -> i32;
-    }
-    let Ok(pid) = i32::try_from(pid) else {
-        return true;
-    };
-    // Signal 0 checks existence. EPERM (a live process owned by someone else) also means alive.
-    let result = unsafe { kill(pid, 0) };
-    result == 0 || io::Error::last_os_error().raw_os_error() != Some(3)
-}
-
-#[cfg(not(unix))]
-fn process_alive(_pid: u32) -> bool {
-    // No cheap portable check: treat the holder as alive and rely on the anonymous timeout.
-    true
-}
-
-/// Decide whether an existing lock may be removed. Pure except for the liveness probe.
-fn lock_is_stale(owner: Option<u32>, age: Duration, alive: impl Fn(u32) -> bool) -> bool {
-    match owner {
-        Some(pid) if pid == std::process::id() => false,
-        Some(pid) => age >= STALE_OWNED_LOCK && !alive(pid),
-        None => age >= STALE_ANONYMOUS_LOCK,
-    }
-}
-
-fn read_owner(lock: &Path) -> Option<u32> {
-    fs::read_to_string(lock.join(OWNER_FILE))
-        .ok()
-        .and_then(|raw| raw.trim().parse().ok())
-}
-
-/// Clear a lock judged stale so two contenders can never both clear it and both enter the critical
-/// section.
+/// Exclusive writer lock for one cursor.
 ///
-/// `remove_dir` + `create_dir` was not a compare-and-swap: two contenders that both judged the lock
-/// stale could each remove it — the second removing the fresh lock the first had just created — and
-/// both then create their own and hold it at once, so `allocate` handed both the same
-/// (epoch, messageId), a slash. A plain `rename`-and-restore does not fix it either: a contender
-/// descheduled between reading the dead owner and acting renames whatever sits at the path now
-/// (possibly a live holder's lock), and restoring it leaves a window in which the path is empty and
-/// a third contender enters alongside the live holder.
+/// Mutual exclusion comes from an OS-held exclusive lock on `<cursor>.lock.guard`. The guard file
+/// is never unlinked, so even a contender paused between `open` and `try_lock` contends on the
+/// same inode, and the kernel drops the lock when the holder exits or crashes. Ownership never
+/// depends on wall time, file age or a recorded PID.
 ///
-/// Recovery is instead serialized by an exclusive claim: `create_dir(<lock>.gc)` is atomic, so only
-/// one recoverer proceeds; the losers fall back to the wait loop and then compete for the freed path
-/// via the exclusive `create_dir(lock)`. Holding the claim, the recoverer re-reads the lock and
-/// removes it only while it is STILL owned by a dead/anonymous holder. A dead-owned lock that is
-/// still present proves no live holder exists (a holder must first see the path empty, which needs
-/// this very claim), and no other recoverer can remove it meanwhile, so the recoverer never
-/// destroys a live lock. A leftover `.gc` (a recoverer that died in the few syscalls it is held)
-/// only blocks a later recovery and fails closed with `Locked`; it never slashes.
-fn take_over_stale_lock(lock: &Path, clock: &impl LockClock) -> Result<(), Error> {
-    let mut gc = lock.as_os_str().to_os_string();
-    gc.push(".gc");
-    let gc = PathBuf::from(gc);
-    match fs::create_dir(&gc) {
-        Ok(()) => {
-            // Re-read under the exclusive claim; only clear a lock still judged stale now.
-            if let Some(age) = lock_age(lock, clock) {
-                if lock_is_stale(read_owner(lock), age, process_alive) {
-                    tracing::warn!(
-                        lock = %lock.display(),
-                        age_secs = age.as_secs(),
-                        "recovered a stale slot-state lock left by a dead process"
-                    );
-                    let _ = fs::remove_file(lock.join(OWNER_FILE));
-                    let _ = fs::remove_dir(lock);
-                }
-            }
-            let _ = fs::remove_dir(&gc);
-            Ok(())
-        }
-        // Another recoverer holds the claim; wait and then compete via create_dir.
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(unavailable(lock, "cannot claim stale-lock recovery", error)),
+/// While holding the guard, the Rust client also publishes a transient, empty regular file at
+/// `<cursor>.lock`. That fences the JavaScript client, whose lock is an exclusive `mkdir` of the
+/// same path. Only guard holders create or remove the regular fence, so a leftover regular fence
+/// after a crash is reused, and later removed, by the next guard holder. Release removes the fence
+/// before the guard handle closes.
+///
+/// A `<cursor>.lock` DIRECTORY belongs to the JavaScript client or to an older Rust client. It is
+/// never reclaimed automatically, regardless of its age: a crashed holder of that kind leaves the
+/// cursor failing closed with [`Error::Locked`] until an operator confirms no such client is
+/// running and removes the directory by hand. A stale lock costs availability; guessing that a
+/// lock is stale could hand two writers the same slot.
+///
+/// Symlinked or special guard, fence and cursor entries fail closed. As with the cursor, the
+/// containing state directory must be private and stable.
+struct Lock {
+    _guard: File,
+    fence: Option<PathBuf>,
+}
+
+fn lock_entry(path: &Path) -> Result<Option<fs::FileType>, Error> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() || m.is_dir() => Ok(Some(m.file_type())),
+        Ok(_) => Err(unavailable(
+            path,
+            "invalid lock entry",
+            "link or special file",
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(unavailable(path, "cannot inspect lock", e)),
     }
 }
 
@@ -479,55 +422,102 @@ impl Lock {
     fn acquire(path: &Path, clock: &impl LockClock) -> Result<Self, Error> {
         let mut name = path.as_os_str().to_os_string();
         name.push(".lock");
-        let lock = PathBuf::from(name);
-        let started = clock.elapsed();
-        let mut recovered = false;
-        loop {
-            match fs::create_dir(&lock) {
-                Ok(()) => {
-                    // Best effort: an owner record lets a later process recover this lock if we die
-                    // inside the critical section. Without it the lock is still exclusive.
-                    let _ = fs::write(lock.join(OWNER_FILE), std::process::id().to_string());
-                    return Ok(Self(lock));
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    if !recovered {
-                        if let Some(age) = lock_age(&lock, clock) {
-                            if lock_is_stale(read_owner(&lock), age, process_alive) {
-                                // At most one takeover attempt per acquirer, whatever its outcome.
-                                recovered = true;
-                                take_over_stale_lock(&lock, clock)?;
-                                continue;
-                            }
-                        }
-                    }
-                    if clock.elapsed().saturating_sub(started) >= LOCK_TIMEOUT {
-                        return Err(Error::Locked(format!(
-                            "{} remained locked for {}ms",
-                            path.display(),
-                            LOCK_TIMEOUT.as_millis()
-                        )));
-                    }
-                    clock.wait(Duration::from_millis(5));
-                }
-                Err(error) => return Err(unavailable(path, "cannot create lock", error)),
+        let fence = PathBuf::from(&name);
+        name.push(".guard");
+        let guard_path = PathBuf::from(name);
+        if lock_entry(&guard_path)?.is_some_and(|t| !t.is_file()) {
+            return Err(unavailable(
+                &guard_path,
+                "invalid guard",
+                "expected regular file",
+            ));
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let guard = options
+            .open(&guard_path)
+            .map_err(|e| unavailable(path, "cannot open guard", e))?;
+        // Close the check/open race: the handle must be the regular file at the guard path.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let opened = guard
+                .metadata()
+                .map_err(|e| unavailable(&guard_path, "cannot inspect guard", e))?;
+            let entry = fs::symlink_metadata(&guard_path)
+                .map_err(|e| unavailable(&guard_path, "cannot inspect guard", e))?;
+            if !entry.is_file() || (entry.dev(), entry.ino()) != (opened.dev(), opened.ino()) {
+                return Err(unavailable(
+                    &guard_path,
+                    "invalid guard",
+                    "expected regular file",
+                ));
             }
         }
+        let started = clock.elapsed();
+        let wait = || {
+            if clock.elapsed().saturating_sub(started) >= LOCK_TIMEOUT {
+                return Err(Error::Locked(format!(
+                    "{} remained locked for {}ms",
+                    path.display(),
+                    LOCK_TIMEOUT.as_millis()
+                )));
+            }
+            clock.wait(Duration::from_millis(5));
+            Ok(())
+        };
+        loop {
+            match guard.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) => wait()?,
+                Err(fs::TryLockError::Error(e)) => {
+                    return Err(unavailable(path, "cannot lock guard", e))
+                }
+            }
+        }
+        loop {
+            match lock_entry(&fence)? {
+                Some(t) if t.is_file() => {
+                    // Our fence is always empty. Never discard unrelated data.
+                    if fs::symlink_metadata(&fence)
+                        .map_err(|e| unavailable(path, "cannot inspect fence", e))?
+                        .len()
+                        != 0
+                    {
+                        return Err(unavailable(path, "invalid fence", "expected empty file"));
+                    }
+                    break;
+                }
+                Some(_) => wait()?,
+                None => match File::create_new(&fence) {
+                    Ok(_) => break,
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => wait()?,
+                    Err(e) => return Err(unavailable(path, "cannot create fence", e)),
+                },
+            }
+        }
+        Ok(Self {
+            _guard: guard,
+            fence: Some(fence),
+        })
     }
 
     fn release(mut self, path: &Path) -> Result<(), Error> {
-        let _ = fs::remove_file(self.0.join(OWNER_FILE));
-        fs::remove_dir(&self.0).map_err(|e| unavailable(path, "cannot release lock", e))?;
-        self.0.clear();
-        Ok(())
+        fs::remove_file(self.fence.take().unwrap())
+            .map_err(|e| unavailable(path, "cannot release lock", e))
     }
 }
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        if !self.0.as_os_str().is_empty() {
-            let _ = fs::remove_file(self.0.join(OWNER_FILE));
-            let _ = fs::remove_dir(&self.0);
+        // The guard handle closes only after the fence is gone.
+        if let Some(fence) = self.fence.take() {
+            let _ = fs::remove_file(fence);
         }
     }
 }
@@ -636,53 +626,124 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
+    struct FastClock(std::cell::Cell<Duration>);
+    impl LockClock for FastClock {
+        fn elapsed(&self) -> Duration {
+            self.0.get()
+        }
+        fn wall(&self) -> SystemTime {
+            panic!("ownership must not depend on wall time")
+        }
+        fn wait(&self, by: Duration) {
+            self.0.set(self.elapsed() + by);
+        }
+    }
+
     #[test]
-    fn stale_lock_policy_never_steals_from_a_live_holder() {
-        let alive = |_| true;
-        let dead = |_| false;
-        let long = Duration::from_secs(3600);
-        let short = Duration::from_secs(1);
-        assert!(!lock_is_stale(Some(1), long, alive));
-        assert!(!lock_is_stale(Some(1), short, dead));
-        assert!(lock_is_stale(Some(1), long, dead));
-        assert!(!lock_is_stale(Some(std::process::id()), long, dead));
-        assert!(!lock_is_stale(None, Duration::from_secs(300), dead));
-        assert!(lock_is_stale(None, long, alive));
+    fn paused_guard_cannot_be_displaced_before_or_after_fencing() {
+        let root = scratch_dir("pause");
+        let path = root.join("cursor");
+        let fence = root.join("cursor.lock");
+        let guard = File::create_new(root.join("cursor.lock.guard")).unwrap();
+        guard.try_lock().unwrap(); // suspended before publishing the fence
+        let contend = || {
+            thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let clock = FastClock::default();
+                        assert!(matches!(
+                            allocate_with_clock(&path, 9, 4, &clock),
+                            Err(Error::Locked(_))
+                        ));
+                        assert_eq!(clock.elapsed(), LOCK_TIMEOUT);
+                    })
+                    .join()
+                    .unwrap()
+            })
+        };
+        contend();
+        assert!(!fence.exists());
+        drop(guard);
+        let holder = Lock::acquire(&path, &FastClock::default()).unwrap();
+        contend();
+        assert!(fence.is_file());
+        assert_eq!(allocate_with(&mut Disk(&path), 9, 4), Ok(0));
+        drop(holder);
+        assert!(!fence.exists());
+        // Simulate a crash leaving a fence but no kernel owner.
+        File::create_new(&fence).unwrap();
+        assert_eq!(allocate(&path, 9, 4), Ok(1));
+        assert!(!fence.exists());
+        assert_eq!(peek(&path, 9), Ok(2));
+        assert_eq!(peek(&path, 10), Ok(0));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn process_exit_releases_guard_but_never_rewinds_cursor() {
+        const CHILD: &str = "SHADENET_TEST_GUARD_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let path = PathBuf::from(root).join("cursor");
+            let clock = FastClock::default();
+            if !path.exists() {
+                assert!(matches!(
+                    allocate_with_clock(&path, 7, 4, &clock),
+                    Err(Error::Locked(_))
+                ));
+            } else {
+                let holder = Lock::acquire(&path, &clock).unwrap();
+                assert_eq!(allocate_with(&mut Disk(&path), 7, 4), Ok(1));
+                // Skip Drop: only process exit can free this handle.
+                std::mem::forget(holder);
+            }
+            return;
+        }
+        let root = scratch_dir("child");
+        let path = root.join("cursor");
+        let run_child = || {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "slot::tests::process_exit_releases_guard_but_never_rewinds_cursor",
+                ])
+                .env(CHILD, &root)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        let holder = Lock::acquire(&path, &FastClock::default()).unwrap();
+        run_child();
+        assert_eq!(allocate_with(&mut Disk(&path), 7, 4), Ok(0));
+        holder.release(&path).unwrap();
+        run_child();
+        assert!(root.join("cursor.lock").is_file());
+        assert_eq!(allocate(&path, 7, 4), Ok(2));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_dead_holders_lock_is_recovered_and_peek_reports_usage() {
-        let root = std::env::temp_dir().join(format!(
-            "shadenet-slot-stale-{}-{}",
-            std::process::id(),
-            TEMP_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        let path = root.join("cursor.json");
-        fs::create_dir_all(&root).unwrap();
-        assert_eq!(peek(&path, 9).unwrap(), 0);
-        assert_eq!(allocate(&path, 9, 4).unwrap(), 0);
-        assert_eq!(peek(&path, 9).unwrap(), 1);
-        assert_eq!(peek(&path, 10).unwrap(), 0);
-        let lock = root.join("cursor.json.lock");
-        fs::create_dir(&lock).unwrap();
-        // A pid that cannot exist, aged past the owned-lock threshold.
-        fs::write(lock.join(OWNER_FILE), (i32::MAX as u32).to_string()).unwrap();
-        let old = std::time::SystemTime::now() - Duration::from_secs(120);
-        File::open(&lock).unwrap().set_modified(old).unwrap();
-        assert_eq!(allocate(&path, 9, 4).unwrap(), 1);
-        assert!(!lock.exists());
-        let _ = fs::remove_dir_all(root);
+    fn symlinked_guard_fence_and_cursor_fail_closed() {
+        let root = scratch_dir("links");
+        let path = root.join("cursor");
+        let target = root.join("missing");
+        for link in [
+            root.join("cursor.lock.guard"),
+            root.join("cursor.lock"),
+            path.clone(),
+        ] {
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(matches!(allocate(&path, 1, 2), Err(Error::Unavailable(_))));
+            assert!(link.is_symlink());
+            assert!(!target.exists());
+            fs::remove_file(link).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
-    fn concurrent_recovery_of_a_stale_lock_never_hands_two_callers_the_same_slot() {
-        // #A: many threads all find the SAME stale lock (dead owner, aged past the threshold) and
-        // all attempt recovery at once. The old remove_dir + create_dir let two of them both
-        // clear the lock and both enter `allocate`, returning the same (epoch, messageId) — a
-        // slash. The atomic rename takeover admits one recoverer; everyone then serializes through
-        // the lock, so every returned slot is distinct.
+    fn independent_handles_never_hand_two_callers_the_same_slot() {
         use std::sync::{Arc, Barrier};
 
         for attempt in 0..8 {
@@ -693,13 +754,7 @@ mod tests {
             ));
             let path = root.join("cursor.json");
             fs::create_dir_all(&root).unwrap();
-            // Seed a stale lock: a pid that cannot exist, aged past the owned-lock threshold.
             let lock = root.join("cursor.json.lock");
-            fs::create_dir(&lock).unwrap();
-            fs::write(lock.join(OWNER_FILE), (i32::MAX as u32).to_string()).unwrap();
-            let old = std::time::SystemTime::now() - Duration::from_secs(120);
-            File::open(&lock).unwrap().set_modified(old).unwrap();
-
             let threads = 8;
             let barrier = Arc::new(Barrier::new(threads));
             let handles: Vec<_> = (0..threads)
@@ -724,7 +779,7 @@ mod tests {
             unique.dedup();
             assert_eq!(
                 slots, unique,
-                "two callers were handed the same slot during stale-lock recovery: {slots:?}"
+                "two callers were handed the same slot under contention: {slots:?}"
             );
             // Every thread allocated (the big limit never exhausts): slots are exactly 0..threads.
             assert_eq!(
@@ -732,7 +787,7 @@ mod tests {
                 (0..threads as u64).collect::<Vec<_>>(),
                 "attempt {attempt}"
             );
-            assert!(!lock.exists(), "the recovered lock is released");
+            assert!(!lock.exists(), "the fence is released");
             let _ = fs::remove_dir_all(root);
         }
     }

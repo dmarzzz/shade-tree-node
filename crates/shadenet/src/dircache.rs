@@ -24,6 +24,10 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::{
+    fs,
+    io::{self, Write},
+};
 
 use serde::Deserialize;
 use shadenet_proto::{
@@ -546,21 +550,92 @@ pub trait DirCacheStore {
     fn write(&mut self, raw: &str) -> std::io::Result<()>;
 }
 struct FileCache<'a>(Option<&'a Path>);
+fn check_cache_path(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(io::Error::other("expected regular directory cache file")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 impl DirCacheStore for FileCache<'_> {
-    fn read(&self) -> std::io::Result<String> {
-        std::fs::read_to_string(self.0.ok_or(std::io::ErrorKind::NotFound)?)
+    fn read(&self) -> io::Result<String> {
+        let path = self.0.ok_or(io::ErrorKind::NotFound)?;
+        check_cache_path(path)?;
+        fs::read_to_string(path)
     }
-    fn write(&mut self, raw: &str) -> std::io::Result<()> {
+    fn write(&mut self, raw: &str) -> io::Result<()> {
         let Some(path) = self.0 else { return Ok(()) };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if raw.ends_with('\n') {
-            std::fs::write(path, raw)
-        } else {
-            std::fs::write(path, format!("{raw}\n"))
-        }
+        replace_cache(path, |file| {
+            file.write_all(raw.as_bytes())?;
+            if !raw.ends_with('\n') {
+                file.write_all(b"\n")?;
+            }
+            Ok(())
+        })
     }
+}
+
+// Never truncate the verified rollback floor, even on a partial write.
+fn replace_cache(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    check_cache_path(path)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    for _ in 0..16 {
+        let tmp = parent.join(format!(
+            ".{}-{}.dircache.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        if tmp == path {
+            continue;
+        }
+        let mut file = match options.open(&tmp) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let result = (|| {
+            write(&mut file)?;
+            file.sync_all()?;
+            drop(file);
+            check_cache_path(path)?;
+            #[cfg(unix)]
+            {
+                fs::rename(&tmp, path)?;
+                fs::File::open(parent)?.sync_all()
+            }
+            #[cfg(windows)]
+            {
+                crate::slot::windows_replace(&tmp, path)
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        return result;
+    }
+    Err(io::Error::other("cannot reserve temporary directory cache"))
 }
 
 /// Resolve the directory to use from a (maybe-failed) FRESH fetch + the LKG cache.
@@ -1053,6 +1128,40 @@ mod tests {
         assert_eq!(out.source, Source::Cache); // stale fresh refused, cache kept
         assert!(out.fresh_error.unwrap().contains("too stale"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn interrupted_cache_write_keeps_verified_floor() {
+        let dir = workdir("interrupted");
+        let path = dir.join("dir.lkg");
+        let resolve = |fresh| {
+            resolve_directory(fresh, Some(&path), SIGNER.trim(), MaxAge::default(), 0).unwrap()
+        };
+        assert_eq!(resolve(Ok(signed_dir(200))).source, Source::Fresh);
+        let previous = fs::read(&path).unwrap();
+        replace_cache(&path, |file| {
+            file.write_all(b"{\"issued\":")?;
+            assert_eq!(fs::read(&path)?, previous);
+            Err(io::Error::other("interrupted"))
+        })
+        .unwrap_err();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(fs::read(&path).unwrap(), previous);
+        assert_eq!(resolve(Err("offline".into())).dir.issued, 200);
+        let out = resolve(Ok(signed_dir(100)));
+        assert_eq!((out.source, out.dir.issued), (Source::Cache, 200));
+        assert!(out.fresh_error.unwrap().contains("rollback"));
+        #[cfg(unix)]
+        {
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            let mut cache = FileCache(Some(&link));
+            assert!(cache.read().is_err());
+            assert!(cache.write("bad").is_err());
+            assert!(link.is_symlink());
+            assert_eq!(fs::read(&path).unwrap(), previous);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
