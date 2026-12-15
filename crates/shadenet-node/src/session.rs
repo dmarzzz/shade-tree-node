@@ -7,6 +7,7 @@
 //! established streams drain under the byte ceiling, the book's idle clock and the per-stream
 //! hard cap.
 
+use shadenet_service::clock::{Clock, SystemClock};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,23 +21,23 @@ use tokio::sync::Notify;
 
 use crate::tunnel::Shaping;
 
-pub(crate) const DEFAULT_MAX_SESSIONS: u64 = 256;
-pub(crate) const DEFAULT_STREAM_MAX_MS: u64 = 900_000;
+pub const DEFAULT_MAX_SESSIONS: u64 = 256;
+pub const DEFAULT_STREAM_MAX_MS: u64 = 900_000;
 const SWEEP_INTERVAL: Duration = Duration::from_millis(250);
 
 /// One policy class, operator-enforced and echoed after initialization.
-pub(crate) struct Policy {
-    pub(crate) class: &'static str,
-    pub(crate) tickets: usize,
-    pub(crate) max_payload_bytes: u64,
-    pub(crate) lifetime: Duration,
-    pub(crate) idle_timeout: Duration,
-    pub(crate) max_concurrent_streams: usize,
-    pub(crate) max_pending_connects: usize,
-    pub(crate) up_bytes_per_second: u64,
-    pub(crate) up_burst_bytes: u64,
-    pub(crate) down_bytes_per_second: u64,
-    pub(crate) down_burst_bytes: u64,
+pub struct Policy {
+    pub class: &'static str,
+    pub tickets: usize,
+    pub max_payload_bytes: u64,
+    pub lifetime: Duration,
+    pub idle_timeout: Duration,
+    pub max_concurrent_streams: usize,
+    pub max_pending_connects: usize,
+    pub up_bytes_per_second: u64,
+    pub up_burst_bytes: u64,
+    pub down_bytes_per_second: u64,
+    pub down_burst_bytes: u64,
 }
 
 const RESEARCH_V1: Policy = Policy {
@@ -59,14 +60,14 @@ const RESEARCH_V2: Policy = Policy {
     ..RESEARCH_V1
 };
 
-pub(crate) const CLASSES: [Policy; 2] = [RESEARCH_V1, RESEARCH_V2];
+pub const CLASSES: [Policy; 2] = [RESEARCH_V1, RESEARCH_V2];
 
-pub(crate) fn class_policy(id: &str) -> Option<&'static Policy> {
+pub fn class_policy(id: &str) -> Option<&'static Policy> {
     CLASSES.iter().find(|p| p.class == id)
 }
 
 /// The policy echo of a successful initialization, in the wire key order.
-pub(crate) fn policy_echo(policy: &Policy, stream_max: Option<Duration>) -> String {
+pub fn policy_echo(policy: &Policy, stream_max: Option<Duration>) -> String {
     format!(
         "{{\"class\":\"{}\",\"tickets\":{},\"maxPayloadBytes\":{},\"lifetimeMs\":{},\"idleTimeoutMs\":{},\"maxConcurrentStreams\":{},\"streamMaxMs\":{}}}",
         policy.class,
@@ -80,17 +81,17 @@ pub(crate) fn policy_echo(policy: &Policy, stream_max: Option<Duration>) -> Stri
 }
 
 /// A validated initialization: the fields the signal is rebuilt from.
-pub(crate) struct Init {
-    pub(crate) policy: &'static Policy,
-    pub(crate) class: String,
-    pub(crate) gateway: String,
-    pub(crate) nonce: String,
-    pub(crate) commitments: Vec<String>,
-    pub(crate) digest: String,
+pub struct Init {
+    pub policy: &'static Policy,
+    pub class: String,
+    pub gateway: String,
+    pub nonce: String,
+    pub commitments: Vec<String>,
+    pub digest: String,
 }
 
 /// `validateSessionInit`: total, bounded reasons, never peer bytes.
-pub(crate) fn validate_init(session: &Value) -> Result<Init, &'static str> {
+pub fn validate_init(session: &Value) -> Result<Init, &'static str> {
     let Value::Object(fields) = session else {
         return Err("session-malformed");
     };
@@ -148,15 +149,15 @@ pub(crate) fn validate_init(session: &Value) -> Result<Init, &'static str> {
 }
 
 /// A validated ticket spend.
-pub(crate) struct Ticket {
-    pub(crate) book: String,
-    pub(crate) index: u16,
-    pub(crate) secret: [u8; 32],
-    pub(crate) request_nonce: String,
+pub struct Ticket {
+    pub book: String,
+    pub index: u16,
+    pub secret: [u8; 32],
+    pub request_nonce: String,
 }
 
 /// `validateTicket`: total, bounded reasons.
-pub(crate) fn validate_ticket(ticket: &Value) -> Result<Ticket, &'static str> {
+pub fn validate_ticket(ticket: &Value) -> Result<Ticket, &'static str> {
     let Value::Object(fields) = ticket else {
         return Err("ticket-malformed");
     };
@@ -201,7 +202,7 @@ enum State {
 
 struct Stream {
     cancel: Arc<Notify>,
-    established_at: Option<Instant>,
+    established_at: Option<Duration>,
 }
 
 struct Book {
@@ -210,7 +211,9 @@ struct Book {
     tickets: Vec<State>,
     ticket_streams: Vec<Option<u64>>,
     slot: String,
-    expires_at: Instant,
+    expires_at: Duration,
+    last_activity: Duration,
+    payload_marker: Instant,
     draining: bool,
     open_streams: usize,
     pending_connects: usize,
@@ -225,21 +228,22 @@ struct Inner {
 }
 
 /// A reserved ticket: what the spend path holds while it resolves, dials and relays.
-pub(crate) struct Reservation {
-    pub(crate) book: String,
-    pub(crate) index: u16,
-    pub(crate) stream: u64,
-    pub(crate) slot_key: (String, String),
+pub struct Reservation {
+    pub book: String,
+    pub index: u16,
+    pub stream: u64,
+    pub slot_key: (String, String),
     pub(crate) shaping: Arc<Shaping>,
-    pub(crate) cancel: Arc<Notify>,
+    pub cancel: Arc<Notify>,
 }
 
-pub(crate) enum Opened {
+pub enum Opened {
     New,
     Replay,
 }
 
-pub(crate) struct Books {
+pub struct Books {
+    clock: Arc<dyn Clock>,
     inner: Mutex<Inner>,
     max_sessions: usize,
     stream_max: Option<Duration>,
@@ -250,8 +254,19 @@ fn slot_key(nullifier: &str, epoch: &str) -> String {
 }
 
 impl Books {
-    pub(crate) fn new(max_sessions: usize, stream_max: Option<Duration>) -> Self {
+    pub fn new(max_sessions: usize, stream_max: Option<Duration>) -> Self {
+        Self::new_with_clock(max_sessions, stream_max, Arc::new(SystemClock))
+    }
+    fn now(&self) -> Duration {
+        Duration::from_millis(self.clock.monotonic_ms())
+    }
+    pub fn new_with_clock(
+        max_sessions: usize,
+        stream_max: Option<Duration>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         Self {
+            clock,
             inner: Mutex::new(Inner {
                 books: HashMap::new(),
                 by_slot: HashMap::new(),
@@ -262,18 +277,13 @@ impl Books {
         }
     }
 
-    pub(crate) fn stream_max(&self) -> Option<Duration> {
+    pub fn stream_max(&self) -> Option<Duration> {
         self.stream_max
     }
 
     /// Open a book for a verified initialization. An exact replay of a live book is
     /// idempotent; a different digest for the same proof slot is a conflict.
-    pub(crate) fn open(
-        &self,
-        init: &Init,
-        nullifier: &str,
-        epoch: &str,
-    ) -> Result<Opened, &'static str> {
+    pub fn open(&self, init: &Init, nullifier: &str, epoch: &str) -> Result<Opened, &'static str> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let slot = slot_key(nullifier, epoch);
         if let Some(existing) = inner.by_slot.get(&slot) {
@@ -302,8 +312,15 @@ impl Books {
             })
             .collect::<Option<Vec<_>>>()
             .ok_or("session-commitment")?;
-        let now = Instant::now();
+        let now = self.now();
         let policy = init.policy;
+        let shaping = Arc::new(Shaping::new(
+            policy.up_bytes_per_second,
+            policy.up_burst_bytes,
+            policy.down_bytes_per_second,
+            policy.down_burst_bytes,
+        ));
+        let marker = shaping.last_payload();
         inner.books.insert(
             init.digest.clone(),
             Book {
@@ -317,12 +334,9 @@ impl Books {
                 open_streams: 0,
                 pending_connects: 0,
                 streams: HashMap::new(),
-                shaping: Arc::new(Shaping::new(
-                    policy.up_bytes_per_second,
-                    policy.up_burst_bytes,
-                    policy.down_bytes_per_second,
-                    policy.down_burst_bytes,
-                )),
+                shaping,
+                last_activity: now,
+                payload_marker: marker,
             },
         );
         inner.by_slot.insert(slot, init.digest.clone());
@@ -331,18 +345,14 @@ impl Books {
 
     /// Verify the ticket against its commitment and move it UNUSED -> RESERVED, taking one
     /// stream and one pending-connect slot.
-    pub(crate) fn reserve(
-        &self,
-        ticket: &Ticket,
-        target: &str,
-    ) -> Result<Reservation, &'static str> {
+    pub fn reserve(&self, ticket: &Ticket, target: &str) -> Result<Reservation, &'static str> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let stream = inner.next_stream + 1;
         inner.next_stream = stream;
         let Some(book) = inner.books.get_mut(&ticket.book) else {
             return Err("session-unknown");
         };
-        if !book.draining && Instant::now() >= book.expires_at {
+        if !book.draining && self.now() >= book.expires_at {
             Self::expire(book);
         }
         if book.draining {
@@ -401,7 +411,7 @@ impl Books {
     }
 
     /// A definite pre-connect failure: the reservation returns to UNUSED for an exact retry.
-    pub(crate) fn release(&self, reservation: &Reservation) {
+    pub fn release(&self, reservation: &Reservation) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(book) = inner.books.get_mut(&reservation.book) else {
             return;
@@ -419,11 +429,17 @@ impl Books {
     }
 
     /// The commit point, inside the successful upstream connect and before the ack.
-    pub(crate) fn spend(&self, reservation: &Reservation) -> bool {
+    pub fn spend(&self, reservation: &Reservation) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(book) = inner.books.get_mut(&reservation.book) else {
             return false;
         };
+        if self.now() >= book.expires_at {
+            Self::expire(book);
+        }
+        if book.draining {
+            return false;
+        }
         let index = usize::from(reservation.index);
         if !matches!(&book.tickets[index], State::Reserved { stream, .. } if *stream == reservation.stream)
         {
@@ -432,13 +448,13 @@ impl Books {
         book.tickets[index] = State::Spent;
         book.pending_connects = book.pending_connects.saturating_sub(1);
         if let Some(stream) = book.streams.get_mut(&reservation.stream) {
-            stream.established_at = Some(Instant::now());
+            stream.established_at = Some(self.now());
         }
         true
     }
 
     /// Any end of a stream after reservation. A still-pending connect burns its ticket.
-    pub(crate) fn stream_closed(&self, reservation: &Reservation) {
+    pub fn stream_closed(&self, reservation: &Reservation) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(book) = inner.books.get_mut(&reservation.book) else {
             return;
@@ -464,7 +480,7 @@ impl Books {
     }
 
     /// Close every stream of a book now (the shared payload ceiling ran out).
-    pub(crate) fn close_book(&self, digest: &str, reason: &'static str) {
+    pub fn close_book(&self, digest: &str, reason: &'static str) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(book) = inner.books.remove(digest) {
             Self::close(&mut inner, digest, book, reason);
@@ -494,40 +510,49 @@ impl Books {
     }
 
     /// Lifetimes, idle clocks and the per-stream hard cap, checked on a short tick.
-    pub(crate) async fn sweep(self: Arc<Self>) {
+    pub async fn sweep(self: Arc<Self>) {
         loop {
             tokio::time::sleep(SWEEP_INTERVAL).await;
-            let now = Instant::now();
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let mut closing: Vec<(String, &'static str)> = Vec::new();
-            for (digest, book) in inner.books.iter_mut() {
-                if !book.draining && now >= book.expires_at {
-                    Self::expire(book);
-                    if !book.streams.values().any(|s| s.established_at.is_some()) {
-                        closing.push((digest.clone(), "session-expired"));
-                        continue;
-                    }
-                }
-                if now.duration_since(book.shaping.last_payload()) >= book.policy.idle_timeout {
-                    closing.push((digest.clone(), "session-idle"));
+            self.sweep_once();
+        }
+    }
+    pub fn sweep_once(&self) {
+        let now = self.now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut closing: Vec<(String, &'static str)> = Vec::new();
+        for (digest, book) in inner.books.iter_mut() {
+            if now >= book.expires_at {
+                Self::expire(book);
+                if !book.streams.values().any(|s| s.established_at.is_some()) {
+                    closing.push((digest.clone(), "session-expired"));
                     continue;
                 }
-                if let Some(cap) = self.stream_max {
-                    for stream in book.streams.values() {
-                        if stream
-                            .established_at
-                            .is_some_and(|at| now.duration_since(at) >= cap)
-                        {
-                            tracing::debug!(reason = "session-stream-max", "stream closed");
-                            stream.cancel.notify_one();
-                        }
+            }
+            // The relay exposes an opaque activity marker. Measure idle time only on our clock.
+            let marker = book.shaping.last_payload();
+            if marker != book.payload_marker {
+                book.payload_marker = marker;
+                book.last_activity = now;
+            }
+            if now.saturating_sub(book.last_activity) >= book.policy.idle_timeout {
+                closing.push((digest.clone(), "session-idle"));
+                continue;
+            }
+            if let Some(cap) = self.stream_max {
+                for stream in book.streams.values() {
+                    if stream
+                        .established_at
+                        .is_some_and(|at| now.saturating_sub(at) >= cap)
+                    {
+                        tracing::debug!(reason = "session-stream-max", "stream closed");
+                        stream.cancel.notify_one();
                     }
                 }
             }
-            for (digest, reason) in closing {
-                if let Some(book) = inner.books.remove(&digest) {
-                    Self::close(&mut inner, &digest, book, reason);
-                }
+        }
+        for (digest, reason) in closing {
+            if let Some(book) = inner.books.remove(&digest) {
+                Self::close(&mut inner, &digest, book, reason);
             }
         }
     }
@@ -601,7 +626,11 @@ mod tests {
 
     #[test]
     fn tickets_move_through_their_states_under_the_caps() {
-        let books = Books::new(256, None);
+        let books = Books::new_with_clock(
+            256,
+            None,
+            Arc::new(shadenet_service::clock::ManualClock::default()),
+        );
         let (secrets, init) = book();
         assert!(matches!(books.open(&init, "n", "e"), Ok(Opened::New)));
         assert!(matches!(books.open(&init, "n", "e"), Ok(Opened::Replay)));

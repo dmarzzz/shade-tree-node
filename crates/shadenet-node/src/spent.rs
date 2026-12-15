@@ -2,12 +2,15 @@
 //! share per nullifier, an honest-retry window for an exact replay, over-spend detection on a
 //! second distinct share, and a restart snapshot that keeps budgets closed across a restart.
 
+use sha3::{Digest, Sha3_256};
+use shadenet_service::clock::{Clock, SystemClock};
+use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use shadenet_rln::tree::{fr_to_dec, parse_fr};
@@ -15,10 +18,10 @@ use shadenet_rln::tree::{fr_to_dec, parse_fr};
 const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_IMPORTED: usize = 1_000_000;
 
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct Share {
-    pub(crate) x: String,
-    pub(crate) y: String,
+#[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
+pub struct Share {
+    pub x: String,
+    pub y: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -35,6 +38,9 @@ struct Snapshot {
     version: u32,
     entries: Vec<Entry>,
     envs: Vec<(String, u64)>,
+    // A renamed snapshot can coexist with all or part of the previous log.
+    #[serde(default)]
+    through: u64,
 }
 
 struct Seen {
@@ -44,12 +50,30 @@ struct Seen {
     at: u64,
 }
 
+#[derive(Serialize, Deserialize)]
+enum Change {
+    Put(String, Share, String, u64),
+    Slash(String),
+    Sweep(u64),
+}
+
+#[derive(Default)]
+struct Disk {
+    sequence: u64,
+    offset: u64,
+    retry: Vec<Change>,
+}
+
+#[derive(Default)]
 struct Inner {
+    dirty: Vec<Change>,
+    expiry: BTreeMap<u64, Vec<(bool, String)>>,
     seen: HashMap<String, Seen>,
     seen_envelopes: HashMap<String, u64>,
 }
 
-pub(crate) enum Admission {
+#[derive(Debug, PartialEq, Eq)]
+pub enum Admission {
     /// The nullifier's first share on this node.
     First,
     /// An exact replay inside the honest-retry window.
@@ -60,10 +84,11 @@ pub(crate) enum Admission {
     OverSpend { first: Share, second: Share },
 }
 
-pub(crate) struct SpentSet {
+pub struct SpentSet {
     inner: Mutex<Inner>,
     // Serializes snapshot capture and replacement across the timer and shutdown.
-    last_written: Mutex<String>,
+    disk: Mutex<Disk>,
+    clock: Arc<dyn Clock>,
     ttl: Duration,
     replay_window: Duration,
     path: Option<PathBuf>,
@@ -73,25 +98,44 @@ fn legacy_field(value: &str) -> Option<String> {
     parse_fr(value).ok().map(|n| fr_to_dec(&n))
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+impl Inner {
+    fn put(&mut self, n: String, share: Share, key: String, at: u64) {
+        self.expiry
+            .entry(at)
+            .or_default()
+            .extend([(false, n.clone()), (true, key.clone())]);
+        self.seen.insert(
+            n,
+            Seen {
+                xs: HashSet::from([share.x.clone()]),
+                first: share,
+                slashed: false,
+                at,
+            },
+        );
+        self.seen_envelopes.insert(key, at);
+    }
 }
 
 impl SpentSet {
-    pub(crate) fn new(
+    pub fn new(
         epoch_seconds: u64,
         replay_window: Duration,
         path: Option<PathBuf>,
     ) -> Result<Self, String> {
+        Self::new_with_clock(epoch_seconds, replay_window, path, Arc::new(SystemClock))
+    }
+    pub fn new_with_clock(
+        epoch_seconds: u64,
+        replay_window: Duration,
+        path: Option<PathBuf>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, String> {
         let set = Self {
-            inner: Mutex::new(Inner {
-                seen: HashMap::new(),
-                seen_envelopes: HashMap::new(),
-            }),
-            last_written: Mutex::new(String::new()),
-            ttl: Duration::from_secs(2 * epoch_seconds),
+            inner: Mutex::default(),
+            disk: Mutex::default(),
+            clock,
+            ttl: Duration::from_secs(epoch_seconds.saturating_mul(2)),
             replay_window,
             path,
         };
@@ -109,7 +153,7 @@ impl SpentSet {
     }
 
     /// Has this node seen the nullifier already (its first share is held here)?
-    pub(crate) fn is_known(&self, nullifier: &str) -> bool {
+    pub fn is_known(&self, nullifier: &str) -> bool {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -117,21 +161,20 @@ impl SpentSet {
             .contains_key(nullifier)
     }
 
-    pub(crate) fn admit(&self, nullifier: &str, share: Share, nonce: Option<&str>) -> Admission {
+    pub fn admit(&self, nullifier: &str, share: Share, nonce: Option<&str>) -> Admission {
         let envelope_key = format!("{nullifier}|{}|{}", share.x, nonce.unwrap_or(""));
-        let now = now_ms();
+        let now = self.clock.now_ms();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(seen) = inner.seen.get_mut(nullifier) else {
-            inner.seen.insert(
-                nullifier.to_string(),
-                Seen {
-                    xs: HashSet::from([share.x.clone()]),
-                    first: share,
-                    slashed: false,
-                    at: now,
-                },
-            );
-            inner.seen_envelopes.insert(envelope_key, now);
+            if self.path.is_some() {
+                inner.dirty.push(Change::Put(
+                    nullifier.into(),
+                    share.clone(),
+                    envelope_key.clone(),
+                    now,
+                ));
+            }
+            inner.put(nullifier.into(), share, envelope_key, now);
             return Admission::First;
         };
         if seen.slashed {
@@ -152,31 +195,68 @@ impl SpentSet {
             };
         }
         seen.slashed = true;
+        let first = seen.first.clone();
+        if self.path.is_some() {
+            inner.dirty.push(Change::Slash(nullifier.into()));
+        }
         Admission::OverSpend {
-            first: seen.first.clone(),
+            first,
             second: share,
         }
     }
 
     fn sweep(inner: &mut Inner, cutoff: u64) {
-        inner.seen.retain(|_, seen| seen.at >= cutoff);
-        inner.seen_envelopes.retain(|_, at| *at >= cutoff);
+        while inner
+            .expiry
+            .first_key_value()
+            .is_some_and(|(at, _)| *at < cutoff)
+        {
+            let (at, keys) = inner.expiry.pop_first().unwrap();
+            for (env, key) in keys {
+                if env {
+                    if inner.seen_envelopes.get(&key) == Some(&at) {
+                        inner.seen_envelopes.remove(&key);
+                    }
+                } else if inner.seen.get(&key).is_some_and(|v| v.at == at) {
+                    inner.seen.remove(&key);
+                }
+            }
+        }
     }
-
+    fn expire(&self, inner: &mut Inner) {
+        let cutoff = self.cutoff();
+        if inner
+            .expiry
+            .first_key_value()
+            .is_some_and(|(at, _)| *at < cutoff)
+        {
+            Self::sweep(inner, cutoff);
+            if self.path.is_some() {
+                inner.dirty.push(Change::Sweep(cutoff));
+            }
+        }
+    }
     fn cutoff(&self) -> u64 {
-        now_ms().saturating_sub(u64::try_from(self.ttl.as_millis()).unwrap_or(u64::MAX))
+        self.clock
+            .now_ms()
+            .saturating_sub(u64::try_from(self.ttl.as_millis()).unwrap_or(u64::MAX))
     }
 
     fn load(&self) -> Result<(), String> {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        let snapshot: Snapshot = match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Snapshot {
+                through: 0,
+                version: 1,
+                entries: vec![],
+                envs: vec![],
+            },
             Err(e) => return Err(e.to_string()),
         };
-        let snapshot: Snapshot = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+
         if snapshot.version != 1
             || snapshot.entries.len() > MAX_IMPORTED
             || snapshot.envs.len() > MAX_IMPORTED
@@ -186,6 +266,11 @@ impl SpentSet {
         let cutoff = self.cutoff();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut restored = 0;
+        if snapshot.entries.iter().any(|e| e.at < cutoff)
+            || snapshot.envs.iter().any(|(_, at)| *at < cutoff)
+        {
+            inner.dirty.push(Change::Sweep(cutoff));
+        }
         for entry in snapshot.entries.into_iter().take(MAX_IMPORTED) {
             if entry.at < cutoff {
                 continue;
@@ -245,19 +330,96 @@ impl SpentSet {
             }
         }
         tracing::info!("spent set restored: {restored} nullifiers");
+        let mut index = BTreeMap::<_, Vec<_>>::new();
+        for (n, v) in &inner.seen {
+            index.entry(v.at).or_default().push((false, n.clone()));
+        }
+        for (key, at) in &inner.seen_envelopes {
+            index.entry(*at).or_default().push((true, key.clone()));
+        }
+        inner.expiry = index;
+        let mut disk = self.disk.lock().unwrap();
+        disk.sequence = snapshot.through;
+        disk.offset =
+            recover(&wal(path), &mut inner, &mut disk.sequence).map_err(|e| e.to_string())?;
+        self.expire(&mut inner);
         Ok(())
     }
 
-    /// Sweep expired entries and write the snapshot when it changed.
-    fn flush_with(&self, sync: impl FnMut(&File) -> io::Result<()>) {
-        let mut last_written = self.last_written.lock().unwrap_or_else(|e| e.into_inner());
-        let cutoff = self.cutoff();
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Self::sweep(&mut inner, cutoff);
+    /// Call before acknowledging a persistent admission. Failed batches remain pending.
+    pub fn flush_checked(&self) -> io::Result<()> {
+        let mut disk = self.disk.lock().unwrap();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            self.expire(&mut inner);
+            disk.retry.append(&mut inner.dirty);
+        }
         let Some(path) = &self.path else {
-            return;
+            return Ok(());
         };
-        let snapshot = Snapshot {
+        Self::append(path, &mut disk)
+    }
+    fn append(path: &Path, disk: &mut Disk) -> io::Result<()> {
+        if disk.retry.is_empty() {
+            return Ok(());
+        }
+        if !path.try_exists()? {
+            write_private(
+                path,
+                br#"{"version":1,"entries":[],"envs":[]}"#,
+                File::sync_all,
+            )?;
+        }
+        let mut bytes = Vec::new();
+        let mut sequence = disk.sequence;
+        for op in &disk.retry {
+            sequence = sequence
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("WAL sequence exhausted"))?;
+            bytes.push(0x1e); // JSON cannot contain a raw record separator.
+            let start = bytes.len();
+            serde_json::to_writer(&mut bytes, &(sequence, op))?;
+            let tag = Sha3_256::digest(&bytes[start..]);
+            writeln!(bytes, " {}", hex::encode(tag))?;
+        }
+        let mut opts = File::options();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(wal(path))?;
+        // Roll back any partial batch from a failed write or sync before retrying.
+        if file.metadata()?.len() < disk.offset {
+            return Err(io::Error::other("short WAL"));
+        }
+        file.set_len(disk.offset)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        if disk.offset == 0 {
+            File::open(parent(path))?.sync_all()?;
+        }
+        disk.offset += bytes.len() as u64;
+        disk.sequence = sequence;
+        disk.retry.clear();
+        Ok(())
+    }
+    pub fn compact(&self) -> io::Result<()> {
+        self.compact_with(File::sync_all)
+    }
+    fn compact_with(&self, sync: impl FnMut(&File) -> io::Result<()>) -> io::Result<()> {
+        let mut disk = self.disk.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
+        self.expire(&mut inner);
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        // Capture the same prefix in both formats before replacing the snapshot.
+        disk.retry.append(&mut inner.dirty);
+        let mut snapshot = Snapshot {
+            through: 0,
             version: 1,
             entries: inner
                 .seen
@@ -277,40 +439,106 @@ impl SpentSet {
                 .collect(),
         };
         drop(inner);
-        let body = match serde_json::to_string(&snapshot) {
-            Ok(body) => body,
-            Err(e) => {
-                tracing::warn!("spent set snapshot not serialised: {e}");
-                return;
-            }
-        };
-        if body == *last_written {
-            return;
+        Self::append(path, &mut disk)?;
+        snapshot.through = disk.sequence;
+        write_private(path, &serde_json::to_vec(&snapshot)?, sync)?;
+        if disk.offset != 0 {
+            let file = File::options().write(true).open(wal(path))?;
+            file.set_len(0)?;
+            disk.offset = 0;
+            file.sync_all()?;
         }
-        if let Err(e) = write_private(path, body.as_bytes(), sync) {
-            last_written.clear();
-            tracing::warn!("spent set snapshot write failed: {e}");
-            return;
-        }
-        *last_written = body;
+        Ok(())
     }
-
-    pub(crate) async fn flush(self: &Arc<Self>) {
+    pub async fn flush(self: &Arc<Self>) {
         let spent = Arc::clone(self);
-        if let Err(e) = tokio::task::spawn_blocking(move || spent.flush_with(File::sync_all)).await
+        if let Err(e) = tokio::task::spawn_blocking(move || {
+            if let Err(e) = spent.flush_checked() {
+                tracing::warn!("spent flush failed: {e}");
+            }
+        })
+        .await
         {
             tracing::warn!("spent set flush worker failed: {e}");
         }
     }
 
-    pub(crate) async fn flush_periodically(self: Arc<Self>) {
+    pub async fn flush_periodically(self: Arc<Self>) {
         loop {
             tokio::time::sleep(FLUSH_INTERVAL).await;
             self.flush().await;
+            if self.disk.lock().unwrap().offset >= 16 * 1024 * 1024 {
+                let set = self.clone();
+                if !matches!(
+                    tokio::task::spawn_blocking(move || set.compact()).await,
+                    Ok(Ok(()))
+                ) {
+                    tracing::warn!("spent compaction failed");
+                }
+            }
         }
     }
 }
 
+fn wal(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".wal");
+    name.into()
+}
+fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+fn recover(path: &Path, inner: &mut Inner, sequence: &mut u64) -> io::Result<u64> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut offset = 0;
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        let valid = line.strip_suffix(b"\n").and_then(|l| {
+            let i = l.iter().rposition(|b| *b == b' ')?;
+            let body = l[..i].strip_prefix(&[0x1e])?;
+            (hex::encode(Sha3_256::digest(body)).as_bytes() == &l[i + 1..]).then_some(body)
+        });
+        let Some(body) = valid else {
+            if offset + line.len() != bytes.len() || line[1..].contains(&0x1e) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "corrupt interior WAL frame",
+                ));
+            }
+            let f = File::options().write(true).open(path)?;
+            f.set_len(offset as u64)?;
+            f.sync_all()?;
+            break;
+        };
+        offset += line.len();
+        let (id, op): (u64, Change) = serde_json::from_slice(body)?;
+        if id <= *sequence {
+            continue;
+        }
+        if id != *sequence + 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WAL sequence gap",
+            ));
+        }
+        *sequence = id;
+        match op {
+            Change::Put(n, share, key, at) => inner.put(n, share, key, at),
+            Change::Slash(n) => {
+                if let Some(v) = inner.seen.get_mut(&n) {
+                    v.slashed = true;
+                }
+            }
+            Change::Sweep(c) => SpentSet::sweep(inner, c),
+        }
+    }
+    Ok(offset as u64)
+}
 fn write_private(
     path: &Path,
     body: &[u8],
@@ -396,7 +624,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("spent-v1-{}.json", std::process::id()));
         let mut snapshot: Snapshot =
             serde_json::from_str(include_str!("../../../testdata/spent-v1.json")).unwrap();
-        let now = now_ms();
+        let now = SystemClock.now_ms();
         for e in &mut snapshot.entries {
             e.at = now - e.at;
         }
@@ -439,12 +667,12 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("spent-set.json");
             let set = set_for_test(120, Duration::ZERO, Some(path.clone()));
-            set.flush_with(File::sync_all);
+            let _ = set.compact();
             let previous = std::fs::read(&path).unwrap();
             set.admit("11", share("1"), None);
 
             let mut calls = Vec::new();
-            set.flush_with(|fd| {
+            let _ = set.compact_with(|fd| {
                 assert!(
                     set.inner.try_lock().is_ok(),
                     "disk I/O held the admission lock"
@@ -466,7 +694,7 @@ mod tests {
                 assert_eq!(calls, ["file"]);
                 assert_eq!(installed, previous);
                 // The changed state must be retried even without a new admission.
-                set.flush_with(File::sync_all);
+                let _ = set.compact();
                 assert_ne!(std::fs::read(&path).unwrap(), previous);
             } else {
                 assert_eq!(calls, ["file", "directory"]);
@@ -474,10 +702,15 @@ mod tests {
                 // Expire the new entry. The desired state now matches the last successful
                 // flush, but the rename installed different bytes before the sync failed.
                 SpentSet::sweep(&mut set.inner.lock().unwrap(), u64::MAX);
-                set.flush_with(File::sync_all);
-                assert_eq!(std::fs::read(&path).unwrap(), previous);
+                let _ = set.compact();
+                assert!(
+                    serde_json::from_slice::<Snapshot>(&std::fs::read(&path).unwrap())
+                        .unwrap()
+                        .entries
+                        .is_empty()
+                );
             }
-            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+            assert!(std::fs::read_dir(dir.path()).unwrap().count() <= 2);
         }
     }
 
@@ -487,12 +720,12 @@ mod tests {
         let path = dir.path().join("spent-set.json");
         let set = set_for_test(120, Duration::ZERO, Some(path.clone()));
         std::fs::create_dir(&path).unwrap();
-        set.flush_with(File::sync_all);
+        let _ = set.compact();
         assert!(path.is_dir());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(std::fs::read_dir(dir.path()).unwrap().count() <= 2);
 
         std::fs::remove_dir(&path).unwrap();
-        set.flush_with(File::sync_all);
+        let _ = set.compact();
         let snapshot: Snapshot = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(snapshot.version, 1);
         #[cfg(unix)]
@@ -512,7 +745,7 @@ mod tests {
             set.admit("11", share("1"), Some("a")),
             Admission::First
         ));
-        set.flush_with(File::sync_all);
+        let _ = set.compact();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("{\"version\":1,\"entries\":[{\"n\":\"11\",\"xs\":[\"1\"],\"first\":{\"x\":\"1\",\"y\":\"9\"},\"slashed\":false,\"at\":"));
         assert!(text.contains("\"envs\":[[\"11|1|a\","));

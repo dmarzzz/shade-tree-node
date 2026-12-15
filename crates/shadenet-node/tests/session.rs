@@ -454,3 +454,116 @@ fn sessions_are_unsupported_without_an_identity() {
         "{\"ok\":false,\"err\":\"session-unsupported\"}\n"
     );
 }
+
+mod deterministic {
+    use super::*;
+    use shadenet_node::det::*;
+    use std::sync::Arc;
+    static POLICY: Policy = Policy {
+        class: "research-v1",
+        tickets: 6,
+        max_payload_bytes: 10,
+        lifetime: Duration::from_millis(100),
+        idle_timeout: Duration::from_secs(1),
+        max_concurrent_streams: 2,
+        max_pending_connects: 1,
+        up_bytes_per_second: 100,
+        down_bytes_per_second: 100,
+        up_burst_bytes: 100,
+        down_burst_bytes: 100,
+    };
+    fn fixture() -> (Books, Arc<ManualClock>, Vec<Ticket>) {
+        let clock = Arc::new(ManualClock::new(1000));
+        let books = Books::new_with_clock(1, Some(Duration::from_millis(150)), clock.clone());
+        let secrets: Vec<_> = (1..=6u8).map(|x| [x; 32]).collect();
+        let built = build_ticket_book(&secrets).unwrap();
+        let mut init=validate_init(&json!({"v":1,"class":"research-v1","gateway":onion(),"nonce":"00112233445566778899aabbccddeeff","ticketCommitments":built.commitments,"ticketBookDigest":built.ticket_book_digest})).unwrap();
+        init.policy = &POLICY;
+        books.open(&init, "1", "2").unwrap();
+        let tickets = secrets
+            .into_iter()
+            .enumerate()
+            .map(|(i, secret)| Ticket {
+                index: i as u16,
+                secret,
+                book: init.digest.clone(),
+                request_nonce: "01".repeat(16),
+            })
+            .collect();
+        (books, clock, tickets)
+    }
+    #[tokio::test]
+    async fn caps_and_payload_limit_close_the_whole_book() {
+        let (b, _, t) = fixture();
+        let reserve = |i: usize| b.reserve(&t[i], "example.com:443");
+        let a = reserve(0).unwrap();
+        assert_eq!(reserve(1).err(), Some("session-pending"));
+        assert!(b.spend(&a));
+        assert!(!b.spend(&a));
+        assert_eq!(reserve(0).err(), Some("ticket-spent"));
+        let d = reserve(1).unwrap();
+        assert!(b.spend(&d));
+        assert_eq!(reserve(2).err(), Some("session-streams"));
+        // The relay owns byte accounting and reports exhaustion to Books.
+        assert_eq!(
+            class_policy("research-v1").unwrap().max_payload_bytes,
+            41_943_040
+        );
+        b.close_book(&a.book, "payload-limit");
+        for r in [a, d] {
+            tokio::time::timeout(Duration::ZERO, r.cancel.notified())
+                .await
+                .unwrap();
+        }
+        assert_eq!(reserve(2).err(), Some("session-unknown"));
+    }
+    #[tokio::test]
+    async fn expiry_drains_active_stream_until_monotonic_cap() {
+        let (b, c, t) = fixture();
+        let reserve = |i: usize| b.reserve(&t[i], "example.com:443");
+        let a = reserve(0).unwrap();
+        assert!(b.spend(&a));
+        for wall in [u64::MAX, 0] {
+            c.set_wall_ms(wall);
+            b.sweep_once();
+            let r = reserve(1).unwrap();
+            b.release(&r);
+        }
+        c.advance_ms(99);
+        let pending = reserve(1).unwrap();
+        c.advance_ms(1);
+        b.sweep_once();
+        assert_eq!(reserve(2).err(), Some("session-expired"));
+        tokio::time::timeout(Duration::ZERO, pending.cancel.notified())
+            .await
+            .unwrap();
+        assert!(tokio::time::timeout(Duration::ZERO, a.cancel.notified())
+            .await
+            .is_err());
+        c.advance_ms(50);
+        b.sweep_once();
+        tokio::time::timeout(Duration::ZERO, a.cancel.notified())
+            .await
+            .unwrap();
+        b.stream_closed(&a);
+        assert_eq!(reserve(2).err(), Some("session-unknown"));
+    }
+}
+
+#[test]
+fn a_session_ticket_obeys_the_combined_byte_ceiling() {
+    let node = Node::spawn(sink(), &[("SHADE_TREE_TUNNEL_MAX_PAYLOAD_BYTES", "8")]);
+    let session = open_session("research-v2", 0, 1, epoch_now());
+    assert!(node
+        .ack(&init_envelope(&session))
+        .starts_with("{\"ok\":true"));
+    let ticket = ticket_envelope(
+        &session,
+        0,
+        &sink().target(),
+        "0123456789abcdef0123456789abcdef",
+    );
+    let (ack, stream) = node.open(&ticket, b"ping");
+    assert_eq!(ack, "{\"ok\":true}\n");
+    assert_eq!(read_all(stream), b"ok:p");
+}
