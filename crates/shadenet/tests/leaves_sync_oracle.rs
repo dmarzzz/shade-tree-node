@@ -18,6 +18,8 @@ struct Chain {
     missing: Option<usize>,
     mismatch: usize,
     reject_hash: bool,
+    active_error: Option<Value>,
+    sibling_pages: usize,
     numeric_calls: usize,
     slots: u64,
     live: u64,
@@ -86,12 +88,23 @@ impl Chain {
                 if self.prune.is_some_and(|width| b - a + 1 > width) {
                     return json!([]);
                 }
-                json!(self
+                let mut page: Vec<_> = self
                     .logs
                     .iter()
                     .rev()
                     .filter(|l| (a..=b).contains(&number(&l["blockNumber"])))
-                    .collect::<Vec<_>>())
+                    .cloned()
+                    .collect();
+                if self.sibling_pages > 0 {
+                    self.sibling_pages -= 1;
+                    for log in &mut page {
+                        if number(&log["blockNumber"]) == b {
+                            log["blockHash"] = json!(format!("0x{:064x}", 0xbb));
+                            log["topics"][1] = json!("0x99");
+                        }
+                    }
+                }
+                Value::Array(page)
             }
             _ => panic!(),
         }
@@ -119,14 +132,31 @@ fn serve(chain: Arc<Mutex<Chain>>) -> String {
             reader.read_exact(&mut buf).unwrap();
             let q: Value = serde_json::from_slice(&buf).unwrap();
             let body = {
-                let mut c=chain.lock().unwrap();
-                let call=q["method"]=="eth_call";
-                let at=&q["params"][1];
-                if call && at.is_string(){c.numeric_calls+=1;}
-                if call && at.is_object(){assert_eq!(at["blockHash"],format!("0x{:064x}",c.hashes.last().unwrap()));}
-                if call && c.reject_hash && at.is_object(){json!({"id":q["id"],"jsonrpc":"2.0","error":{"code":-32602,"message":"invalid params"}})} else {
-                json!({"id":q["id"],"jsonrpc":"2.0","result":c.reply(&q)})}
-            }.to_string();
+                let mut c = chain.lock().unwrap();
+                let call = q["method"] == "eth_call";
+                let at = &q["params"][1];
+                let mut error = None;
+                if call && at.is_string() {
+                    c.numeric_calls += 1;
+                }
+                if call && at.is_object() {
+                    assert_eq!(
+                        at["blockHash"],
+                        format!("0x{:064x}", c.hashes.last().unwrap())
+                    );
+                    if c.reject_hash {
+                        error = Some(json!({"code":-32602,"message":"invalid params"}));
+                    } else if q["params"][0]["data"] == ACTIVE_COUNT_SELECTOR {
+                        error = c.active_error.clone();
+                    }
+                }
+                if let Some(error) = error {
+                    json!({"id":q["id"],"jsonrpc":"2.0","error":error})
+                } else {
+                    json!({"id":q["id"],"jsonrpc":"2.0","result":c.reply(&q)})
+                }
+            }
+            .to_string();
             write!(
                 socket,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -404,6 +434,93 @@ fn pool_header_fallbacks_and_bounded_reorg_retry() {
         c.numeric_calls = 0;
     }
     fetch("latest").unwrap();
+    assert_eq!(state.lock().unwrap().numeric_calls, 2);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn sibling_tip_logs_retry_cold_without_overwriting_checkpoint() {
+    let state = Arc::new(Mutex::new(Chain {
+        hashes: vec![1],
+        counters: true,
+        ..Default::default()
+    }));
+    let url = serve(state.clone());
+    let path = std::env::temp_dir().join(format!("sibling-oracle-{}.json", std::process::id()));
+    let fetch = || {
+        fetch_members_incremental(
+            &url,
+            "0x1111111111111111111111111111111111111111",
+            1,
+            "latest",
+            1,
+            Some(1),
+            &path,
+        )
+    };
+    fetch().unwrap();
+    let saved = fs::read(&path).unwrap();
+    {
+        let mut c = state.lock().unwrap();
+        c.hashes.push(0xaa);
+        c.event(42, true);
+        for log in &mut c.logs {
+            log["blockHash"] = json!(format!("0x{:064X}", 0xaa));
+        }
+        c.sibling_pages = 2;
+        c.starts.clear();
+    }
+    assert!(fetch().unwrap_err().contains("conflicting tip log"));
+    assert_eq!(fs::read(&path).unwrap(), saved);
+    {
+        let mut c = state.lock().unwrap();
+        assert_eq!(c.starts, [2, 1]);
+        c.starts.clear();
+        c.sibling_pages = 1;
+    }
+    let cp = fetch().unwrap();
+    let c = state.lock().unwrap();
+    assert_eq!(c.starts, [2, 1]);
+    assert_eq!(
+        cp.members,
+        reconstruct(&c.logs, 1).unwrap().document.members
+    );
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn missing_hash_never_downgrades_counter_pair() {
+    let state = Arc::new(Mutex::new(Chain {
+        hashes: vec![1],
+        counters: true,
+        ..Default::default()
+    }));
+    let url = serve(state.clone());
+    let path = std::env::temp_dir().join(format!("counter-oracle-{}.json", std::process::id()));
+    let fetch = || {
+        fetch_members_incremental(
+            &url,
+            "0x1111111111111111111111111111111111111111",
+            1,
+            "latest",
+            1,
+            Some(1),
+            &path,
+        )
+    };
+    for (code, message) in [
+        (-32001, "resource unavailable"),
+        (-32000, "unknown block"),
+        (-32602, "invalid params: header not found"),
+        (-32000, "block not found"),
+    ] {
+        state.lock().unwrap().active_error = Some(json!({"code":code,"message":message}));
+        assert!(fetch().unwrap_err().contains(message));
+        assert_eq!(state.lock().unwrap().numeric_calls, 0);
+        assert!(!path.exists());
+    }
+    state.lock().unwrap().active_error = Some(json!({"code":-32602,"message":"invalid params"}));
+    fetch().unwrap();
     assert_eq!(state.lock().unwrap().numeric_calls, 2);
     fs::remove_file(path).unwrap();
 }

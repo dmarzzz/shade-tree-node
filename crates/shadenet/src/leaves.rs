@@ -63,24 +63,63 @@ fn contract_counters(
     block: &str,
     target: &str,
 ) -> Result<Option<(u64, u64)>, String> {
+    // Retry the entire pair, never combine values from different selectors of block state.
+    if !target.is_empty() {
+        match read_counters(rpc, address, json!({"blockHash":target})) {
+            Err(error) if unsupported_hash_parameter(&error) => (),
+            result => return result,
+        }
+    }
+    read_counters(rpc, address, json!(block))
+}
+
+fn unsupported_hash_parameter(error: &str) -> bool {
+    let Some(raw) = error.strip_prefix("eth_call: RPC error ") else {
+        return false;
+    };
+    let Ok(details) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    let message = details["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    // Some providers report missing blocks as invalid parameters.
+    if details["code"] == -32001
+        || [
+            "not found",
+            "unknown block",
+            "unknown header",
+            "missing block",
+            "missing header",
+            "not available",
+            "does not exist",
+        ]
+        .iter()
+        .any(|text| message.contains(text))
+    {
+        return false;
+    }
+    details["code"] == -32602
+        || [
+            "invalid params",
+            "unmarshal",
+            "cannot decode",
+            "invalid argument",
+            "invalid type",
+            "unsupported block identifier",
+        ]
+        .iter()
+        .any(|text| message.contains(text))
+}
+
+fn read_counters(rpc: &mut Rpc, address: &str, at: Value) -> Result<Option<(u64, u64)>, String> {
     let mut counters = [0u64; 2];
     for (slot, selector) in [NEXT_INDEX_SELECTOR, ACTIVE_COUNT_SELECTOR]
         .iter()
         .enumerate()
     {
-        let mut call =
-            |at: Value| rpc.call("eth_call", json!([{ "to": address, "data": selector }, at]));
-        let result = if target.is_empty() {
-            call(json!(block))
-        } else {
-            call(json!({"blockHash":target})).or_else(|error| {
-                if error.to_ascii_lowercase().contains("revert") {
-                    Err(error)
-                } else {
-                    call(json!(block))
-                }
-            })
-        };
+        let result = rpc.call("eth_call", json!([{ "to": address, "data": selector }, at]));
         let word = match result {
             Ok(Value::String(word)) => word,
             Ok(_) => return Ok(None),
@@ -327,6 +366,31 @@ pub(crate) fn sync(
         let mut chunk = 10_000u64;
         loop {
             let logs = scan_logs(&mut rpc, &address, start, to, &mut chunk)?;
+            // A stable header does not guarantee that the log backend saw the same tip.
+            if !target.is_empty()
+                && logs.iter().any(|log| {
+                    let Some(hash) = log.get("blockHash") else {
+                        return false;
+                    };
+                    let height = log["blockNumber"].as_str().and_then(|n| {
+                        let digits = n
+                            .strip_prefix("0x")
+                            .or_else(|| n.strip_prefix("0X"))
+                            .unwrap_or(n);
+                        u64::from_str_radix(digits, 16).ok()
+                    });
+                    height == Some(to)
+                        && !hash
+                            .as_str()
+                            .is_some_and(|h| h.eq_ignore_ascii_case(&target))
+                })
+            {
+                if retry {
+                    return Err("chain changed during member scan: conflicting tip log".into());
+                }
+                retry = true;
+                continue 'scan;
+            }
             let replayed = match prefix {
                 Some(cp) => apply_logs_incremental(cp, &logs, to, target.clone())
                     .map(|cp| cp.to_discovered()),
