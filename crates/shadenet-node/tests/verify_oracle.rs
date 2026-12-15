@@ -83,12 +83,28 @@ fn wire() {
 #[test]
 fn coordinates() {
     let mut p = envelope(0, 42)["proof"]["snarkProof"]["proof"].clone();
+    let mut vk: Value =
+        serde_json::from_str(include_str!("../../../circuits/rln/verification_key.json")).unwrap();
     let original = parse_proof(&p).unwrap();
     let m = BigUint::from(Fq::MODULUS);
     let x = p["pi_a"][0].as_str().unwrap().to_owned();
     for s in [
         x.clone(),
         format!("000{x}"),
+        format!("+{x}"),
+        format!("+0__{x}_"),
+        format!("+0_{}", m),
+        format!("{}x", "9".repeat(100)),
+        "+123".into(),
+        "1_234".into(),
+        "+0_001".into(),
+        "+".into(),
+        "_".into(),
+        "_1".into(),
+        "+_".into(),
+        "++1".into(),
+        "-1".into(),
+        "1 ".into(),
         (&m - 1u32).to_string(),
         m.to_string(),
         "9".repeat(100),
@@ -101,20 +117,28 @@ fn coordinates() {
     ] {
         p["pi_a"][0] = json!(s);
         let result = parse_proof(&p);
-        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-            assert!(matches!(result, Err(Error::NotDecimal { .. })));
-            continue;
+        vk["vk_alpha_1"] = p["pi_a"].clone();
+        let key_result = VerifyingKey::parse(&vk);
+        if s.contains(['+', '_']) {
+            assert!(canonical_scalar(&s).is_none());
         }
-        let n = BigUint::parse_bytes(s.as_bytes(), 10).unwrap();
+        let Some(n) = BigUint::parse_bytes(s.as_bytes(), 10) else {
+            assert!(matches!(result, Err(Error::NotDecimal { .. })));
+            assert!(matches!(key_result, Err(Error::NotDecimal { .. })));
+            continue;
+        };
         if n >= m {
             assert!(matches!(result, Err(Error::OutOfField { .. })));
+            assert!(matches!(key_result, Err(Error::OutOfField { .. })));
             continue;
         }
         let a = G1Affine::new_unchecked(Fq::from(n), original.a.y);
         if a.is_on_curve() {
             assert_eq!(result.unwrap().a, a);
+            assert!(key_result.is_ok());
         } else {
             assert!(matches!(result, Err(Error::NotG1 { .. })));
+            assert!(matches!(key_result, Err(Error::NotG1 { .. })));
         }
     }
     p["pi_a"][2] = json!("0");
@@ -351,5 +375,40 @@ fn receipts() {
         receipt.ok = true;
         receipt.sig = Some("00".repeat(64));
         assert!(check(&receipt).is_err());
+    }
+}
+
+#[test]
+fn sparse_regrowth_and_concurrent_publication() {
+    let f = tempfile::NamedTempFile::new().unwrap();
+    let write = |n: u64| {
+        let leaves: Vec<_> = (1..=n).map(Fr::from).collect();
+        std::fs::write(
+            f.path(),
+            json!({"members":leaves.iter().map(fr_to_dec).collect::<Vec<_>>()}).to_string(),
+        )
+        .unwrap();
+        fr_to_dec(&MerkleTree::new(&1u32.into(), 20, &leaves).root())
+    };
+    let mut old = write(32);
+    let set = MemberSet::load(f.path().into(), 1u32.into()).unwrap();
+    for n in [28, 32, 256] {
+        let new = write(n);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| set.reload_now().unwrap());
+            while !writer.is_finished() {
+                let root = set.root();
+                assert!(root == old || root == new);
+                std::thread::yield_now();
+            }
+            writer.join().unwrap();
+        });
+        assert_eq!(set.root(), new);
+        assert_eq!(set.has_leaf("32"), n >= 32);
+        std::fs::write(f.path(), br#"{"members":["999","bad"]}"#).unwrap();
+        assert!(set.reload_now().is_err());
+        assert_eq!(set.root(), new);
+        assert!(set.has_leaf("1") && !set.has_leaf("999"));
+        old = new;
     }
 }

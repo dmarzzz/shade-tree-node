@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 use ark_bn254::Fr;
@@ -22,10 +22,14 @@ struct MembersFile {
     members: Vec<String>,
 }
 
-struct State {
+struct WorkingTree {
     tree: MerkleTree,
     slots: usize,
     ordered: Vec<Fr>,
+}
+
+struct State {
+    generation: u64,
     root: String,
     leaves: HashSet<String>,
     modified: Option<SystemTime>,
@@ -34,6 +38,7 @@ struct State {
 pub struct MemberSet {
     path: PathBuf,
     rln_identifier: BigUint,
+    reload: Mutex<WorkingTree>,
     state: RwLock<State>,
 }
 
@@ -44,9 +49,7 @@ impl MemberSet {
         let state = State {
             root: fr_to_dec(&tree.root()),
             leaves: ordered.iter().map(fr_to_dec).collect(),
-            slots: ordered.len(),
-            tree,
-            ordered,
+            generation: 0,
             modified,
         };
         tracing::info!(
@@ -57,6 +60,11 @@ impl MemberSet {
         Ok(Self {
             path,
             rln_identifier,
+            reload: Mutex::new(WorkingTree {
+                slots: ordered.len(),
+                tree,
+                ordered,
+            }),
             state: RwLock::new(state),
         })
     }
@@ -101,9 +109,30 @@ impl MemberSet {
         self.state.read().unwrap_or_else(|e| e.into_inner()).root == root
     }
     pub fn reload_now(&self) -> Result<(), Error> {
-        let (ordered, modified) = read(&self.path)?;
-        let leaves = ordered.iter().map(fr_to_dec).collect::<HashSet<_>>();
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        // Read without locks. Retry stale snapshots if another writer published
+        // during I/O. Only writers contend for the persistent tree.
+        let (mut state, generation, ordered, modified, leaves, rebuild) = loop {
+            let generation = self
+                .state
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .generation;
+            let (ordered, modified) = read(&self.path)?;
+            let leaves = ordered.iter().map(fr_to_dec).collect::<HashSet<_>>();
+            let lock = self.reload.lock();
+            // A panic could have left a path partially updated.
+            let rebuild = lock.is_err();
+            let guard = lock.unwrap_or_else(|e| e.into_inner());
+            if self
+                .state
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .generation
+                == generation
+            {
+                break (guard, generation, ordered, modified, leaves, rebuild);
+            }
+        };
         let old = state.ordered.len();
         let edits = ordered
             .iter()
@@ -112,7 +141,8 @@ impl MemberSet {
             .count();
         // Trailing group-zero slots are equivalent to absent children. Reuse
         // them on regrowth, but compact after a large contraction.
-        if edits + ordered.len().abs_diff(old) <= (ordered.len() / 4).max(1)
+        if !rebuild
+            && edits + ordered.len().abs_diff(old) <= (ordered.len() / 4).max(1)
             && state.slots <= ordered.len().saturating_mul(2).max(1)
         {
             for i in ordered.len()..old {
@@ -130,11 +160,22 @@ impl MemberSet {
             state.slots = ordered.len();
             state.tree = MerkleTree::new(&self.rln_identifier, TREE_DEPTH, &ordered);
         }
-        state.root = fr_to_dec(&state.tree.root());
         state.ordered = ordered;
-        state.leaves = leaves;
-        state.modified = modified;
-        tracing::info!("invited member set reloaded: {} leaves", state.leaves.len());
+        let count = leaves.len();
+        let next = State {
+            generation: generation + 1,
+            root: fr_to_dec(&state.tree.root()),
+            leaves,
+            modified,
+        };
+        let previous = {
+            let mut published = self.state.write().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *published, next)
+        };
+        self.reload.clear_poison();
+        drop(state);
+        drop(previous);
+        tracing::info!("invited member set reloaded: {} leaves", count);
         Ok(())
     }
 }

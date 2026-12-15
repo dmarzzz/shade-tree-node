@@ -82,7 +82,11 @@ fn dec_to_fq(value: &serde_json::Value, what: &str, coordinate: &str) -> Result<
     let value = value.as_str().ok_or_else(|| Error::NotDecimal {
         what: format!("{what}.{coordinate}"),
     })?;
-    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+    // Match BigUint decimal syntax, including repeated and trailing separators.
+    let value = value.strip_prefix('+').unwrap_or(value);
+    if !value.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        || !value.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+    {
         return Err(Error::NotDecimal {
             what: format!("{what}.{coordinate}"),
         });
@@ -96,7 +100,7 @@ fn dec_to_fq(value: &serde_json::Value, what: &str, coordinate: &str) -> Result<
 // malformed input is still reported as a syntax error.
 fn decimal<F: PrimeField<BigInt = BigInt<4>>>(value: &str) -> Option<F> {
     let mut limbs = [0u64; 4];
-    for digit in value.bytes() {
+    for digit in value.bytes().filter(|&b| b != b'_') {
         let mut carry = u128::from(digit - b'0');
         for limb in &mut limbs {
             carry += u128::from(*limb) * 10;

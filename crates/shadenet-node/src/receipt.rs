@@ -51,6 +51,7 @@ impl Signer {
             seed,
         }
     }
+    /// The same key signs announces and telemetry reports too.
     pub(crate) fn seed(&self) -> &[u8; 32] {
         &self.seed
     }
