@@ -220,7 +220,7 @@ function fakeRpc({ logs, cap, head, storage = "0x0", message = (c) => `exceed ma
         const tag = j.params[0];
         blockTags.push(tag);
         const n = tag === "latest" || tag === "finalized" ? state.head : Number(BigInt(tag));
-        return reply(n == null ? null : { number: "0x" + n.toString(16), stateRoot: "0x" + "00".repeat(32) });
+        return reply(n == null ? null : { number: "0x" + n.toString(16), hash: "0x" + n.toString(16).padStart(64, "0"), parentHash: "0x" + (n - 1).toString(16).padStart(64, "0"), stateRoot: "0x" + "00".repeat(32) });
       }
       if (j.method === "eth_getLogs") {
         const f = j.params[0];
@@ -233,6 +233,7 @@ function fakeRpc({ logs, cap, head, storage = "0x0", message = (c) => `exceed ma
         if (resultCap != null && hit.length > resultCap) return reply(null, { code: -32005, message: `query returned more than ${resultCap} results. Try with this block range [0x${from.toString(16)}, 0x${to.toString(16)}]` });
         return reply(hit);
       }
+      if (j.method === "eth_call") return reply("0x");
       if (j.method === "eth_getStorageAt") return reply(state.storage);
       reply(null);
     });

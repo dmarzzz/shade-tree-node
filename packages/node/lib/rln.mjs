@@ -194,8 +194,14 @@ function modInv(a) {
 
 // externalNullifier(epoch) = Poseidon(epoch, rlnIdentifier): the per-EPOCH binding
 // (NOT per-slot). rlnjs computes it the same way; this is what verifyEnvelope checks cheap.
+const epochNullifiers = new Map();
 export function externalNullifierFor(epoch) {
-  return calculateExternalNullifier(toField(epoch), RLN_IDENTIFIER);
+  const key = toField(epoch);
+  if (epochNullifiers.has(key)) return epochNullifiers.get(key);
+  const value = calculateExternalNullifier(key, RLN_IDENTIFIER);
+  if (epochNullifiers.size >= 8) epochNullifiers.delete(epochNullifiers.keys().next().value);
+  epochNullifiers.set(key, value);
+  return value;
 }
 
 // The request-bound RLN message. rlnjs hashes a STRING message into the circuit's public

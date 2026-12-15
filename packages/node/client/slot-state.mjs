@@ -168,7 +168,8 @@ function saveState(path, state) {
 
 function acquireLock(path, timeoutMs) {
   const lockPath = `${path}.lock`;
-  const deadline = Date.now() + timeoutMs;
+  // EEXIST includes the Rust regular-file fence. Never reclaim either type.
+  const deadline = performance.now() + timeoutMs;
   for (;;) {
     try {
       mkdirSync(lockPath, { mode: 0o700 });
@@ -177,7 +178,7 @@ function acquireLock(path, timeoutMs) {
       if (cause?.code !== "EEXIST") {
         throw stateError("SHADE_TREE_SLOT_STATE_UNAVAILABLE", path, "lock cannot be created", cause);
       }
-      if (Date.now() >= deadline) {
+      if (performance.now() >= deadline) {
         throw stateError("SHADE_TREE_SLOT_STATE_LOCKED", path, `remained locked for ${timeoutMs}ms`, cause);
       }
       // The critical section is a few local filesystem operations. A bounded synchronous
