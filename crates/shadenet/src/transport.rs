@@ -540,7 +540,7 @@ impl Client {
         gateway: &Gateway,
         retry: bool,
     ) -> Result<BoxStream, String> {
-        tokio::time::timeout(self.dial_timeout, async {
+        let dial = async {
             match dialer.dial(gateway).await {
                 Ok(stream) => Ok(stream),
                 Err(first) if retry && matches!(gateway, Gateway::Onion { .. }) => {
@@ -552,7 +552,10 @@ impl Client {
                 }
                 Err(error) => Err(error),
             }
-        }).await.map_err(|_|format!("dial timed out after {:?}",self.dial_timeout))?
+        };
+        tokio::time::timeout(self.dial_timeout, dial)
+            .await
+            .map_err(|_| format!("dial timed out after {:?}", self.dial_timeout))?
     }
 
     /// Number of successful Arti bootstraps performed by this client. It is

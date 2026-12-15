@@ -163,7 +163,7 @@ impl Default for SessionPool {
 }
 
 // Bound retained secrets even if callers hold every spend until expiry.
-const MAX_GENERATIONS: usize = 64;
+pub(crate) const MAX_GENERATIONS: usize = 64;
 
 pub struct SessionPool {
     clock: Arc<dyn SessionClock>,

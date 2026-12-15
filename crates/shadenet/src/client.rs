@@ -1826,9 +1826,10 @@ impl Client {
         &self,
         target: &str,
         gateways: &[Gateway],
-        mut retry_successor: bool,
+        gated: bool,
     ) -> Result<Option<Tunnel>, Error> {
         let onions: Vec<String> = gateways.iter().filter_map(Self::onion_of).collect();
+        let mut rejected = Vec::new();
         loop {
             let Some(ticket) = self.sessions.take(&onions) else {
                 return Ok(None);
@@ -1873,12 +1874,19 @@ impl Client {
                         .to_string();
                     tracing::debug!(%reason, ticket = ticket.index, "ticket refused");
                     if crate::session::refusal_drops_book(&reason) {
-                        // The gate owner can spend a different generation once before proving.
-                        if self.sessions.forget_ticket_book(&ticket) && retry_successor {
-                            retry_successor = false;
-                            continue;
+                        // Removal excludes this generation from the next take. Refunds can
+                        // make older generations usable again while a dial is pending.
+                        if !self.sessions.forget_ticket_book(&ticket) || !gated {
+                            return Ok(None);
                         }
-                        return Ok(None);
+                        if rejected.contains(&ticket.isolation) {
+                            return Ok(None);
+                        }
+                        rejected.push(ticket.isolation);
+                        if rejected.len() >= crate::session::MAX_GENERATIONS {
+                            return Ok(None);
+                        }
+                        continue;
                     }
                     if crate::session::refusal_refunds_ticket(&reason) {
                         // The node refunded the ticket; the target itself is the problem.
@@ -2295,8 +2303,7 @@ impl Client {
             .into_iter()
             .filter(|g| Self::onion_of(g).is_some())
             .take(count);
-        let mut dials = futures::stream::iter(nodes)
-        .map(|gateway| async move {
+        let dials = nodes.map(|gateway| async move {
             let started = Instant::now();
             let outcome =
                 tokio::time::timeout(self.config.tor_timeout, self.transport.open(&gateway)).await;
@@ -2316,11 +2323,12 @@ impl Client {
                 error,
                 latency_ms: ok.then_some(latency),
             }
-        })
-        .buffer_unordered(8);
-        while let Some(attempt) = dials.next().await {
-            self.report_health(&[attempt]);
-        }
+        });
+        let attempts = futures::stream::iter(dials)
+            .buffer_unordered(8)
+            .collect::<Vec<_>>()
+            .await;
+        self.report_health(&attempts);
     }
 
     async fn map_transport_error(&self, error: transport::Error) -> Error {
@@ -3607,6 +3615,43 @@ mod tests {
         assert_eq!(tunnel.session, Some(standby));
         assert_eq!(rig.proofs().len(), 2);
         assert_eq!(rig.client.session_books()[0].1, 5);
+    }
+
+    #[tokio::test]
+    async fn gated_refusals_reach_standby_after_an_older_dial_refunds() {
+        let (_, clock) = hand_clock();
+        let rig = Rig::with_limit("gated-refund", None, Duration::ZERO, clock, 8);
+        let client = &rig.client;
+        for _ in 0..5 {
+            client.connect(TARGET).await.unwrap();
+        }
+        let pending = client.sessions.take(&[NODE.into()]).unwrap();
+        let a = pending.ticket_book_digest.clone();
+        for _ in 0..4 {
+            client.connect(TARGET).await.unwrap();
+        }
+        let b = rig.dials.lock().unwrap().last().unwrap().1.clone();
+        assert!(client.preopen_book().await.unwrap().is_some());
+        let c = rig.dials.lock().unwrap().last().unwrap().1.clone();
+        assert_eq!(rig.proofs().len(), 3);
+
+        let gate = client.session_init_gate.lock().await;
+        *rig.ticket_errors.lock().unwrap() =
+            vec!["session-unknown", "session-unknown", "ticket-spent"];
+        let refund = async {
+            while rig.ticket_errors.lock().unwrap().len() == 3 {
+                tokio::task::yield_now().await;
+            }
+            // A's last dial definitely failed after the fast spend selected B.
+            client.sessions.refund(&pending);
+            drop(gate);
+        };
+        let (result, ()) = tokio::join!(client.connect(TARGET), refund);
+        assert_eq!(result.unwrap().session, Some(c.clone()));
+        assert_eq!(rig.proofs().len(), 3);
+        let dials = rig.dials.lock().unwrap();
+        let tail = &dials[dials.len() - 4..];
+        assert!(tail.iter().map(|d| &d.1).eq([&b, &a, &b, &c]));
     }
 
     // ---- #380: one Tor circuit per book (ADR 0011) ----
