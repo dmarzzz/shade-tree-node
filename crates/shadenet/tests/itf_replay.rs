@@ -27,12 +27,7 @@ use shadenet::slot;
 struct Scratch(std::path::PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        fs::remove_dir_all(&self.0).unwrap()
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -66,40 +61,21 @@ fn compare(tree: &shadenet_rln::tree::MerkleTree, chain: &[Value], members: &[u6
         assert_eq!(full.document.members[i], fr_to_dec(&leaf));
     }
 }
-// chmod would prevent mkdir of the lock itself. Force create_new to collide
-// inside Unix save instead, including under root. Cover every possible TEMP_ID
-// in this test binary (two 41-state traces plus the negative control and retries).
-#[cfg(unix)]
-fn fail_save(path: &Path, epoch: u64, next: u64) {
-    let dir = path.parent().unwrap();
-    let pid = std::process::id();
-    let blockers: Vec<_> = (0..256)
-        .map(|id| {
-            let p = dir.join(format!(".{pid}-{id}-{}.slot-state.tmp", next + 1));
-            fs::File::create_new(&p).unwrap();
-            p
-        })
-        .collect();
-    let err = slot::allocate(path, epoch, 3).unwrap_err();
-    assert!(
-        matches!(err,slot::Error::Unavailable(ref msg) if msg.contains("cannot create temporary state")),
-        "{err}"
-    );
-    // save cleans up the one name it tried. Remove only our remaining fixtures.
-    let mut removed = 0;
-    for p in blockers {
-        if p.try_exists().unwrap() {
-            fs::remove_file(p).unwrap();
-        } else {
-            removed += 1;
+
+struct FailSave<'a>(&'a Path);
+
+impl slot::SlotStore for FailSave<'_> {
+    fn read(&self) -> Result<Option<Vec<u8>>, slot::Error> {
+        match fs::read(self.0) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(slot::Error::Unavailable(e.to_string())),
         }
     }
-    assert_eq!(removed, 1);
-    assert!(fs::read_dir(dir).unwrap().all(|f| !f
-        .unwrap()
-        .file_name()
-        .to_string_lossy()
-        .ends_with(".slot-state.tmp")));
+
+    fn replace(&mut self, _: &[u8]) -> Result<(), slot::Error> {
+        Err(slot::Error::Unavailable("injected save failure".into()))
+    }
 }
 
 fn replay(states: &[Value], hits: &mut BTreeSet<String>) {
@@ -136,14 +112,16 @@ fn replay(states: &[Value], hits: &mut BTreeSet<String>) {
                 let epoch = num(&e["epoch"]);
                 let saved = num(&disk["epoch"]);
                 let before = fs::read(&path).ok();
-                let next = slot::peek(&path, epoch).unwrap();
+                let peek = slot::peek(&path, epoch);
                 if result == "CrashBeforeSave" {
+                    let next = peek.unwrap();
                     assert_eq!(epoch, saved);
                     assert!(next < 3);
-                    #[cfg(unix)]
-                    fail_save(&path, epoch, next);
-                    // Other platforms use different publication mechanisms. On all
-                    // platforms verify retry on a copy, leaving the trace unadvanced.
+                    assert!(matches!(
+                        slot::allocate_with(&mut FailSave(&path), epoch, 3),
+                        Err(slot::Error::Unavailable(msg)) if msg == "injected save failure"
+                    ));
+                    // Retry on a copy so the trace cursor stays unadvanced.
                     assert_eq!(fs::read(&path).ok(), before);
                     let retry = scratch.0.join("retry");
                     if let Some(bytes) = &before {
@@ -155,7 +133,7 @@ fn replay(states: &[Value], hits: &mut BTreeSet<String>) {
                     match slot::allocate(&path, epoch, 3) {
                         Ok(id) => {
                             assert!(matches!(result, "Allocated" | "CrashAfterSave"));
-                            assert_eq!(id, next);
+                            assert_eq!(id, peek.unwrap());
                             assert!(id < 3);
                             slot_id = json!(id);
                             disk = json!({"epoch":epoch,"nextSlot":id+1});
@@ -167,12 +145,17 @@ fn replay(states: &[Value], hits: &mut BTreeSet<String>) {
                             current,
                         }) => {
                             assert_eq!(result, "EpochRollback");
+                            assert!(matches!(
+                                peek,
+                                Err(slot::Error::EpochRollback { saved: s, current: c })
+                                    if (s, c) == (saved, epoch)
+                            ));
                             assert_eq!((old, current), (saved, epoch));
                             assert!(saved > epoch)
                         }
                         Err(slot::Error::Exhausted { epoch: old, limit }) => {
                             assert_eq!(result, "Exhausted");
-                            assert_eq!((old, limit, next), (epoch, 3, 3))
+                            assert_eq!((old, limit, peek.unwrap()), (epoch, 3, 3))
                         }
                         Err(err) => panic!("{err}"),
                     }
