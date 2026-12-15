@@ -296,7 +296,7 @@ pub fn fetch_members_on_chain(
         expected_chain_id,
         Cache::Disabled,
     )
-    .map(|cp| cp.to_discovered())
+    .map(|(cp, _)| cp.to_discovered())
 }
 
 use std::{fs, io::Write, path::Path};
@@ -347,7 +347,7 @@ pub fn fetch_members_incremental(
     path: &Path,
 ) -> Result<MembersCheckpoint, String> {
     let base = load_checkpoint(path);
-    let cp = sync(
+    let (cp, _) = sync(
         rpc_url,
         contract,
         from_block,
@@ -366,6 +366,9 @@ pub(crate) enum Cache<'a> {
     Disabled,
     Verified(Option<&'a MembersCheckpoint>),
 }
+/// The member set at `block_tag`, and whether the contract confirmed it. `false` means neither
+/// the counters nor the root answered, so the replay may be missing logs the RPC dropped: the
+/// caller may use it once but must not keep it in any cache.
 pub(crate) fn sync(
     rpc_url: &str,
     contract: &str,
@@ -374,7 +377,7 @@ pub(crate) fn sync(
     rln_identifier: u64,
     expected_chain_id: Option<u64>,
     cache: Cache<'_>,
-) -> Result<MembersCheckpoint, String> {
+) -> Result<(MembersCheckpoint, bool), String> {
     let address = contract.to_ascii_lowercase();
     if address.len() != 42 || !address.starts_with("0x") || hex::decode(&address[2..]).is_err() {
         return Err(format!("not an Ethereum address: {contract}"));
@@ -411,12 +414,14 @@ pub(crate) fn sync(
             root: set.root,
         };
         if from_block > to {
-            return reconstruct(&[], rln_identifier).map(checkpoint);
+            // Nothing is replayed before the deployment block, so there is nothing to confirm.
+            return reconstruct(&[], rln_identifier).map(|set| (checkpoint(set), true));
         }
         let verification = contract_verification(&mut rpc, &address, to_hex, &target)?;
+        let verified = verification != Verification::Unverified;
         let mut prefix = None;
         // An unverified set is always rebuilt from deployment: no earlier result is trusted.
-        let base = base.filter(|_| verification != Verification::Unverified);
+        let base = base.filter(|_| verified);
         if let Some(cp) = base.filter(|c| {
             c.chain_id == expected_chain_id
                 && c.contract == address
@@ -425,7 +430,7 @@ pub(crate) fn sync(
                 && c.last_block >= from_block
         }) {
             if to == cp.last_block && target == cp.block_hash && verification.confirms(cp) {
-                return Ok(cp.clone());
+                return Ok((cp.clone(), true));
             }
             if to > cp.last_block {
                 let height = format!("0x{:x}", cp.last_block);
@@ -438,11 +443,14 @@ pub(crate) fn sync(
                     // or active slash decreases activeCount; withdrawal and a second removal
                     // leave the tree alone. A paid slash leaves nextIndex but moves the root.
                     if verification.confirms(cp) {
-                        return Ok(MembersCheckpoint {
-                            last_block: to,
-                            block_hash: target,
-                            ..cp.clone()
-                        });
+                        return Ok((
+                            MembersCheckpoint {
+                                last_block: to,
+                                block_hash: target,
+                                ..cp.clone()
+                            },
+                            true,
+                        ));
                     }
                     prefix = Some(cp);
                 }
@@ -491,7 +499,7 @@ pub(crate) fn sync(
                             // Empty hashes mark usable results that must not be checkpointed.
                             let mut cp = checkpoint(set);
                             cp.block_hash.clear();
-                            return Ok(cp);
+                            return Ok((cp, verified));
                         }
                         if tip["number"] != to_hex || hash(&tip)? != target {
                             if !retry {
@@ -502,10 +510,10 @@ pub(crate) fn sync(
                         }
                     }
                     let mut cp = checkpoint(set);
-                    if verification == Verification::Unverified {
+                    if !verified {
                         cp.block_hash.clear();
                     }
-                    return Ok(cp);
+                    return Ok((cp, verified));
                 }
                 // A public RPC pool can answer a wide eth_getLogs with a silently empty page: smaller
                 // pages reach a backend that has the history. Give up only at the floor.
