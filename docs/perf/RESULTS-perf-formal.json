@@ -1,0 +1,347 @@
+{
+  "metadata": {
+    "build_override_names": [],
+    "cargo": "cargo 1.98.0 (797e8a9bc 2026-08-05)",
+    "commands": [
+      "cargo run --locked --release -p shadenet-rln --features prove,embedded-artifacts --example perf_bench",
+      "cargo run --locked --release -p shadenet-node --example node_perf_bench"
+    ],
+    "cpu": {
+      "available_cpus": 16,
+      "logical_cpus": 16,
+      "model": "AMD EPYC-Rome Processor",
+      "physical_cores": 16
+    },
+    "git_sha": "985f4c6c456baf64e897ef937859add683e0ec10",
+    "load_1m": [
+      0.96,
+      2.35,
+      8.77
+    ],
+    "platform": "Linux 6.8.0-100-generic x86_64",
+    "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
+    "sha256": {
+      "Cargo.lock": "3c5bb45fe2d2f4241b3319ad3fd1035a8c1b20406da3c2719fdc07cf9a595fac",
+      "crates/shadenet-node/examples/node_perf_bench.rs": "215b74aef9cc2962ccea3952a3e058224b1b3dbba5c10aa72e430a141cefd50f",
+      "crates/shadenet-rln/examples/perf_bench.rs": "a15550e995068de310ac0dc55da2bc6357fc16e3a01fcbf0074a5162d99faedd",
+      "scripts/perf_bench.py": "c2c34c8d9ad4544226ef5c91b6155ef1595e67fe23da379454d4f6bd5c89f36d",
+      "testdata/zk-artifacts.lock.json": "84899821f6d807974169799963af19b5bd92c5d572e0b16303cc0ae26db8d8fb"
+    },
+    "temp_filesystem": "ext4",
+    "thread_overrides": {
+      "RAYON_NUM_THREADS": null,
+      "TOKIO_WORKER_THREADS": null
+    },
+    "timestamp_utc": "2026-12-15T17:37:34+00:00",
+    "tracked_changes": false
+  },
+  "metrics": {
+    "build_envelope.cold.1024": {
+      "iterations": 1,
+      "mean_us": 845660.069,
+      "median_us": 845660.069,
+      "min_us": 845660.069,
+      "ops_per_sec": 1.1825082401992897,
+      "p95_us": 845660.069,
+      "warmup": 0
+    },
+    "build_envelope.cold.64": {
+      "iterations": 1,
+      "mean_us": 853811.296,
+      "median_us": 853811.296,
+      "min_us": 853811.296,
+      "ops_per_sec": 1.1712189856059247,
+      "p95_us": 853811.296,
+      "warmup": 0
+    },
+    "build_envelope.warm.1024": {
+      "iterations": 5,
+      "mean_us": 153585.9378,
+      "median_us": 153058.25,
+      "min_us": 148286.184,
+      "ops_per_sec": 6.511012754971112,
+      "p95_us": 162010.257,
+      "warmup": 0
+    },
+    "build_envelope.warm.64": {
+      "iterations": 5,
+      "mean_us": 160673.4532,
+      "median_us": 156872.796,
+      "min_us": 151744.121,
+      "ops_per_sec": 6.223803497614751,
+      "p95_us": 174134.279,
+      "warmup": 0
+    },
+    "calculate_signal_hash": {
+      "iterations": 10000,
+      "mean_us": 0.807715100000158,
+      "median_us": 0.792,
+      "min_us": 0.781,
+      "ops_per_sec": 1238060.3012124007,
+      "p95_us": 0.802,
+      "warmup": 100
+    },
+    "merkle.create_proof.4096": {
+      "iterations": 10000,
+      "mean_us": 0.12120370000000515,
+      "median_us": 0.11,
+      "min_us": 0.099,
+      "ops_per_sec": 8250573.208573315,
+      "p95_us": 0.22,
+      "warmup": 100
+    },
+    "merkle.new.1024": {
+      "iterations": 10,
+      "mean_us": 4714.3441,
+      "median_us": 4283.486999999999,
+      "min_us": 3825.386,
+      "ops_per_sec": 212.11858506467527,
+      "p95_us": 6857.905,
+      "warmup": 1
+    },
+    "merkle.new.4096": {
+      "iterations": 10,
+      "mean_us": 7961.803900000001,
+      "median_us": 7607.655,
+      "min_us": 7357.113,
+      "ops_per_sec": 125.59967722892546,
+      "p95_us": 9993.999,
+      "warmup": 1
+    },
+    "merkle.new.64": {
+      "iterations": 10,
+      "mean_us": 1473.6168000000002,
+      "median_us": 1413.268,
+      "min_us": 1330.961,
+      "ops_per_sec": 678.6024697872607,
+      "p95_us": 1685.576,
+      "warmup": 1
+    },
+    "merkle.remove.1024": {
+      "iterations": 10,
+      "mean_us": 411.4115,
+      "median_us": 411.83349999999996,
+      "min_us": 397.645,
+      "ops_per_sec": 2430.6564109170504,
+      "p95_us": 422.253,
+      "warmup": 1
+    },
+    "merkle.remove.4096": {
+      "iterations": 10,
+      "mean_us": 275.6501,
+      "median_us": 277.72249999999997,
+      "min_us": 269.732,
+      "ops_per_sec": 3627.7875466034657,
+      "p95_us": 279.682,
+      "warmup": 1
+    },
+    "node.build_ticket_book.6": {
+      "iterations": 10000,
+      "mean_us": 2.3773854000002794,
+      "median_us": 2.315,
+      "min_us": 2.294,
+      "ops_per_sec": 420630.1595020658,
+      "p95_us": 2.365,
+      "warmup": 100
+    },
+    "node.config_and_new": {
+      "iterations": 100,
+      "mean_us": 1972.9106099999997,
+      "median_us": 1952.363,
+      "min_us": 1897.078,
+      "ops_per_sec": 506.8653363874404,
+      "p95_us": 2141.974,
+      "warmup": 10
+    },
+    "node.decode_bind_verify": {
+      "iterations": 50,
+      "mean_us": 2198.53326,
+      "median_us": 2119.636,
+      "min_us": 2018.81,
+      "ops_per_sec": 454.8487021751947,
+      "p95_us": 2859.399,
+      "warmup": 5
+    },
+    "node.parse_proof": {
+      "iterations": 50,
+      "mean_us": 158.76454,
+      "median_us": 152.4795,
+      "min_us": 150.546,
+      "ops_per_sec": 6298.635702909478,
+      "p95_us": 186.475,
+      "warmup": 5
+    },
+    "node.session_signal_hash": {
+      "iterations": 10000,
+      "mean_us": 1.5765926999999067,
+      "median_us": 1.542,
+      "min_us": 1.522,
+      "ops_per_sec": 634279.2276027024,
+      "p95_us": 1.544,
+      "warmup": 100
+    },
+    "node.sign_receipt": {
+      "iterations": 1000,
+      "mean_us": 60.92490599999994,
+      "median_us": 57.42,
+      "min_us": 56.617,
+      "ops_per_sec": 16413.64863164501,
+      "p95_us": 76.876,
+      "warmup": 100
+    },
+    "node.snapshot_flush_sim.1000": {
+      "iterations": 20,
+      "mean_us": 2179.2809500000003,
+      "median_us": 2146.3315000000002,
+      "min_us": 2003.49,
+      "ops_per_sec": 458.8669487520642,
+      "p95_us": 2477.812,
+      "warmup": 2
+    },
+    "node.snapshot_flush_sim.10000": {
+      "iterations": 20,
+      "mean_us": 11967.416949999999,
+      "median_us": 11027.934,
+      "min_us": 9685.541,
+      "ops_per_sec": 83.56022057040472,
+      "p95_us": 18137.654,
+      "warmup": 2
+    },
+    "node.ticket_check_digest": {
+      "iterations": 10000,
+      "mean_us": 0.7639097000000337,
+      "median_us": 0.732,
+      "min_us": 0.721,
+      "ops_per_sec": 1309055.2456657586,
+      "p95_us": 0.891,
+      "warmup": 100
+    },
+    "node.verify_receipt": {
+      "iterations": 1000,
+      "mean_us": 3265.9312309999973,
+      "median_us": 3241.054,
+      "min_us": 3174.689,
+      "ops_per_sec": 306.19138287667175,
+      "p95_us": 3434.482,
+      "warmup": 100
+    },
+    "poseidon1": {
+      "iterations": 10000,
+      "mean_us": 9.09805260000021,
+      "median_us": 8.576,
+      "min_us": 8.475,
+      "ops_per_sec": 109913.6314072285,
+      "p95_us": 11.112,
+      "warmup": 100
+    },
+    "poseidon2": {
+      "iterations": 10000,
+      "mean_us": 13.254654599999093,
+      "median_us": 12.554,
+      "min_us": 12.494,
+      "ops_per_sec": 75445.19492798163,
+      "p95_us": 16.852,
+      "warmup": 100
+    },
+    "replay.reconstruct.1000": {
+      "iterations": 10,
+      "mean_us": 10743.4949,
+      "median_us": 10451.5745,
+      "min_us": 10087.207,
+      "ops_per_sec": 93.07958064930995,
+      "p95_us": 12573.676,
+      "warmup": 1
+    },
+    "replay.reconstruct.10000": {
+      "iterations": 10,
+      "mean_us": 76005.26550000001,
+      "median_us": 75294.5365,
+      "min_us": 71487.014,
+      "ops_per_sec": 13.156983182961184,
+      "p95_us": 83121.013,
+      "warmup": 1
+    },
+    "request_signal": {
+      "iterations": 10000,
+      "mean_us": 0.06450230000000233,
+      "median_us": 0.05,
+      "min_us": 0.04,
+      "ops_per_sec": 15503323.137313923,
+      "p95_us": 0.17,
+      "warmup": 100
+    },
+    "service.atomic_write.4096_bytes": {
+      "iterations": 50,
+      "mean_us": 108.65367999999998,
+      "median_us": 99.7345,
+      "min_us": 57.17,
+      "ops_per_sec": 9203.55389711605,
+      "p95_us": 173.851,
+      "warmup": 5
+    },
+    "service.counter": {
+      "iterations": 10000,
+      "mean_us": 0.4889843000000132,
+      "median_us": 0.451,
+      "min_us": 0.43,
+      "ops_per_sec": 2045055.4342950745,
+      "p95_us": 0.662,
+      "warmup": 100
+    },
+    "service.observe": {
+      "iterations": 10000,
+      "mean_us": 0.14867690000000358,
+      "median_us": 0.14,
+      "min_us": 0.13,
+      "ops_per_sec": 6725994.421460065,
+      "p95_us": 0.151,
+      "warmup": 100
+    },
+    "service.render": {
+      "iterations": 1000,
+      "mean_us": 28.047046999999996,
+      "median_us": 25.097,
+      "min_us": 24.697,
+      "ops_per_sec": 35654.3774465811,
+      "p95_us": 40.437,
+      "warmup": 100
+    },
+    "spend_digest": {
+      "iterations": 10000,
+      "mean_us": 0.4281315999999446,
+      "median_us": 0.421,
+      "min_us": 0.41,
+      "ops_per_sec": 2335730.4156014863,
+      "p95_us": 0.43,
+      "warmup": 100
+    },
+    "ticket_book_digest.6": {
+      "iterations": 10000,
+      "mean_us": 1.0089214000001716,
+      "median_us": 0.992,
+      "min_us": 0.971,
+      "ops_per_sec": 991157.487590044,
+      "p95_us": 1.011,
+      "warmup": 100
+    },
+    "verify": {
+      "iterations": 50,
+      "mean_us": 1916.8078600000001,
+      "median_us": 1896.508,
+      "min_us": 1838.116,
+      "ops_per_sec": 521.7006987857405,
+      "p95_us": 2039.799,
+      "warmup": 3
+    },
+    "verifying_key.parse": {
+      "iterations": 50,
+      "mean_us": 1830.50448,
+      "median_us": 1776.5695,
+      "min_us": 1686.106,
+      "ops_per_sec": 546.2974884388155,
+      "p95_us": 2188.553,
+      "warmup": 3
+    }
+  },
+  "schema_version": 1
+}
