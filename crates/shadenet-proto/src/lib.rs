@@ -38,10 +38,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::fmt::Write as _;
 
 pub mod session;
 
-use data_encoding::Specification;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use k256::ecdsa::{RecoveryId, Signature as Secp256k1Signature, VerifyingKey as Secp256k1Key};
 use num_bigint::BigUint;
@@ -51,13 +51,117 @@ use sha3::{Digest, Keccak256, Sha3_256};
 // Internal helpers (not part of the public wire surface)
 // --------------------------------------------------------------------------
 
-/// Base32, lowercase, NO padding, alphabet `abcdefghijklmnopqrstuvwxyz234567`.
+/// Base32 alphabet, lowercase, NO padding: `abcdefghijklmnopqrstuvwxyz234567`.
 /// Mirrors `lib/directory.mjs:63 B32` exactly (Tor v3 onion alphabet).
-fn base32() -> data_encoding::Encoding {
-    let mut spec = Specification::new();
-    spec.symbols.push_str("abcdefghijklmnopqrstuvwxyz234567");
-    // padding stays None => no `=` padding, matching JS base32Encode/Decode.
-    spec.encoding().expect("valid base32 spec")
+const B32_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+
+/// Length of a v3 onion address body (no suffix) in base32 symbols.
+const ONION_ADDR_CHARS: usize = 56;
+/// Decoded v3 onion body: `pubkey[32] || checksum[2] || version[1]`.
+const ONION_ADDR_BYTES: usize = 35;
+
+/// The 5-bit value of one LOWERCASE base32 symbol, or `None` for anything outside the
+/// alphabet (uppercase is NOT accepted here; callers lowercase first, exactly like the JS).
+#[inline]
+fn b32_value(c: u8) -> Option<u8> {
+    match c {
+        b'a'..=b'z' => Some(c - b'a'),
+        b'2'..=b'7' => Some(c - b'2' + 26),
+        _ => None,
+    }
+}
+
+/// Decode exactly 56 lowercase base32 symbols into 35 bytes on the stack.
+///
+/// 56 symbols carry exactly 280 bits = 35 bytes, so there are no trailing bits to police and
+/// the only failure is a symbol outside the alphabet. This is byte-for-byte what the previous
+/// `data_encoding` no-pad lowercase decoder returned for a 56-symbol input (pinned by a
+/// differential test against that decoder).
+fn b32_decode_onion(addr: &[u8; ONION_ADDR_CHARS]) -> Option<[u8; ONION_ADDR_BYTES]> {
+    let mut out = [0u8; ONION_ADDR_BYTES];
+    for (group, chunk) in addr.as_chunks::<8>().0.iter().enumerate() {
+        let mut acc: u64 = 0;
+        for &c in chunk {
+            acc = (acc << 5) | u64::from(b32_value(c)?);
+        }
+        let bytes = acc.to_be_bytes(); // 40 significant bits live in bytes[3..8]
+        out[group * 5..group * 5 + 5].copy_from_slice(&bytes[3..8]);
+    }
+    Some(out)
+}
+
+/// Encode 35 bytes as 56 lowercase base32 symbols (no padding) on the stack.
+fn b32_encode_onion(bytes: &[u8; ONION_ADDR_BYTES]) -> [u8; ONION_ADDR_CHARS] {
+    let mut out = [0u8; ONION_ADDR_CHARS];
+    for (group, chunk) in bytes.as_chunks::<5>().0.iter().enumerate() {
+        let mut word = [0u8; 8];
+        word[3..8].copy_from_slice(chunk);
+        let acc = u64::from_be_bytes(word);
+        for i in 0..8 {
+            let v = (acc >> (35 - 5 * i)) & 0x1f;
+            out[group * 8 + i] = B32_ALPHABET[v as usize];
+        }
+    }
+    out
+}
+
+/// Lowercase hex digits (the `hex` crate's `encode` alphabet).
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+/// Lowercase hex of `bytes` into one exactly-sized `String` (same output as `hex::encode`).
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(char::from(HEX_LOWER[usize::from(b >> 4)]));
+        s.push(char::from(HEX_LOWER[usize::from(b & 0x0f)]));
+    }
+    s
+}
+
+/// True iff `hexstr` is exactly the lowercase hex of `bytes` (no allocation).
+fn hex_lower_eq(bytes: &[u8], hexstr: &[u8]) -> bool {
+    hexstr.len() == bytes.len() * 2
+        && bytes
+            .iter()
+            .zip(hexstr.as_chunks::<2>().0)
+            .all(|(&b, pair)| {
+                pair[0] == HEX_LOWER[usize::from(b >> 4)]
+                    && pair[1] == HEX_LOWER[usize::from(b & 0x0f)]
+            })
+}
+
+/// Decode hex into a fixed `[u8; N]` on the stack. `Some` iff the input is even-length, every
+/// char is a hex digit (either case) and it decodes to exactly `N` bytes: the same accept set as
+/// `hex::decode(s).ok()?.try_into().ok()`, without the intermediate `Vec`.
+pub(crate) fn decode_hex_array<const N: usize>(s: &str) -> Option<[u8; N]> {
+    let mut out = [0u8; N];
+    hex::decode_to_slice(s, &mut out).ok()?;
+    Some(out)
+}
+
+/// Append the decimal rendering of `n` (same text as `n.to_string()`) without allocating.
+fn push_u64(out: &mut String, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    for &d in &buf[i..] {
+        out.push(char::from(d));
+    }
+}
+
+/// Append the decimal rendering of `n` (same text as `n.to_string()`) without allocating.
+fn push_i64(out: &mut String, n: i64) {
+    if n < 0 {
+        out.push('-');
+    }
+    push_u64(out, n.unsigned_abs());
 }
 
 /// Two-byte v3 onion checksum: `SHA3-256(".onion checksum" || pubkey || 0x03)[:2]`.
@@ -75,23 +179,39 @@ fn onion_checksum(pubkey: &[u8; 32]) -> [u8; 2] {
 /// emits: `"` `\` and the C0 controls (`\b \t \n \f \r`, else `\u00XX`). The onion
 /// alphabet and hex fields never need escaping, but this keeps the encoders faithful
 /// to `JSON.stringify` for any field value.
+///
+/// Single pass over the UTF-8 bytes: every byte that needs escaping is ASCII (< 0x80), so
+/// multi-byte sequences are copied through untouched in runs, and escape-free spans are
+/// appended with one `push_str` (no per-char pushes, no temporary `String`s).
 fn push_json_string(out: &mut String, s: &str) {
+    out.reserve(s.len() + 2);
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{09}' => out.push_str("\\t"),
-            '\u{0a}' => out.push_str("\\n"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\u{0d}' => out.push_str("\\r"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: &str = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            0x08 => "\\b",
+            0x09 => "\\t",
+            0x0a => "\\n",
+            0x0c => "\\f",
+            0x0d => "\\r",
+            0x00..=0x1f => "",
+            _ => continue,
+        };
+        // `i` is an ASCII byte, so both slice bounds are char boundaries.
+        out.push_str(&s[start..i]);
+        if esc.is_empty() {
+            out.push_str("\\u00");
+            out.push(char::from(HEX_LOWER[usize::from(b >> 4)]));
+            out.push(char::from(HEX_LOWER[usize::from(b & 0x0f)]));
+        } else {
+            out.push_str(esc);
         }
+        start = i + 1;
     }
+    out.push_str(&s[start..]);
     out.push('"');
 }
 
@@ -247,17 +367,33 @@ pub struct Announce {
 pub fn onion_to_pubkey(onion: &str) -> Result<[u8; 32]> {
     // Strip a trailing ".onion" suffix (case-insensitive) and lowercase, mirroring
     // `addr = onion.replace(/\.onion$/, "").toLowerCase()` (lib/directory.mjs:97).
-    let lower = onion.to_lowercase();
-    let addr = lower.strip_suffix(".onion").unwrap_or(&lower);
-    if addr.len() != 56 {
+    //
+    // Fast path: an ASCII input is lowercased into a stack buffer (ASCII lowercasing is
+    // exactly Unicode lowercasing on ASCII). A non-ASCII input keeps the full Unicode
+    // `to_lowercase` (e.g. KELVIN SIGN lowercases to ASCII `k`, as in JS), so the accept set
+    // is unchanged.
+    const SUFFIXED: usize = ONION_ADDR_CHARS + ".onion".len();
+    let mut stack = [0u8; SUFFIXED];
+    let owned;
+    let lower: &[u8] = if onion.is_ascii() {
+        if onion.len() == ONION_ADDR_CHARS || onion.len() == SUFFIXED {
+            let buf = &mut stack[..onion.len()];
+            buf.copy_from_slice(onion.as_bytes());
+            buf.make_ascii_lowercase();
+            buf
+        } else {
+            // Any other ASCII length cannot be 56 chars after an optional `.onion` strip.
+            return Err(Error::Onion("not a v3 onion (expected 56 chars)"));
+        }
+    } else {
+        owned = onion.to_lowercase();
+        owned.as_bytes()
+    };
+    let addr = lower.strip_suffix(b".onion").unwrap_or(lower);
+    let Ok(addr) = <&[u8; ONION_ADDR_CHARS]>::try_from(addr) else {
         return Err(Error::Onion("not a v3 onion (expected 56 chars)"));
-    }
-    let decoded = base32()
-        .decode(addr.as_bytes())
-        .map_err(|_| Error::Onion("bad base32 char in onion"))?;
-    if decoded.len() != 35 {
-        return Err(Error::Onion("v3 onion decodes to 35 bytes"));
-    }
+    };
+    let decoded = b32_decode_onion(addr).ok_or(Error::Onion("bad base32 char in onion"))?;
     let mut pubkey = [0u8; 32];
     pubkey.copy_from_slice(&decoded[0..32]);
     let checksum = &decoded[32..34];
@@ -277,11 +413,16 @@ pub fn onion_to_pubkey(onion: &str) -> Result<[u8; 32]> {
 /// [`onion_to_pubkey`]. The address string is 56 base32 no-pad lowercase chars.
 pub fn pubkey_to_onion(pubkey: &[u8; 32]) -> String {
     let checksum = onion_checksum(pubkey);
-    let mut buf = Vec::with_capacity(35);
-    buf.extend_from_slice(pubkey);
-    buf.extend_from_slice(&checksum);
-    buf.push(0x03);
-    format!("{}.onion", base32().encode(&buf))
+    let mut buf = [0u8; ONION_ADDR_BYTES];
+    buf[..32].copy_from_slice(pubkey);
+    buf[32..34].copy_from_slice(&checksum);
+    buf[34] = 0x03;
+    let addr = b32_encode_onion(&buf);
+    let mut s = String::with_capacity(ONION_ADDR_CHARS + ".onion".len());
+    // The alphabet is ASCII, so every byte is one char.
+    s.extend(addr.iter().map(|&b| char::from(b)));
+    s.push_str(".onion");
+    s
 }
 
 // --------------------------------------------------------------------------
@@ -502,7 +643,7 @@ pub struct CanonicalRate {
 /// Canonicalized caps: fixed field order (ports, region, proto, artifacts, admits, pay, rate),
 /// ports deduped + sorted ascending, artifacts deduped + sorted, admits deduped in anonymity
 /// order, payment/rate policies normalized, only valid fields retained. The value
-/// [`canonical_caps_json`] serializes and [`has_caps`] tests.
+/// [`append_canonical_caps_json`] serializes and [`has_caps`] tests.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CanonicalCaps {
     pub ports: Option<Vec<u64>>,
@@ -751,8 +892,16 @@ pub fn canonical_caps(caps: &Caps) -> CanonicalCaps {
 /// (`lib/directory.mjs:173 hasCaps`). Used to OMIT the `caps` field from canonical bytes
 /// when empty, keeping absent/empty-caps records byte-identical to before.
 pub fn has_caps(caps: &Caps) -> bool {
-    let c = canonical_caps(caps);
-    if c.ports.is_some()
+    !canonical_caps_is_empty(&canonical_caps(caps))
+        // An entry whose ONLY capabilities are fields this build does not know still "has
+        // caps": they must ride in (and be covered by) the signed bytes so a future field-only
+        // advert verifies here (task 52). Mirrors the JS `hasCaps` tail.
+        || canonical_unknown_caps(caps).is_some()
+}
+
+/// True iff no whitelisted field survived canonicalization (the `hasCaps` head).
+fn canonical_caps_is_empty(c: &CanonicalCaps) -> bool {
+    !(c.ports.is_some()
         || c.region.is_some()
         || c.proto.is_some()
         || c.artifacts.is_some()
@@ -761,21 +910,14 @@ pub fn has_caps(caps: &Caps) -> bool {
         || c.rate.is_some()
         || c.session.is_some()
         || c.draining == Some(true)
-        || c.sets.is_some()
-    {
-        return true;
-    }
-    // An entry whose ONLY capabilities are fields this build does not know still "has caps": they
-    // must ride in (and be covered by) the signed bytes so a future field-only advert verifies
-    // here (task 52). Mirrors the JS `hasCaps` tail.
-    canonical_unknown_caps(caps).is_some()
+        || c.sets.is_some())
 }
 
-/// Serialize canonical caps as the exact `JSON.stringify(canonicalCaps(caps))` bytes:
-/// `{"ports":[..],"region":"..","proto":{"min":..,"max":..}}` in that fixed order, each
-/// field present only when set. Hand-built (no serializer) to match byte-for-byte.
-fn canonical_caps_json(cc: &CanonicalCaps) -> String {
-    let mut s = String::from("{");
+/// Append the members of the exact `JSON.stringify(canonicalCaps(caps))` object (WITHOUT the
+/// surrounding braces): `"ports":[..],"region":"..","proto":{"min":..,"max":..},...` in that
+/// fixed order, each field present only when set. Hand-built (no serializer) to match
+/// byte-for-byte. Returns `true` iff at least one member was written.
+fn append_canonical_caps_fields(s: &mut String, cc: &CanonicalCaps) -> bool {
     let mut first = true;
     if let Some(ports) = &cc.ports {
         s.push_str("\"ports\":[");
@@ -783,7 +925,7 @@ fn canonical_caps_json(cc: &CanonicalCaps) -> String {
             if i > 0 {
                 s.push(',');
             }
-            s.push_str(&p.to_string());
+            push_u64(s, *p);
         }
         s.push(']');
         first = false;
@@ -793,7 +935,7 @@ fn canonical_caps_json(cc: &CanonicalCaps) -> String {
             s.push(',');
         }
         s.push_str("\"region\":");
-        push_json_string(&mut s, r);
+        push_json_string(s, r);
         first = false;
     }
     if let Some((min, max)) = &cc.proto {
@@ -801,9 +943,9 @@ fn canonical_caps_json(cc: &CanonicalCaps) -> String {
             s.push(',');
         }
         s.push_str("\"proto\":{\"min\":");
-        s.push_str(&min.to_string());
+        push_u64(s, *min);
         s.push_str(",\"max\":");
-        s.push_str(&max.to_string());
+        push_u64(s, *max);
         s.push('}');
         first = false;
     }
@@ -816,7 +958,7 @@ fn canonical_caps_json(cc: &CanonicalCaps) -> String {
             if i > 0 {
                 s.push(',');
             }
-            push_json_string(&mut s, a);
+            push_json_string(s, a);
         }
         s.push(']');
         first = false;
@@ -831,7 +973,7 @@ fn canonical_caps_json(cc: &CanonicalCaps) -> String {
             if i > 0 {
                 s.push(',');
             }
-            push_json_string(&mut s, a);
+            push_json_string(s, a);
         }
         s.push(']');
         first = false;
@@ -845,28 +987,31 @@ fn canonical_caps_json(cc: &CanonicalCaps) -> String {
             if i > 0 {
                 s.push(',');
             }
-            push_json_string(&mut s, a);
+            push_json_string(s, a);
         }
         s.push(']');
         if let Some(o) = &p.onion {
             s.push_str(",\"onion\":");
-            push_json_string(&mut s, o);
+            push_json_string(s, o);
         }
         s.push_str(",\"port\":");
-        s.push_str(&p.port.to_string());
+        push_u64(s, p.port);
         s.push_str(",\"asset\":");
-        push_json_string(&mut s, &p.asset);
+        push_json_string(s, &p.asset);
         s.push_str(",\"chain\":");
-        push_json_string(&mut s, &p.chain);
+        push_json_string(s, &p.chain);
         // tiers: JS orders integer-like keys ascending, so `{"8":"..","32":".."}` — same here.
         s.push_str(",\"tiers\":{");
         for (i, (l, price)) in p.tiers.iter().enumerate() {
             if i > 0 {
                 s.push(',');
             }
-            push_json_string(&mut s, &l.to_string());
+            // `l` is a decimal integer: no JSON escaping can apply.
+            s.push('"');
+            push_u64(s, *l);
+            s.push('"');
             s.push(':');
-            push_json_string(&mut s, price);
+            push_json_string(s, price);
         }
         s.push_str("}}");
         first = false;
@@ -876,17 +1021,17 @@ fn canonical_caps_json(cc: &CanonicalCaps) -> String {
             s.push(',');
         }
         s.push_str("\"rate\":{\"scope\":");
-        push_json_string(&mut s, &rate.scope);
+        push_json_string(s, &rate.scope);
         s.push_str(",\"window\":");
-        push_json_string(&mut s, &rate.window);
+        push_json_string(s, &rate.window);
         s.push_str(",\"epochSeconds\":");
-        s.push_str(&rate.epoch_seconds.to_string());
+        push_u64(s, rate.epoch_seconds);
         s.push_str(",\"previousEpochsAccepted\":");
-        s.push_str(&rate.previous_epochs_accepted.to_string());
+        push_u64(s, rate.previous_epochs_accepted);
         s.push_str(",\"rootFreshnessSeconds\":");
-        s.push_str(&rate.root_freshness_seconds.to_string());
+        push_u64(s, rate.root_freshness_seconds);
         s.push_str(",\"payloadBytesPerSlot\":");
-        s.push_str(&rate.payload_bytes_per_slot.to_string());
+        push_u64(s, rate.payload_bytes_per_slot);
         s.push('}');
         first = false;
     }
@@ -895,13 +1040,13 @@ fn canonical_caps_json(cc: &CanonicalCaps) -> String {
             s.push(',');
         }
         s.push_str("\"session\":{\"version\":");
-        s.push_str(&session.version.to_string());
+        push_u64(s, session.version);
         s.push_str(",\"classes\":[");
         for (i, c) in session.classes.iter().enumerate() {
             if i > 0 {
                 s.push(',');
             }
-            push_json_string(&mut s, c);
+            push_json_string(s, c);
         }
         s.push_str("]}");
         first = false;
@@ -922,12 +1067,12 @@ fn canonical_caps_json(cc: &CanonicalCaps) -> String {
             if i > 0 {
                 s.push(',');
             }
-            push_json_string(&mut s, a);
+            push_json_string(s, a);
         }
         s.push(']');
+        first = false;
     }
-    s.push('}');
-    s
+    !first
 }
 
 // --------------------------------------------------------------------------
@@ -1048,13 +1193,15 @@ fn append_caps_value_json(s: &mut String, v: &CapsValue) {
     match v {
         CapsValue::Null => s.push_str("null"),
         CapsValue::Bool(b) => s.push_str(if *b { "true" } else { "false" }),
-        CapsValue::Int(i) => s.push_str(&i.to_string()),
-        CapsValue::UInt(u) => s.push_str(&u.to_string()),
+        CapsValue::Int(i) => push_i64(s, *i),
+        CapsValue::UInt(u) => push_u64(s, *u),
         // Finite by construction (canonical_json_value rejects non-finite). Rust's shortest
         // round-trip Display matches JS `Number`->string for the integer/decimal magnitudes a
         // caps field realistically carries (integer-valued floats print without a `.0`, as JS
         // does); only extreme-exponent values, which caps never use, could differ.
-        CapsValue::Float(f) => s.push_str(&format!("{f}")),
+        CapsValue::Float(f) => {
+            let _ = write!(s, "{f}");
+        }
         CapsValue::Str(st) => push_json_string(s, st),
         CapsValue::Array(items) => {
             s.push('[');
@@ -1095,25 +1242,44 @@ fn append_caps_fields_json(s: &mut String, fields: &[(String, CapsValue)]) {
 
 /// The caps as they appear in the SIGNED bytes: the whitelisted canonical fields (fixed order,
 /// from [`canonical_caps`]) with any UNKNOWN capability fields preserved AFTER them (key-sorted),
-/// mirroring the JS `canonicalCapsForBytes`. Byte-identical to `canonical_caps_json(canonical_caps(..))`
+/// mirroring the JS `canonicalCapsForBytes`. Byte-identical to `append_canonical_caps_json(canonical_caps(..))`
 /// when there are no unknown fields, so it is purely additive over the pinned vectors.
 fn canonical_caps_for_bytes_json(caps: &Caps) -> String {
-    let known = canonical_caps_json(&canonical_caps(caps));
-    let unknown = match canonical_unknown_caps(caps) {
-        Some(u) => u,
-        None => return known,
-    };
-    // `known` is always a JSON object literal `{...}` (possibly the empty `{}`); splice the
-    // unknown fields in before its closing '}'.
-    let mut s = String::with_capacity(known.len() + 32);
-    s.push_str(&known[..known.len() - 1]); // drop trailing '}'
-    if known.len() > 2 {
-        // non-empty known object -> comma before the first unknown field
-        s.push(',');
-    }
-    append_caps_fields_json(&mut s, &unknown);
-    s.push('}');
+    let mut s = String::with_capacity(256);
+    append_caps_for_bytes_json(&mut s, &canonical_caps(caps), caps);
     s
+}
+
+/// Append [`canonical_caps_for_bytes_json`] for an already-canonicalized `known` (computed
+/// from `caps`) directly into `s`. Unknown fields go after the known members, with a comma
+/// only when at least one known member was written: identical to splicing them before the
+/// closing `}` of the known object.
+fn append_caps_for_bytes_json(s: &mut String, known: &CanonicalCaps, caps: &Caps) {
+    append_caps_object(s, known, canonical_unknown_caps(caps).as_deref());
+}
+
+/// `{<known members>[,<unknown members>]}` with the comma only when both sides are non-empty.
+fn append_caps_object(
+    s: &mut String,
+    known: &CanonicalCaps,
+    unknown: Option<&[(String, CapsValue)]>,
+) {
+    s.push('{');
+    let wrote_known = append_canonical_caps_fields(s, known);
+    if let Some(unknown) = unknown {
+        if wrote_known {
+            s.push(',');
+        }
+        append_caps_fields_json(s, unknown);
+    }
+    s.push('}');
+}
+
+/// `JSON.stringify(canonicalCaps(caps))`: whitelisted members only, braces included.
+fn append_canonical_caps_json(s: &mut String, known: &CanonicalCaps) {
+    s.push('{');
+    append_canonical_caps_fields(s, known);
+    s.push('}');
 }
 
 /// The caps exactly as `JSON.stringify(canonicalCaps(caps))` renders them, for a producer that
@@ -1131,11 +1297,12 @@ pub fn canonical_caps_json_text(caps: &Caps) -> String {
 /// Conformance target: `testdata/vectors.json` `capabilities.canonicalCapsBytesHex` (no unknown
 /// fields there, so byte-identical to before).
 pub fn canonical_caps_bytes(onion: &str, caps: &Caps) -> Vec<u8> {
-    let mut s = String::from(CAPS_DOMAIN);
+    let mut s = String::with_capacity(CAPS_DOMAIN.len() + onion.len() + 256);
+    s.push_str(CAPS_DOMAIN);
     s.push_str("{\"onion\":");
     push_json_string(&mut s, onion);
     s.push_str(",\"caps\":");
-    s.push_str(&canonical_caps_for_bytes_json(caps));
+    append_caps_for_bytes_json(&mut s, &canonical_caps(caps), caps);
     s.push('}');
     s.into_bytes()
 }
@@ -1157,7 +1324,7 @@ pub fn verify_caps_sig(onion: &str, caps: &Caps, caps_sig: Option<&str>) -> bool
         Err(_) => return false,
     };
     (|| -> Option<bool> {
-        let sig: [u8; 64] = hex::decode(sig_hex).ok()?.try_into().ok()?;
+        let sig: [u8; 64] = decode_hex_array(sig_hex)?;
         Some(ed25519_verify(
             &canonical_caps_bytes(onion, caps),
             &sig,
@@ -1185,24 +1352,26 @@ pub fn verify_caps_sig(onion: &str, caps: &Caps, caps_sig: Option<&str>) -> bool
 pub fn canonical_announce_bytes(ann: &Announce) -> Vec<u8> {
     // Hand-built in fixed key order { v, onion, weight, ts, nonce }, no whitespace,
     // matching `JSON.stringify` byte-for-byte (bootnode/announce.mjs:38).
-    let mut s = String::new();
+    let mut s = String::with_capacity(160 + ann.onion.len() + ann.nonce.len());
     s.push_str("{\"v\":");
-    s.push_str(&ann.v.to_string());
+    push_u64(&mut s, ann.v);
     s.push_str(",\"onion\":");
     push_json_string(&mut s, &ann.onion);
     s.push_str(",\"weight\":");
-    s.push_str(&ann.weight.to_string());
+    push_u64(&mut s, ann.weight);
     s.push_str(",\"ts\":");
-    s.push_str(&ann.ts.to_string());
+    push_u64(&mut s, ann.ts);
     s.push_str(",\"nonce\":");
     push_json_string(&mut s, &ann.nonce);
     // T-FEAT-10: caps ride inside the onion-signed announce bytes ONLY when present,
     // appended AFTER `nonce` (mirrors bootnode/announce.mjs appending caps when hasCaps).
     // A no-caps announce is byte-identical to before. Conformance: `announceWithCaps`.
     if let Some(caps) = &ann.caps {
-        if has_caps(caps) {
+        // One canonicalization serves both the `has_caps` test and the serialization.
+        let known = canonical_caps(caps);
+        if !canonical_caps_is_empty(&known) || canonical_unknown_caps(caps).is_some() {
             s.push_str(",\"caps\":");
-            s.push_str(&canonical_caps_json(&canonical_caps(caps)));
+            append_canonical_caps_json(&mut s, &known);
         }
     }
     s.push('}');
@@ -1221,11 +1390,11 @@ pub fn canonical_directory_bytes(dir: &Directory) -> Vec<u8> {
     // Fixed key order { version, issued, gateways:[{ onion, pubkey, weight, health }] },
     // no whitespace, matching `JSON.stringify` (lib/directory.mjs:129). Top-level
     // signer/signature and per-gateway operator/staked are EXCLUDED.
-    let mut s = String::new();
+    let mut s = String::with_capacity(48 + dir.gateways.len() * 192);
     s.push_str("{\"version\":");
-    s.push_str(&dir.version.to_string());
+    push_u64(&mut s, dir.version);
     s.push_str(",\"issued\":");
-    s.push_str(&dir.issued.to_string());
+    push_u64(&mut s, dir.issued);
     s.push_str(",\"gateways\":[");
     for (i, g) in dir.gateways.iter().enumerate() {
         if i > 0 {
@@ -1236,7 +1405,7 @@ pub fn canonical_directory_bytes(dir: &Directory) -> Vec<u8> {
         s.push_str(",\"pubkey\":");
         push_json_string(&mut s, &g.pubkey);
         s.push_str(",\"weight\":");
-        s.push_str(&g.weight.to_string());
+        push_u64(&mut s, g.weight);
         s.push_str(",\"health\":");
         push_json_string(&mut s, &g.health);
         // T-FEAT-10: caps + their onion-control signature ride in the signed bytes ONLY
@@ -1246,13 +1415,15 @@ pub fn canonical_directory_bytes(dir: &Directory) -> Vec<u8> {
         // only when it is a string (`Some`), exactly like the JS `typeof g.capsSig ===
         // "string"` guard. Conformance: `directoryWithCaps.canonicalBytesHex`.
         if let Some(caps) = &g.caps {
-            if has_caps(caps) {
+            let known = canonical_caps(caps);
+            let unknown = canonical_unknown_caps(caps);
+            if !canonical_caps_is_empty(&known) || unknown.is_some() {
                 s.push_str(",\"caps\":");
                 // Task 52: preserve UNKNOWN capability fields in the signed bytes (the exact
                 // analog of the JS `canonicalDirectoryBytes` using `canonicalCapsForBytes`), so a
                 // directory carrying a future `caps.*` field still verifies here. Byte-identical
-                // to `canonical_caps_json(canonical_caps(caps))` when there are no unknown fields.
-                s.push_str(&canonical_caps_for_bytes_json(caps));
+                // to `append_canonical_caps_json(canonical_caps(caps))` when there are no unknown fields.
+                append_caps_object(&mut s, &known, unknown.as_deref());
                 if let Some(sig) = &g.caps_sig {
                     s.push_str(",\"capsSig\":");
                     push_json_string(&mut s, sig);
@@ -1320,13 +1491,29 @@ fn is_threshold_directory(dir: &Directory) -> bool {
 /// loop the single-sig path used before it was factored out here.
 fn check_gateway_bindings(dir: &Directory) -> Result<()> {
     for g in &dir.gateways {
-        let onion12: String = g.onion.chars().take(12).collect();
+        // The 12-char onion prefix only appears in a failure reason, so build it lazily.
+        let onion12 = || -> String { g.onion.chars().take(12).collect() };
         let derived = match onion_to_pubkey(&g.onion) {
             Ok(pk) => pk,
-            Err(e) => return Err(Error::Reason(format!("bad-onion:{onion12}..:{e}"))),
+            Err(e) => return Err(Error::Reason(format!("bad-onion:{}..:{e}", onion12()))),
         };
-        if hex::encode(derived) != g.pubkey.to_lowercase() {
-            return Err(Error::Reason(format!("pubkey-onion-mismatch:{onion12}..")));
+        // `hex(derived) == pubkey.to_lowercase()`. For an ASCII pubkey, Unicode lowercasing is
+        // ASCII lowercasing, so compare in place; anything else keeps the exact original form.
+        let matches = if g.pubkey.is_ascii() {
+            let p = g.pubkey.as_bytes();
+            p.len() == 64
+                && derived.iter().zip(p.as_chunks::<2>().0).all(|(&b, pair)| {
+                    pair[0].to_ascii_lowercase() == HEX_LOWER[usize::from(b >> 4)]
+                        && pair[1].to_ascii_lowercase() == HEX_LOWER[usize::from(b & 0x0f)]
+                })
+        } else {
+            hex_lower_eq(&derived, g.pubkey.to_lowercase().as_bytes())
+        };
+        if !matches {
+            return Err(Error::Reason(format!(
+                "pubkey-onion-mismatch:{}..",
+                onion12()
+            )));
         }
         // T-FEAT-10 (lib/directory.mjs:325): an entry that advertises caps MUST carry a
         // valid onion-control signature over exactly those caps. This is what makes the
@@ -1336,7 +1523,7 @@ fn check_gateway_bindings(dir: &Directory) -> Result<()> {
         // (additive; legacy entries are unaffected).
         if let Some(caps) = &g.caps {
             if has_caps(caps) && !verify_caps_sig(&g.onion, caps, g.caps_sig.as_deref()) {
-                return Err(Error::Reason(format!("bad-caps-sig:{onion12}..")));
+                return Err(Error::Reason(format!("bad-caps-sig:{}..", onion12())));
             }
         }
     }
@@ -1414,8 +1601,8 @@ pub fn verify_directory_threshold(dir: &Directory, pinned_signers: &[&str]) -> R
         // Decode pubkey + signature hex; any malformed hex simply does not verify (the JS
         // ed25519Verify swallows decode errors and returns false), so this signer is skipped.
         let verified = (|| -> Option<bool> {
-            let pk: [u8; 32] = hex::decode(&norm).ok()?.try_into().ok()?;
-            let sig: [u8; 64] = hex::decode(&signatures[i]).ok()?.try_into().ok()?;
+            let pk: [u8; 32] = decode_hex_array(&norm)?;
+            let sig: [u8; 64] = decode_hex_array(&signatures[i])?;
             Some(ed25519_verify(&bytes, &sig, &pk))
         })()
         .unwrap_or(false);
@@ -1471,8 +1658,8 @@ pub fn verify_directory(dir: &Directory, pinned_signer_hex: &str) -> Result<()> 
     // Decode pinned signer + signature; any malformed input fails as `bad-signature`
     // (the JS ed25519Verify swallows decode/parse errors and returns false).
     let sig_ok = (|| -> Option<bool> {
-        let pk_bytes: [u8; 32] = hex::decode(pinned_signer_hex).ok()?.try_into().ok()?;
-        let sig_bytes: [u8; 64] = hex::decode(signature_hex).ok()?.try_into().ok()?;
+        let pk_bytes: [u8; 32] = decode_hex_array(pinned_signer_hex)?;
+        let sig_bytes: [u8; 64] = decode_hex_array(signature_hex)?;
         Some(ed25519_verify(
             &canonical_directory_bytes(dir),
             &sig_bytes,
@@ -1567,7 +1754,7 @@ pub fn verify_announce(
     }
 
     let onion_sig_ok = (|| -> Option<bool> {
-        let sig: [u8; 64] = hex::decode(ann.onion_sig.as_ref()?).ok()?.try_into().ok()?;
+        let sig: [u8; 64] = decode_hex_array(ann.onion_sig.as_ref()?)?;
         Some(ed25519_verify(
             &canonical_announce_bytes(ann),
             &sig,
@@ -1681,10 +1868,19 @@ pub fn verify_listed_entry(
 /// This IS implemented (deterministic, no crypto deps) and is conformance-checked
 /// against `testdata/vectors.json` `operatorAuthMessage` in [`tests`].
 pub fn operator_auth_message(onion: &str, operator: &str) -> String {
-    format!(
-        "Shade Tree gateway operator authorization\nonion={onion}\noperator={}",
-        operator.to_lowercase()
-    )
+    const HEAD: &str = "Shade Tree gateway operator authorization\nonion=";
+    const MID: &str = "\noperator=";
+    let mut s = String::with_capacity(HEAD.len() + onion.len() + MID.len() + operator.len());
+    s.push_str(HEAD);
+    s.push_str(onion);
+    s.push_str(MID);
+    if operator.is_ascii() {
+        // ASCII lowercasing == Unicode lowercasing on ASCII input; no temporary String.
+        s.extend(operator.bytes().map(|b| char::from(b.to_ascii_lowercase())));
+    } else {
+        s.push_str(&operator.to_lowercase());
+    }
+    s
 }
 
 /// Recover the Ethereum address that made an EIP-191 `personal_sign` signature
@@ -1699,7 +1895,7 @@ pub fn verify_operator_sig(onion: &str, operator: &str, operator_sig: &str) -> b
     let Some(address_hex) = claimed.strip_prefix("0x") else {
         return false;
     };
-    if address_hex.len() != 40 || hex::decode(address_hex).is_err() {
+    if address_hex.len() != 40 || decode_hex_array::<20>(address_hex).is_none() {
         return false;
     }
 
@@ -1707,12 +1903,10 @@ pub fn verify_operator_sig(onion: &str, operator: &str, operator_sig: &str) -> b
         .strip_prefix("0x")
         .or_else(|| operator_sig.strip_prefix("0X"))
         .unwrap_or(operator_sig);
-    let Ok(raw) = hex::decode(sig_hex) else {
+    // Exactly 65 bytes of (either-case) hex, decoded on the stack.
+    let Some(raw) = decode_hex_array::<65>(sig_hex) else {
         return false;
     };
-    if raw.len() != 65 {
-        return false;
-    }
     let Ok(sig) = Secp256k1Signature::from_slice(&raw[..64]) else {
         return false;
     };
@@ -1727,7 +1921,9 @@ pub fn verify_operator_sig(onion: &str, operator: &str, operator_sig: &str) -> b
     };
 
     let message = operator_auth_message(onion, operator);
-    let prefix = format!("\x19Ethereum Signed Message:\n{}", message.len());
+    let mut prefix = String::with_capacity(32);
+    prefix.push_str("\x19Ethereum Signed Message:\n");
+    push_u64(&mut prefix, message.len() as u64);
     let mut hasher = Keccak256::new();
     hasher.update(prefix.as_bytes());
     hasher.update(message.as_bytes());
@@ -1742,7 +1938,7 @@ pub fn verify_operator_sig(onion: &str, operator: &str, operator_sig: &str) -> b
         return false;
     }
     let recovered = Keccak256::digest(&pubkey[1..]);
-    hex::encode(&recovered[12..]) == address_hex
+    hex_lower_eq(&recovered[12..], address_hex.as_bytes())
 }
 
 // --------------------------------------------------------------------------
@@ -1762,7 +1958,13 @@ pub fn verify_operator_sig(onion: &str, operator: &str, operator_sig: &str) -> b
 /// implemented (deterministic, no crypto deps) and is conformance-checked in
 /// [`tests`].
 pub fn request_signal(target: &str, nonce: &str) -> String {
-    format!("shade-tree:v4\n{target}\n{nonce}")
+    const PREFIX: &str = "shade-tree:v4\n";
+    let mut s = String::with_capacity(PREFIX.len() + target.len() + 1 + nonce.len());
+    s.push_str(PREFIX);
+    s.push_str(target);
+    s.push('\n');
+    s.push_str(nonce);
+    s
 }
 
 /// `keccak256(utf8(message)) >> 8`, the circuit signal hash (spec 6.2).
@@ -1777,9 +1979,66 @@ pub fn request_signal(target: &str, nonce: &str) -> String {
 /// integer, shift right by 8 bits (drop the least-significant byte), render decimal.
 /// `Keccak256` here is Ethereum/rlnjs keccak (the original padding), NOT NIST `Sha3_256`.
 pub fn calculate_signal_hash(message: &str) -> String {
-    let digest = Keccak256::digest(message.as_bytes()); // 32 bytes, big-endian
-    let x = BigUint::from_bytes_be(&digest) >> 8u32; // drop least-significant byte
-    x.to_str_radix(10)
+    let digest: [u8; 32] = Keccak256::digest(message.as_bytes()).into(); // big-endian
+    signal_hash_from_digest(&digest)
+}
+
+/// The decimal rendering of `uint256_be(digest) >> 8`: the second half of
+/// [`calculate_signal_hash`], for a caller that already holds the 32-byte Keccak digest.
+///
+/// Fixed-width and heap-free until the final exactly-sized `String`: the shifted value is at
+/// most 248 bits (< 10^75), held as four big-endian `u64` limbs and peeled into base-10^19
+/// chunks on the stack. Output is the canonical decimal (no sign, no leading zeros, `"0"`
+/// for zero), identical to `BigUint::from_bytes_be(digest) >> 8` rendered in radix 10.
+pub fn signal_hash_from_digest(digest: &[u8; 32]) -> String {
+    let mut buf = [0u8; SIGNAL_HASH_MAX_DIGITS];
+    let digits = shr8_decimal(digest, &mut buf);
+    let mut s = String::with_capacity(digits.len());
+    // Every byte is an ASCII digit.
+    s.extend(digits.iter().map(|&b| char::from(b)));
+    s
+}
+
+/// Upper bound on the decimal digits of a 248-bit value (2^248 - 1 has 75 digits), rounded up
+/// to a whole number of 19-digit chunks.
+const SIGNAL_HASH_MAX_DIGITS: usize = 76;
+/// 10^19, the largest power of ten that fits a `u64`.
+const TEN_POW_19: u64 = 10_000_000_000_000_000_000;
+
+/// Render `uint256_be(digest) >> 8` as ASCII decimal digits into `buf`, returning the used
+/// tail. Pure fixed-width arithmetic, no allocation.
+fn shr8_decimal<'a>(digest: &[u8; 32], buf: &'a mut [u8; SIGNAL_HASH_MAX_DIGITS]) -> &'a [u8] {
+    // `>> 8` on a big-endian integer == drop the last byte and left-pad one zero byte.
+    let mut shifted = [0u8; 32];
+    shifted[1..].copy_from_slice(&digest[..31]);
+    let mut limbs = [0u64; 4]; // limbs[0] most significant
+    for (limb, chunk) in limbs.iter_mut().zip(shifted.as_chunks::<8>().0) {
+        *limb = u64::from_be_bytes(*chunk);
+    }
+    let mut end = SIGNAL_HASH_MAX_DIGITS;
+    loop {
+        // limbs /= 10^19, rem = limbs % 10^19 (schoolbook long division, MSB limb first).
+        let mut rem: u128 = 0;
+        for limb in limbs.iter_mut() {
+            let cur = (rem << 64) | u128::from(*limb);
+            *limb = (cur / u128::from(TEN_POW_19)) as u64;
+            rem = cur % u128::from(TEN_POW_19);
+        }
+        let mut chunk = rem as u64;
+        for _ in 0..19 {
+            end -= 1;
+            buf[end] = b'0' + (chunk % 10) as u8;
+            chunk /= 10;
+        }
+        if limbs == [0; 4] {
+            break;
+        }
+    }
+    // Strip the zero padding of the most significant chunk, keeping one digit for zero.
+    while end < SIGNAL_HASH_MAX_DIGITS - 1 && buf[end] == b'0' {
+        end += 1;
+    }
+    &buf[end..]
 }
 
 /// Bounds check for a signal field before hashing (spec 6.3).
@@ -1850,9 +2109,10 @@ pub struct VerifiedReceipt {
 /// boolean. Hand-built in fixed key order (NOT via a serializer), matching
 /// `JSON.stringify` byte-for-byte — see `testdata/vectors.json` `canonicalReceiptBytesHex`.
 pub fn canonical_receipt_bytes(v: u64, onion: &str, epoch: &str, ok: bool) -> Vec<u8> {
-    let mut s = String::from(RECEIPT_DOMAIN);
+    let mut s = String::with_capacity(RECEIPT_DOMAIN.len() + onion.len() + epoch.len() + 64);
+    s.push_str(RECEIPT_DOMAIN);
     s.push_str("{\"v\":");
-    s.push_str(&v.to_string());
+    push_u64(&mut s, v);
     s.push_str(",\"onion\":");
     push_json_string(&mut s, onion);
     s.push_str(",\"epoch\":");
@@ -1948,7 +2208,7 @@ pub fn verify_receipt(
         None => return Err(Error::Reason("bad-sig".into())),
     };
     let sig_ok = (|| -> Option<bool> {
-        let sig: [u8; 64] = hex::decode(sig_hex).ok()?.try_into().ok()?;
+        let sig: [u8; 64] = decode_hex_array(sig_hex)?;
         Some(ed25519_verify(
             &canonical_receipt_bytes(rec.v, &rec.onion, &rec.epoch, rec.ok),
             &sig,
