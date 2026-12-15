@@ -13,14 +13,16 @@ struct IdentityFile {
     seed: String,
 }
 
-pub(crate) struct Signer {
+pub struct Signer {
+    escaped: String,
+    cache: std::sync::Mutex<Option<(u64, String)>>,
     onion: String,
     seed: [u8; 32],
 }
 
 impl Signer {
     /// Load `{onion, seed}` from the node's `identity.local.json`.
-    pub(crate) fn load(path: &Path) -> Result<Self, String> {
+    pub fn load(path: &Path) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
         let file: IdentityFile = serde_json::from_slice(&bytes)
             .map_err(|e| format!("{} missing onion/seed: {e}", path.display()))?;
@@ -32,21 +34,23 @@ impl Signer {
             return Err(format!("{}: onion is empty", path.display()));
         }
         Ok(Self {
+            escaped: serde_json::to_string(&file.onion).unwrap(),
+            cache: Default::default(),
             onion: file.onion,
             seed,
         })
     }
 
     /// A signer over a known seed, for the tests.
-    #[cfg(test)]
-    pub(crate) fn from_seed(seed: [u8; 32]) -> Self {
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        let onion = shadenet_proto::pubkey_to_onion(&shadenet_proto::ed25519_public_key(&seed));
         Self {
-            onion: shadenet_proto::pubkey_to_onion(&shadenet_proto::ed25519_public_key(&seed)),
+            escaped: serde_json::to_string(&onion).unwrap(),
+            cache: Default::default(),
+            onion,
             seed,
         }
     }
-
-    /// The ed25519 seed behind the onion: it signs announces and telemetry reports too.
     pub(crate) fn seed(&self) -> &[u8; 32] {
         &self.seed
     }
@@ -57,7 +61,14 @@ impl Signer {
     }
 
     /// `{"ok":true,"receipt":{...}}`, the success acknowledgement with a receipt attached.
-    pub(crate) fn ack(&self, epoch: u64) -> String {
+    pub fn ack(&self, epoch: u64) -> String {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached, ack)) = &*cache {
+            if *cached == epoch {
+                return ack.clone();
+            }
+        }
+        let bucket = epoch;
         let epoch = epoch.to_string();
         let sig = hex::encode(sign_receipt(
             RECEIPT_VERSION,
@@ -66,10 +77,12 @@ impl Signer {
             true,
             &self.seed,
         ));
-        format!(
+        let ack = format!(
             "{{\"ok\":true,\"receipt\":{{\"v\":{RECEIPT_VERSION},\"onion\":{},\"epoch\":\"{epoch}\",\"ok\":true,\"sig\":\"{sig}\"}}}}",
-            serde_json::to_string(&self.onion).unwrap_or_default()
-        )
+            self.escaped
+        );
+        *cache = Some((bucket, ack.clone()));
+        ack
     }
 }
 
@@ -82,10 +95,7 @@ mod tests {
     fn the_ack_carries_a_receipt_the_client_verifies() {
         let seed = [7_u8; 32];
         let onion = pubkey_to_onion(&ed25519_public_key(&seed));
-        let signer = Signer {
-            onion: onion.clone(),
-            seed,
-        };
+        let signer = Signer::from_seed(seed);
         let ack = signer.ack(42);
         assert!(ack.starts_with(&format!(
             "{{\"ok\":true,\"receipt\":{{\"v\":1,\"onion\":\"{onion}\",\"epoch\":\"42\",\"ok\":true,\"sig\":\""
