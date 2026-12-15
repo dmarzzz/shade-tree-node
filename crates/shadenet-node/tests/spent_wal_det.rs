@@ -148,6 +148,51 @@ fn timing() {
     }
 }
 #[test]
+fn a_restored_strict_prefix_of_the_old_journal_is_skipped() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("spent");
+    let w = d.path().join("spent.wal");
+    let c = Arc::new(ManualClock::new(100));
+    let s = open(&p, &c);
+    for n in ["1", "2", "3"] {
+        s.admit(n, share(1), None);
+        s.flush_checked().unwrap();
+    }
+    let old = fs::read(&w).unwrap();
+    s.admit("2", share(2), None);
+    s.compact().unwrap();
+    drop(s);
+    let frames: Vec<&[u8]> = old.split_inclusive(|b| *b == 10).collect();
+    assert_eq!(frames.len(), 3);
+    for keep in 1..frames.len() {
+        // A backup restore brings back only the first frames of the pre-compaction journal.
+        fs::write(&w, frames[..keep].concat()).unwrap();
+        let s = open(&p, &c);
+        for n in ["1", "2", "3"] {
+            assert!(s.is_known(n), "keep {keep}");
+        }
+        assert_eq!(
+            s.admit("2", share(1), None),
+            Admission::Refused("rate-slashed"),
+            "the stale prefix does not undo the snapshot's slash"
+        );
+        s.admit("4", share(1), None);
+        s.flush_checked().unwrap();
+        drop(s);
+        let s = open(&p, &c);
+        assert!(s.is_known("4"), "appends after the stale prefix replay");
+        assert_eq!(
+            s.admit("2", share(1), None),
+            Admission::Refused("rate-slashed")
+        );
+        drop(s);
+        open(&p, &c).compact().unwrap();
+        let s = open(&p, &c);
+        assert!(s.is_known("4"));
+        assert!(fs::read(&w).unwrap().is_empty());
+    }
+}
+#[test]
 fn failed_append_retains_the_batch() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("spent");

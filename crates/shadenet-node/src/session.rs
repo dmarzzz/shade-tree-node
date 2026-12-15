@@ -10,7 +10,7 @@
 use shadenet_service::clock::{Clock, SystemClock};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value;
 use shadenet_proto::session::{
@@ -213,7 +213,6 @@ struct Book {
     slot: String,
     expires_at: Duration,
     last_activity: Duration,
-    payload_marker: Instant,
     draining: bool,
     open_streams: usize,
     pending_connects: usize,
@@ -247,6 +246,20 @@ pub struct Books {
     inner: Mutex<Inner>,
     max_sessions: usize,
     stream_max: Option<Duration>,
+}
+
+/// When a book opened at `now` expires. A lifetime past the end of the clock saturates to
+/// `Duration::MAX`, a book that never expires by lifetime (idle and stream caps still apply);
+/// a zero lifetime expires at once, so the first reservation is refused.
+fn expiry(now: Duration, lifetime: Duration) -> Duration {
+    now.saturating_add(lifetime)
+}
+
+impl Reservation {
+    /// Report payload through this reservation's book, as the relay does for each chunk.
+    pub fn record_payload(&self) {
+        self.shaping.touch();
+    }
 }
 
 fn slot_key(nullifier: &str, epoch: &str) -> String {
@@ -319,8 +332,8 @@ impl Books {
             policy.up_burst_bytes,
             policy.down_bytes_per_second,
             policy.down_burst_bytes,
+            Arc::clone(&self.clock),
         ));
-        let marker = shaping.last_payload();
         inner.books.insert(
             init.digest.clone(),
             Book {
@@ -329,14 +342,13 @@ impl Books {
                 ticket_streams: vec![None; commitments.len()],
                 commitments,
                 slot: slot.clone(),
-                expires_at: now + policy.lifetime,
+                expires_at: expiry(now, policy.lifetime),
                 draining: false,
                 open_streams: 0,
                 pending_connects: 0,
                 streams: HashMap::new(),
                 shaping,
                 last_activity: now,
-                payload_marker: marker,
             },
         );
         inner.by_slot.insert(slot, init.digest.clone());
@@ -528,12 +540,10 @@ impl Books {
                     continue;
                 }
             }
-            // The relay exposes an opaque activity marker. Measure idle time only on our clock.
-            let marker = book.shaping.last_payload();
-            if marker != book.payload_marker {
-                book.payload_marker = marker;
-                book.last_activity = now;
-            }
+            // The relay stamps each payload on this clock, so idle time counts from the
+            // payload itself, not from the sweep that first notices it.
+            let payload = Duration::from_millis(book.shaping.last_payload());
+            book.last_activity = book.last_activity.max(payload);
             if now.saturating_sub(book.last_activity) >= book.policy.idle_timeout {
                 closing.push((digest.clone(), "session-idle"));
                 continue;

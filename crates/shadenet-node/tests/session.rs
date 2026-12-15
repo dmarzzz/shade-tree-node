@@ -473,12 +473,17 @@ mod deterministic {
         down_burst_bytes: 100,
     };
     fn fixture() -> (Books, Arc<ManualClock>, Vec<Ticket>) {
+        fixture_with(&POLICY)
+    }
+    fn fixture_with(policy: &'static Policy) -> (Books, Arc<ManualClock>, Vec<Ticket>) {
         let clock = Arc::new(ManualClock::new(1000));
+        // Start the monotonic clock away from zero so a stamp at zero cannot pass for one.
+        clock.set_monotonic_ms(5_000);
         let books = Books::new_with_clock(1, Some(Duration::from_millis(150)), clock.clone());
         let secrets: Vec<_> = (1..=6u8).map(|x| [x; 32]).collect();
         let built = build_ticket_book(&secrets).unwrap();
         let mut init=validate_init(&json!({"v":1,"class":"research-v1","gateway":onion(),"nonce":"00112233445566778899aabbccddeeff","ticketCommitments":built.commitments,"ticketBookDigest":built.ticket_book_digest})).unwrap();
-        init.policy = &POLICY;
+        init.policy = policy;
         books.open(&init, "1", "2").unwrap();
         let tickets = secrets
             .into_iter()
@@ -491,6 +496,69 @@ mod deterministic {
             })
             .collect();
         (books, clock, tickets)
+    }
+    static LONG: Policy = Policy {
+        lifetime: Duration::from_secs(3600),
+        ..POLICY
+    };
+    static ZERO: Policy = Policy {
+        lifetime: Duration::ZERO,
+        ..POLICY
+    };
+    static FOREVER: Policy = Policy {
+        lifetime: Duration::MAX,
+        ..POLICY
+    };
+    #[test]
+    fn idle_time_counts_from_the_payload_not_the_sweep_that_sees_it() {
+        let (b, c, t) = fixture_with(&LONG);
+        let a = b.reserve(&t[0], "example.com:443").unwrap();
+        assert!(b.spend(&a));
+        c.advance_ms(500);
+        a.record_payload();
+        // No sweep runs until a full idle interval after the payload.
+        c.advance_ms(999);
+        b.sweep_once();
+        let r = b.reserve(&t[1], "example.com:443").unwrap();
+        b.release(&r);
+        c.advance_ms(1);
+        b.sweep_once();
+        assert_eq!(
+            b.reserve(&t[1], "example.com:443").err(),
+            Some("session-unknown"),
+            "a delayed first sweep must not grant a fresh idle interval"
+        );
+
+        // The same with no sweep at all between the payload and the deadline.
+        let (b, c, t) = fixture_with(&LONG);
+        let a = b.reserve(&t[0], "example.com:443").unwrap();
+        assert!(b.spend(&a));
+        c.advance_ms(300);
+        a.record_payload();
+        c.advance_ms(5_000);
+        b.sweep_once();
+        assert_eq!(
+            b.reserve(&t[1], "example.com:443").err(),
+            Some("session-unknown")
+        );
+    }
+    #[test]
+    fn zero_and_maximum_lifetimes_do_not_overflow() {
+        let (b, _, t) = fixture_with(&ZERO);
+        assert_eq!(
+            b.reserve(&t[0], "example.com:443").err(),
+            Some("session-expired"),
+            "a zero lifetime expires at once"
+        );
+        let (b, c, t) = fixture_with(&FOREVER);
+        c.advance_ms(u64::MAX / 2);
+        let a = b.reserve(&t[0], "example.com:443").unwrap();
+        a.record_payload();
+        b.sweep_once();
+        assert!(
+            b.spend(&a),
+            "a saturated lifetime never expires by lifetime"
+        );
     }
     #[tokio::test]
     async fn caps_and_payload_limit_close_the_whole_book() {

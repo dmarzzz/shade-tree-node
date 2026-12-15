@@ -1,13 +1,28 @@
 //! Nullifier spent set (`gateway.mjs` `makeSpentSet`, `makeSpentStatePersister`): one proof
 //! share per nullifier, an honest-retry window for an exact replay, over-spend detection on a
 //! second distinct share, and a restart snapshot that keeps budgets closed across a restart.
+//!
+//! Durability boundary: [`SpentSet::admit`] changes memory only. A change is durable once a
+//! later [`SpentSet::flush_checked`] (or [`SpentSet::compact`]) returns `Ok`; a failed call
+//! keeps the pending batch for the next attempt. A caller that acknowledges an admission
+//! before a checked flush accepts losing it on a crash: with [`SpentSet::flush_periodically`]
+//! that loss window is the flush interval (two seconds) plus any run of failed flushes. A
+//! caller that needs durable acknowledgements awaits `flush_checked` (batched if it likes)
+//! before it answers.
+//!
+//! Capacity: one limit bounds both the live nullifiers and the live envelope fingerprints.
+//! Admission refuses a new nullifier at the limit after expiring what it can, replay enforces
+//! the same limit, compaction refuses to install a snapshot the loader would reject, and the
+//! loader applies the limit to live entries only, so a snapshot whose entries have expired
+//! always reopens. Recovery reads the snapshot under a byte ceiling derived from the limit and
+//! streams the journal one bounded frame at a time.
 
 use sha3::{Digest, Sha3_256};
 use shadenet_service::clock::{Clock, SystemClock};
 use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,7 +31,17 @@ use serde::{Deserialize, Serialize};
 use shadenet_rln::tree::{fr_to_dec, parse_fr};
 
 const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
-const MAX_IMPORTED: usize = 1_000_000;
+/// Live nullifiers (and live envelope fingerprints) held at once.
+const MAX_LIVE: usize = 1_000_000;
+/// Snapshot bytes allowed per unit of capacity, checked before reading or installing one.
+const SNAPSHOT_BYTES_PER_ENTRY: u64 = 2048;
+/// Encoded bytes of one new admission's nullifier, share and fingerprint. Verified fields are
+/// short decimals and a bounded nonce, so only a hostile encoding comes near this.
+const MAX_ADMISSION_BYTES: usize = 1536;
+/// Longest journal frame, newline included. Larger is corruption, never a torn append.
+const MAX_FRAME: usize = 4096;
+/// The refusal when the set is full or an admission is too large to journal.
+const REASON_CAPACITY: &str = "spent-capacity";
 
 #[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
 pub struct Share {
@@ -62,6 +87,19 @@ struct Disk {
     sequence: u64,
     offset: u64,
     retry: Vec<Change>,
+    #[cfg(test)]
+    fault: Option<Fault>,
+}
+
+/// A one-shot journal fault for tests: the next append fails after the real file has been
+/// opened and truncated to the committed offset.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum Fault {
+    /// Write only this many bytes of the batch, then fail.
+    PartialWrite(usize),
+    /// Write the whole batch, then fail the sync.
+    Sync,
 }
 
 #[derive(Default)]
@@ -92,6 +130,7 @@ pub struct SpentSet {
     ttl: Duration,
     replay_window: Duration,
     path: Option<PathBuf>,
+    limit: usize,
 }
 
 fn legacy_field(value: &str) -> Option<String> {
@@ -115,6 +154,9 @@ impl Inner {
         );
         self.seen_envelopes.insert(key, at);
     }
+    fn full(&self, limit: usize) -> bool {
+        self.seen.len() >= limit || self.seen_envelopes.len() >= limit
+    }
 }
 
 impl SpentSet {
@@ -131,6 +173,15 @@ impl SpentSet {
         path: Option<PathBuf>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, String> {
+        Self::open(epoch_seconds, replay_window, path, clock, MAX_LIVE)
+    }
+    fn open(
+        epoch_seconds: u64,
+        replay_window: Duration,
+        path: Option<PathBuf>,
+        clock: Arc<dyn Clock>,
+        limit: usize,
+    ) -> Result<Self, String> {
         let set = Self {
             inner: Mutex::default(),
             disk: Mutex::default(),
@@ -138,6 +189,7 @@ impl SpentSet {
             ttl: Duration::from_secs(epoch_seconds.saturating_mul(2)),
             replay_window,
             path,
+            limit,
         };
         set.load().map_err(|e| {
             let file = set
@@ -166,6 +218,18 @@ impl SpentSet {
         let now = self.clock.now_ms();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(seen) = inner.seen.get_mut(nullifier) else {
+            let encoded = serde_json::to_vec(&(nullifier, &share, &envelope_key))
+                .map_or(usize::MAX, |b| b.len());
+            if encoded > MAX_ADMISSION_BYTES {
+                return Admission::Refused(REASON_CAPACITY);
+            }
+            if inner.full(self.limit) {
+                self.expire(&mut inner);
+                if inner.full(self.limit) {
+                    tracing::warn!(limit = self.limit, "spent set full, admission refused");
+                    return Admission::Refused(REASON_CAPACITY);
+                }
+            }
             if self.path.is_some() {
                 inner.dirty.push(Change::Put(
                     nullifier.into(),
@@ -246,7 +310,7 @@ impl SpentSet {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let snapshot: Snapshot = match std::fs::read(path) {
+        let snapshot: Snapshot = match read_bounded(path, max_snapshot_bytes(self.limit)) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Snapshot {
                 through: 0,
@@ -257,13 +321,19 @@ impl SpentSet {
             Err(e) => return Err(e.to_string()),
         };
 
-        if snapshot.version != 1
-            || snapshot.entries.len() > MAX_IMPORTED
-            || snapshot.envs.len() > MAX_IMPORTED
-        {
-            return Err("unsupported or oversized snapshot".into());
+        if snapshot.version != 1 {
+            return Err("unsupported snapshot".into());
         }
         let cutoff = self.cutoff();
+        // The limit applies to live entries: expired ones are dropped, not counted.
+        if snapshot.entries.iter().filter(|e| e.at >= cutoff).count() > self.limit
+            || snapshot.envs.iter().filter(|(_, at)| *at >= cutoff).count() > self.limit
+        {
+            return Err(format!(
+                "snapshot holds more than {} live entries",
+                self.limit
+            ));
+        }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut restored = 0;
         if snapshot.entries.iter().any(|e| e.at < cutoff)
@@ -271,7 +341,7 @@ impl SpentSet {
         {
             inner.dirty.push(Change::Sweep(cutoff));
         }
-        for entry in snapshot.entries.into_iter().take(MAX_IMPORTED) {
+        for entry in snapshot.entries {
             if entry.at < cutoff {
                 continue;
             }
@@ -309,7 +379,7 @@ impl SpentSet {
                 restored += 1;
             }
         }
-        for (key, at) in snapshot.envs.into_iter().take(MAX_IMPORTED) {
+        for (key, at) in snapshot.envs {
             if at < cutoff {
                 continue;
             }
@@ -340,13 +410,18 @@ impl SpentSet {
         inner.expiry = index;
         let mut disk = self.disk.lock().unwrap();
         disk.sequence = snapshot.through;
-        disk.offset =
-            recover(&wal(path), &mut inner, &mut disk.sequence).map_err(|e| e.to_string())?;
+        let replay = Replay {
+            limit: self.limit,
+            cutoff,
+        };
+        disk.offset = recover(&wal(path), &mut inner, &mut disk.sequence, replay)
+            .map_err(|e| e.to_string())?;
         self.expire(&mut inner);
         Ok(())
     }
 
-    /// Call before acknowledging a persistent admission. Failed batches remain pending.
+    /// Make every admission so far durable. Call before acknowledging a persistent admission;
+    /// on error the batch stays pending and the next call retries it from the last commit.
     pub fn flush_checked(&self) -> io::Result<()> {
         let mut disk = self.disk.lock().unwrap();
         {
@@ -395,6 +470,15 @@ impl SpentSet {
             return Err(io::Error::other("short WAL"));
         }
         file.set_len(disk.offset)?;
+        #[cfg(test)]
+        if let Some(fault) = disk.fault.take() {
+            let written = match fault {
+                Fault::PartialWrite(n) => n.min(bytes.len()),
+                Fault::Sync => bytes.len(),
+            };
+            file.write_all(&bytes[..written])?;
+            return Err(io::Error::other("injected journal fault"));
+        }
         file.write_all(&bytes)?;
         file.sync_all()?;
         #[cfg(unix)]
@@ -441,7 +525,17 @@ impl SpentSet {
         drop(inner);
         Self::append(path, &mut disk)?;
         snapshot.through = disk.sequence;
-        write_private(path, &serde_json::to_vec(&snapshot)?, sync)?;
+        let body = serde_json::to_vec(&snapshot)?;
+        // Never install what the loader would refuse: keep the journal and fail instead.
+        if snapshot.entries.len() > self.limit
+            || snapshot.envs.len() > self.limit
+            || body.len() as u64 > max_snapshot_bytes(self.limit)
+        {
+            return Err(io::Error::other(
+                "snapshot would exceed the spent set capacity; journal kept",
+            ));
+        }
+        write_private(path, &body, sync)?;
         if disk.offset != 0 {
             let file = File::options().write(true).open(wal(path))?;
             file.set_len(0)?;
@@ -490,21 +584,73 @@ fn parent(path: &Path) -> &Path {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
 }
-fn recover(path: &Path, inner: &mut Inner, sequence: &mut u64) -> io::Result<u64> {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
+/// The largest snapshot the loader reads, and so the largest compaction installs.
+fn max_snapshot_bytes(limit: usize) -> u64 {
+    (limit as u64)
+        .saturating_mul(SNAPSHOT_BYTES_PER_ENTRY)
+        .saturating_add(4096)
+}
+
+/// Read a whole file only if it is at most `max` bytes; refuse before allocating otherwise.
+fn read_bounded(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len > max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file is {len} bytes, over the {max} byte limit"),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    // The file may grow after the size check; never read past the limit.
+    file.take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file is over the {max} byte limit"),
+        ));
+    }
+    Ok(bytes)
+}
+
+#[derive(Clone, Copy)]
+struct Replay {
+    limit: usize,
+    cutoff: u64,
+}
+
+/// Replay the journal one bounded frame at a time; memory never holds more than one frame.
+fn recover(path: &Path, inner: &mut Inner, sequence: &mut u64, replay: Replay) -> io::Result<u64> {
+    let file = match File::open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e),
     };
+    let mut reader = io::BufReader::new(file);
     let mut offset = 0;
-    for line in bytes.split_inclusive(|b| *b == b'\n') {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        (&mut reader)
+            .take(MAX_FRAME as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        if line.is_empty() {
+            break;
+        }
+        if line.len() > MAX_FRAME {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("oversized WAL frame (over {MAX_FRAME} bytes)"),
+            ));
+        }
         let valid = line.strip_suffix(b"\n").and_then(|l| {
             let i = l.iter().rposition(|b| *b == b' ')?;
             let body = l[..i].strip_prefix(&[0x1e])?;
             (hex::encode(Sha3_256::digest(body)).as_bytes() == &l[i + 1..]).then_some(body)
         });
         let Some(body) = valid else {
-            if offset + line.len() != bytes.len() || line[1..].contains(&0x1e) {
+            let last = reader.fill_buf()?.is_empty();
+            if !last || line[1..].contains(&0x1e) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "corrupt interior WAL frame",
@@ -528,7 +674,20 @@ fn recover(path: &Path, inner: &mut Inner, sequence: &mut u64) -> io::Result<u64
         }
         *sequence = id;
         match op {
-            Change::Put(n, share, key, at) => inner.put(n, share, key, at),
+            Change::Put(n, share, key, at) => {
+                // Admission applied the same limit, so this only trips on a lowered limit.
+                if !inner.seen.contains_key(&n) && inner.full(replay.limit) {
+                    SpentSet::sweep(inner, replay.cutoff);
+                    inner.dirty.push(Change::Sweep(replay.cutoff));
+                    if inner.full(replay.limit) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("WAL holds more than {} live entries", replay.limit),
+                        ));
+                    }
+                }
+                inner.put(n, share, key, at);
+            }
             Change::Slash(n) => {
                 if let Some(v) = inner.seen.get_mut(&n) {
                     v.slashed = true;
@@ -567,6 +726,206 @@ mod tests {
 
     fn set_for_test(epoch: u64, window: Duration, path: Option<PathBuf>) -> SpentSet {
         SpentSet::new(epoch, window, path).unwrap()
+    }
+
+    fn limited(path: &Path, clock: &Arc<ManualClock>, limit: usize) -> Result<SpentSet, String> {
+        SpentSet::open(1, Duration::ZERO, Some(path.into()), clock.clone(), limit)
+    }
+
+    fn refused(path: &Path, clock: &Arc<ManualClock>, limit: usize) -> String {
+        limited(path, clock, limit).err().expect("open must fail")
+    }
+
+    use shadenet_service::clock::ManualClock;
+
+    #[test]
+    fn capacity_is_one_limit_for_admission_compaction_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spent");
+        let clock = Arc::new(ManualClock::new(10_000));
+        let set = limited(&path, &clock, 3).unwrap();
+        for n in ["1", "2", "3"] {
+            assert_eq!(set.admit(n, share("1"), None), Admission::First);
+        }
+        assert_eq!(
+            set.admit("4", share("1"), None),
+            Admission::Refused(REASON_CAPACITY),
+            "one admission over the limit"
+        );
+        assert_eq!(set.admit("1", share("1"), None), Admission::Replay);
+        set.compact().unwrap();
+        drop(set);
+        let set = limited(&path, &clock, 3).expect("a full snapshot reopens");
+        assert!(set.is_known("3") && !set.is_known("4"));
+        drop(set);
+
+        // A lowered limit refuses the live snapshot, but not once its entries have expired.
+        assert!(refused(&path, &clock, 2).contains("live entries"));
+        clock.advance_ms(2_001);
+        let set = limited(&path, &clock, 2).expect("an expired snapshot reopens");
+        assert!(!set.is_known("1"));
+        // Expiry frees capacity for new admissions too.
+        for n in ["4", "5"] {
+            assert_eq!(set.admit(n, share("1"), None), Admission::First);
+        }
+        assert_eq!(
+            set.admit("6", share("1"), None),
+            Admission::Refused(REASON_CAPACITY)
+        );
+        set.compact().unwrap();
+    }
+
+    #[test]
+    fn compaction_never_installs_a_snapshot_the_loader_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spent");
+        let clock = Arc::new(ManualClock::new(10_000));
+        let set = limited(&path, &clock, 3).unwrap();
+        set.admit("1", share("1"), None);
+        set.compact().unwrap();
+        let snapshot = std::fs::read(&path).unwrap();
+        set.admit("2", share("1"), None);
+        set.admit("3", share("1"), None);
+        set.flush_checked().unwrap();
+        let journal = std::fs::read(wal(&path)).unwrap();
+        // Past the limit in memory (as a lowered limit or a bug would leave it).
+        set.inner
+            .lock()
+            .unwrap()
+            .put("4".into(), share("1"), "4|1|".into(), 10_000);
+        let error = set.compact().unwrap_err();
+        assert!(error.to_string().contains("journal kept"), "{error}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            snapshot,
+            "snapshot untouched"
+        );
+        assert!(
+            std::fs::read(wal(&path)).unwrap().starts_with(&journal),
+            "journal not truncated"
+        );
+        drop(set);
+        let set = limited(&path, &clock, 3).expect("still reopens");
+        assert!(set.is_known("3") && !set.is_known("4"));
+    }
+
+    #[test]
+    fn replay_applies_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spent");
+        let clock = Arc::new(ManualClock::new(10_000));
+        let set = limited(&path, &clock, 3).unwrap();
+        for n in ["1", "2", "3"] {
+            set.admit(n, share("1"), None);
+        }
+        set.flush_checked().unwrap();
+        drop(set);
+        assert!(refused(&path, &clock, 2).contains("live entries"));
+        clock.advance_ms(2_001);
+        let set = limited(&path, &clock, 2).expect("expired journal entries do not count");
+        assert!(!set.is_known("1"));
+    }
+
+    #[test]
+    fn oversized_files_and_frames_fail_closed_before_allocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spent");
+        let clock = Arc::new(ManualClock::new(10_000));
+        let max = max_snapshot_bytes(1);
+        let padding = " ".repeat(max as usize);
+        std::fs::write(
+            &path,
+            format!("{{\"version\":1,\"entries\":[],\"envs\":[]}}{padding}"),
+        )
+        .unwrap();
+        let error = refused(&path, &clock, 1);
+        assert!(error.contains("byte limit"), "{error}");
+        assert!(
+            limited(&path, &clock, 4).is_ok(),
+            "the same file fits a larger limit"
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        let set = limited(&path, &clock, 4).unwrap();
+        set.admit("1", share("1"), None);
+        set.flush_checked().unwrap();
+        drop(set);
+        let good = std::fs::read(wal(&path)).unwrap();
+        // A frame longer than any append can write is corruption, even as the last frame.
+        for tail in [vec![b'x'; MAX_FRAME + 1], vec![0x1e; 10 * MAX_FRAME]] {
+            std::fs::write(wal(&path), [good.as_slice(), &tail].concat()).unwrap();
+            let error = refused(&path, &clock, 4);
+            assert!(error.contains("oversized WAL frame"), "{error}");
+        }
+        // A torn frame below the bound is still a disposable tail.
+        std::fs::write(wal(&path), [good.as_slice(), &[b'x'; MAX_FRAME]].concat()).unwrap();
+        assert!(limited(&path, &clock, 4).unwrap().is_known("1"));
+        assert_eq!(std::fs::read(wal(&path)).unwrap(), good);
+    }
+
+    #[test]
+    fn an_oversized_admission_is_refused_before_it_reaches_the_journal() {
+        let set = set_for_test(120, Duration::ZERO, None);
+        let nonce = "x".repeat(MAX_ADMISSION_BYTES);
+        assert_eq!(
+            set.admit("1", share("1"), Some(&nonce)),
+            Admission::Refused(REASON_CAPACITY)
+        );
+        assert_eq!(set.admit("1", share("1"), Some("ok")), Admission::First);
+    }
+
+    #[test]
+    fn journal_write_and_sync_faults_retry_from_the_committed_prefix() {
+        for fault in [
+            Fault::PartialWrite(0),
+            Fault::PartialWrite(7),
+            Fault::PartialWrite(usize::MAX),
+            Fault::Sync,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("spent");
+            let clock = Arc::new(ManualClock::new(10_000));
+            let set = limited(&path, &clock, 100).unwrap();
+            set.admit("1", share("1"), None);
+            set.admit("2", share("1"), None);
+            set.flush_checked().unwrap();
+            let committed = std::fs::read(wal(&path)).unwrap();
+            assert_eq!(set.disk.lock().unwrap().sequence, 2);
+
+            set.admit("3", share("1"), None);
+            set.admit("1", share("2"), None);
+            set.disk.lock().unwrap().fault = Some(fault);
+            assert!(set.flush_checked().is_err());
+            assert!(std::fs::read(wal(&path)).unwrap().starts_with(&committed));
+            assert_eq!(set.disk.lock().unwrap().sequence, 2, "no sequence consumed");
+            set.admit("4", share("1"), None);
+            set.flush_checked().unwrap();
+            assert_eq!(set.disk.lock().unwrap().sequence, 5);
+            drop(set);
+
+            let journal = std::fs::read(wal(&path)).unwrap();
+            assert!(
+                journal.starts_with(&committed),
+                "the committed prefix is kept"
+            );
+            let ids: Vec<u64> = journal
+                .split(|b| *b == b'\n')
+                .filter(|l| !l.is_empty())
+                .map(|l| {
+                    let body = &l[1..l.iter().rposition(|b| *b == b' ').unwrap()];
+                    serde_json::from_slice::<(u64, Change)>(body).unwrap().0
+                })
+                .collect();
+            assert_eq!(ids, [1, 2, 3, 4, 5], "one contiguous sequence");
+            let set = limited(&path, &clock, 100).unwrap();
+            assert_eq!(
+                set.admit("1", share("1"), None),
+                Admission::Refused("rate-slashed")
+            );
+            for n in ["2", "3", "4"] {
+                assert!(set.is_known(n));
+            }
+        }
     }
 
     fn share(x: &str) -> Share {
