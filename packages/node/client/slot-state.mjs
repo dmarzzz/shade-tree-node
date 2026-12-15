@@ -118,7 +118,7 @@ function parseState(raw, path) {
   if (keys.join(",") !== "epoch,nextSlot,version" || value.version !== SLOT_STATE_VERSION) {
     throw stateError("SHADE_TREE_SLOT_STATE_CORRUPT", path, "has an unknown shape or version");
   }
-  if (!Number.isSafeInteger(value.epoch) || value.epoch < 0 || !Number.isSafeInteger(value.nextSlot) || value.nextSlot < 0) {
+  if (!Number.isSafeInteger(value.epoch) || value.epoch < 0 || !Number.isSafeInteger(value.nextSlot) || value.nextSlot < 0 || value.nextSlot > MAX_RLN_LIMIT) {
     throw stateError("SHADE_TREE_SLOT_STATE_CORRUPT", path, "contains an invalid epoch or nextSlot");
   }
   return value;
@@ -168,7 +168,8 @@ function saveState(path, state) {
 
 function acquireLock(path, timeoutMs) {
   const lockPath = `${path}.lock`;
-  const deadline = Date.now() + timeoutMs;
+  // EEXIST includes the Rust regular-file fence. Never reclaim either type.
+  const deadline = performance.now() + timeoutMs;
   for (;;) {
     try {
       mkdirSync(lockPath, { mode: 0o700 });
@@ -177,7 +178,7 @@ function acquireLock(path, timeoutMs) {
       if (cause?.code !== "EEXIST") {
         throw stateError("SHADE_TREE_SLOT_STATE_UNAVAILABLE", path, "lock cannot be created", cause);
       }
-      if (Date.now() >= deadline) {
+      if (performance.now() >= deadline) {
         throw stateError("SHADE_TREE_SLOT_STATE_LOCKED", path, `remained locked for ${timeoutMs}ms`, cause);
       }
       // The critical section is a few local filesystem operations. A bounded synchronous
@@ -197,7 +198,7 @@ export function allocatePersistentSlot({ path, epoch, limit, lockTimeoutMs = DEF
   }
   const ep = BigInt(epoch);
   const k = Number(limit);
-  if (ep < 0n || ep > BigInt(Number.MAX_SAFE_INTEGER) || !Number.isSafeInteger(k) || k < 1) {
+  if (ep < 0n || ep > BigInt(Number.MAX_SAFE_INTEGER) || !Number.isSafeInteger(k) || k < 1 || k > MAX_RLN_LIMIT) {
     throw new ShadeTreeSlotStateError("SHADE_TREE_SLOT_STATE_UNAVAILABLE", "invalid epoch or slot limit");
   }
   const timeout = Number(lockTimeoutMs);
@@ -225,7 +226,6 @@ export function allocatePersistentSlot({ path, epoch, limit, lockTimeoutMs = DEF
     // a higher-tier leaf of the same secret may have advanced nextSlot past this proof's tier, and
     // those lower messageIds are already spent for this secret+epoch. A single-leaf member only
     // reaches `=== k`, so this is unchanged for them.
-    if (nextSlot > MAX_RLN_LIMIT) throw stateError("SHADE_TREE_SLOT_STATE_CORRUPT", path, `has nextSlot ${nextSlot} beyond the RLN range ${MAX_RLN_LIMIT}`);
     if (nextSlot >= k) {
       result = { exhausted: true, epoch: ep, used: k, nextSlot };
     } else {
