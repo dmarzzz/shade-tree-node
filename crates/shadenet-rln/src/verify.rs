@@ -77,17 +77,18 @@ pub fn verify(
         .map_err(|e| Error::Pairing(e.to_string()))
 }
 
-fn dec_to_fq(value: &serde_json::Value, what: &str) -> Result<Fq, Error> {
+fn dec_to_fq(value: &serde_json::Value, what: &str, coordinate: &str) -> Result<Fq, Error> {
     let value = value.as_str().ok_or_else(|| Error::NotDecimal {
-        what: what.to_string(),
+        what: format!("{what}.{coordinate}"),
     })?;
     let integer = BigUint::parse_bytes(value.as_bytes(), 10).ok_or_else(|| Error::NotDecimal {
-        what: what.to_string(),
+        what: format!("{what}.{coordinate}"),
     })?;
-    let modulus = BigUint::from_bytes_be(&Fq::MODULUS.to_bytes_be());
-    if integer >= modulus {
+    static MODULUS: std::sync::LazyLock<BigUint> =
+        std::sync::LazyLock::new(|| BigUint::from_bytes_be(&Fq::MODULUS.to_bytes_be()));
+    if integer >= *MODULUS {
         return Err(Error::OutOfField {
-            what: what.to_string(),
+            what: format!("{what}.{coordinate}"),
         });
     }
     Ok(Fq::from(integer))
@@ -101,8 +102,8 @@ fn g1(value: &serde_json::Value, what: &str) -> Result<G1Affine, Error> {
             what: what.to_string(),
         })?;
     let point = G1Affine::new_unchecked(
-        dec_to_fq(&values[0], &format!("{what}.x"))?,
-        dec_to_fq(&values[1], &format!("{what}.y"))?,
+        dec_to_fq(&values[0], what, "x")?,
+        dec_to_fq(&values[1], what, "y")?,
     );
     if !point.is_on_curve() || !point.is_in_correct_subgroup_assuming_on_curve() {
         return Err(Error::NotG1 {
@@ -133,12 +134,12 @@ fn g2(value: &serde_json::Value, what: &str) -> Result<G2Affine, Error> {
         })?;
     let point = G2Affine::new_unchecked(
         Fq2::new(
-            dec_to_fq(&x[0], &format!("{what}.x.c0"))?,
-            dec_to_fq(&x[1], &format!("{what}.x.c1"))?,
+            dec_to_fq(&x[0], what, "x.c0")?,
+            dec_to_fq(&x[1], what, "x.c1")?,
         ),
         Fq2::new(
-            dec_to_fq(&y[0], &format!("{what}.y.c0"))?,
-            dec_to_fq(&y[1], &format!("{what}.y.c1"))?,
+            dec_to_fq(&y[0], what, "y.c0")?,
+            dec_to_fq(&y[1], what, "y.c1")?,
         ),
     );
     if !point.is_on_curve() || !point.is_in_correct_subgroup_assuming_on_curve() {

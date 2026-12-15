@@ -28,3 +28,48 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[profile.release.package.ark-ff]
+opt-level = 3
+
+[profile.release.package.ark-ec]
+opt-level = 3
+
+[profile.release.package.ark-bn254]
+opt-level = 3
+
+[profile.release.package.ark-groth16]
+opt-level = 3
+
+[profile.release.package.ark-poly]
+opt-level = 3
+
+[profile.release.package.ark-relations]
+opt-level = 3
+
+[profile.release.package.ark-serialize]
+opt-level = 3
+
+[profile.release.package.ark-std]
+opt-level = 3
+
+[profile.release.package.light-poseidon]
+opt-level = 3
+
+[profile.release.package.shadenet-rln]
+opt-level = 3
+
+[profile.release.package.shadenet-proto]
+opt-level = 3
+
+[profile.release.package.ed25519-dalek]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.sha3]
+opt-level = 3
+
+[profile.release.package.k256]
+opt-level = 3
