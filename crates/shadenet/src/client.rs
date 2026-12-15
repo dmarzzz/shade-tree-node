@@ -1604,7 +1604,7 @@ impl Client {
         // Session tickets (ADR 0011): a live book at any candidate spends a ticket before any
         // proof; nothing here touches the slot cursor.
         if self.config.session_tickets {
-            if let Some(tunnel) = self.session_spend(target, &gateways).await? {
+            if let Some(tunnel) = self.session_spend(target, &gateways, false).await? {
                 return Ok(tunnel);
             }
         }
@@ -1656,7 +1656,7 @@ impl Client {
             let gate = match &session {
                 Some(_) => {
                     let gate = self.session_init_gate.lock().await;
-                    if let Some(tunnel) = self.session_spend(target, &gateways).await? {
+                    if let Some(tunnel) = self.session_spend(target, &gateways, true).await? {
                         return Ok(tunnel);
                     }
                     Some(gate)
@@ -1826,74 +1826,90 @@ impl Client {
         &self,
         target: &str,
         gateways: &[Gateway],
+        gated: bool,
     ) -> Result<Option<Tunnel>, Error> {
         let onions: Vec<String> = gateways.iter().filter_map(Self::onion_of).collect();
-        let Some(ticket) = self.sessions.take(&onions) else {
-            return Ok(None);
-        };
-        let gateway = gateways
-            .iter()
-            .find(|g| Self::onion_of(g).as_deref() == Some(ticket.onion.trim_end_matches(".onion")))
-            .cloned()
-            .ok_or_else(|| Error::Internal("ticket without its node".into()))?;
-        let spend = transport::TicketSpend {
-            ticket_book_digest: ticket.ticket_book_digest.clone(),
-            index: ticket.index,
-            secret: ticket.secret,
-            request_nonce: ticket.request_nonce.clone(),
-            target: target.to_string(),
-            isolation: self.book_isolation(ticket.isolation),
-        };
-        match self.transport.spend_ticket(&gateway, spend).await {
-            Ok(connected) => {
-                self.report_health(&connected.attempts);
-                tracing::info!(gateway = %connected.gateway.label(), %target, ticket = ticket.index, "ticket accepted");
-                Ok(Some(Tunnel {
-                    stream: connected.stream,
-                    early_data: connected.early_data,
-                    gateway: connected.gateway.label(),
-                    target: target.to_string(),
-                    nullifier: String::new(),
-                    epoch: self.current_epoch(),
-                    receipt: None,
-                    session: Some(ticket.ticket_book_digest.clone()),
-                    waited: Duration::ZERO,
-                }))
-            }
-            Err(transport::Error::GatewayRefused { ack, attempts, .. }) => {
-                self.report_health(&attempts);
-                let reason = ack
-                    .get("err")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                tracing::debug!(%reason, ticket = ticket.index, "ticket refused");
-                if crate::session::refusal_drops_book(&reason) {
-                    // The node no longer holds the book: a fresh proof opens a new one.
-                    self.sessions.forget(&ticket.onion);
-                    return Ok(None);
+        let mut rejected = Vec::new();
+        loop {
+            let Some(ticket) = self.sessions.take(&onions) else {
+                return Ok(None);
+            };
+            let gateway = gateways
+                .iter()
+                .find(|g| {
+                    Self::onion_of(g).as_deref() == Some(ticket.onion.trim_end_matches(".onion"))
+                })
+                .cloned()
+                .ok_or_else(|| Error::Internal("ticket without its node".into()))?;
+            let spend = transport::TicketSpend {
+                ticket_book_digest: ticket.ticket_book_digest.clone(),
+                index: ticket.index,
+                secret: ticket.secret,
+                request_nonce: ticket.request_nonce.clone(),
+                target: target.to_string(),
+                isolation: self.book_isolation(ticket.isolation),
+            };
+            return match self.transport.spend_ticket(&gateway, spend).await {
+                Ok(connected) => {
+                    self.report_health(&connected.attempts);
+                    tracing::info!(gateway = %connected.gateway.label(), %target, ticket = ticket.index, "ticket accepted");
+                    Ok(Some(Tunnel {
+                        stream: connected.stream,
+                        early_data: connected.early_data,
+                        gateway: connected.gateway.label(),
+                        target: target.to_string(),
+                        nullifier: String::new(),
+                        epoch: self.current_epoch(),
+                        receipt: None,
+                        session: Some(ticket.ticket_book_digest.clone()),
+                        waited: Duration::ZERO,
+                    }))
                 }
-                if crate::session::refusal_refunds_ticket(&reason) {
-                    // The node refunded the ticket; the target itself is the problem.
+                Err(transport::Error::GatewayRefused { ack, attempts, .. }) => {
+                    self.report_health(&attempts);
+                    let reason = ack
+                        .get("err")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    tracing::debug!(%reason, ticket = ticket.index, "ticket refused");
+                    if crate::session::refusal_drops_book(&reason) {
+                        // Removal excludes this generation from the next take. Refunds can
+                        // make older generations usable again while a dial is pending.
+                        if !self.sessions.forget_ticket_book(&ticket) || !gated {
+                            return Ok(None);
+                        }
+                        if rejected.contains(&ticket.isolation) {
+                            return Ok(None);
+                        }
+                        rejected.push(ticket.isolation);
+                        if rejected.len() >= crate::session::MAX_GENERATIONS {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                    if crate::session::refusal_refunds_ticket(&reason) {
+                        // The node refunded the ticket; the target itself is the problem.
+                        self.sessions.refund(&ticket);
+                        return Err(Error::NodeRefused {
+                            gateway: gateway.label(),
+                            reason,
+                            ack,
+                        });
+                    }
+                    // ticket-spent / mismatch / conflict: this ticket is lost; try the next one.
+                    Ok(None)
+                }
+                Err(transport::Error::AllCandidatesFailed { attempts }) => {
+                    self.report_health(&attempts);
+                    // The node was unreachable: the ticket is still unused on it.
                     self.sessions.refund(&ticket);
-                    return Err(Error::NodeRefused {
-                        gateway: gateway.label(),
-                        reason,
-                        ack,
-                    });
+                    Err(self
+                        .map_transport_error(transport::Error::AllCandidatesFailed { attempts })
+                        .await)
                 }
-                // ticket-spent / mismatch / conflict: this ticket is lost; try the next one.
-                Ok(None)
-            }
-            Err(transport::Error::AllCandidatesFailed { attempts }) => {
-                self.report_health(&attempts);
-                // The node was unreachable: the ticket is still unused on it.
-                self.sessions.refund(&ticket);
-                Err(self
-                    .map_transport_error(transport::Error::AllCandidatesFailed { attempts })
-                    .await)
-            }
-            Err(error) => Err(self.map_transport_error(error).await),
+                Err(error) => Err(self.map_transport_error(error).await),
+            };
         }
     }
 
@@ -1906,9 +1922,9 @@ impl Client {
         class: &'static shadenet_proto::session::ClassPolicy,
         request: transport::ConnectRequest,
     ) -> Result<Tunnel, Error> {
-        self.session_open(&gateway, class, request).await?;
+        self.session_open(&gateway, class, request, false).await?;
         match self
-            .session_spend(target, std::slice::from_ref(&gateway))
+            .session_spend(target, std::slice::from_ref(&gateway), false)
             .await?
         {
             Some(tunnel) => Ok(tunnel),
@@ -1928,9 +1944,15 @@ impl Client {
         gateway: &Gateway,
         class: &'static shadenet_proto::session::ClassPolicy,
         mut request: transport::ConnectRequest,
+        standby: bool,
     ) -> Result<(), Error> {
         let onion = Self::onion_of(gateway)
             .ok_or_else(|| Error::Internal("session node without an onion".into()))?;
+        if !self.sessions.can_install(&onion) {
+            return Err(Error::Internal(
+                "too many pending session generations".into(),
+            ));
+        }
         let pending = crate::session::PendingBook::draw(&onion, class).map_err(Error::Internal)?;
         request.session = Some(transport::SessionInit {
             class_id: class.class.to_string(),
@@ -1970,7 +1992,11 @@ impl Client {
                     });
                 }
                 tracing::info!(gateway = %gateway.label(), class = class.class, tickets = class.tickets, "session book opened");
-                self.sessions.install(pending);
+                if standby {
+                    self.sessions.preinstall(pending);
+                } else {
+                    self.sessions.install_active(pending);
+                }
                 drop(connected.stream);
                 Ok(())
             }
@@ -1995,11 +2021,10 @@ impl Client {
     /// first request's latency, 8 s or more through a nearby node). It proves once for an
     /// initialization that carries no target, installs the book and spends no ticket, so the
     /// next request starts at a ticket. Returns the node it opened at, or `None` when it did
-    /// nothing: session tickets are off, a live book still has tickets, fewer than two proofs
+    /// nothing: session tickets are off, a book has ample headroom or a standby, fewer than two proofs
     /// are left this epoch (one stays for a request), or no candidate offers sessions.
     pub async fn preopen_book(&self) -> Result<Option<String>, Error> {
-        let has_live_book = |c: &Self| c.sessions.summary().iter().any(|(_, left)| *left > 0);
-        if !self.config.session_tickets || has_live_book(self) {
+        if !self.config.session_tickets || !self.sessions.needs_refill() {
             return Ok(None);
         }
         if self.budget_snapshot().slots_left < 2 {
@@ -2017,8 +2042,11 @@ impl Client {
             return Ok(None);
         };
         // One book per node at a time (ADR 0013): a request that got here first wins.
-        let gate = self.session_init_gate.lock().await;
-        if has_live_book(self) {
+        // The same RAII permit serializes foreground opens and is released on cancellation.
+        let Ok(gate) = self.session_init_gate.try_lock() else {
+            return Ok(None);
+        };
+        if !self.sessions.needs_refill() || self.budget_snapshot().slots_left < 2 {
             return Ok(None);
         }
         let limit = self.tier();
@@ -2065,7 +2093,7 @@ impl Client {
             session: None,
         };
         let label = gateway.label();
-        let outcome = self.session_open(&gateway, class, request).await;
+        let outcome = self.session_open(&gateway, class, request, true).await;
         drop(gate);
         match outcome {
             Ok(()) => {
@@ -2270,15 +2298,15 @@ impl Client {
         let Ok((gateways, _, _)) = self.candidates(443).await else {
             return;
         };
-        let mut attempts = Vec::new();
-        for gateway in gateways
-            .iter()
+        use futures::StreamExt;
+        let nodes = gateways
+            .into_iter()
             .filter(|g| Self::onion_of(g).is_some())
-            .take(count)
-        {
+            .take(count);
+        let dials = nodes.map(|gateway| async move {
             let started = Instant::now();
             let outcome =
-                tokio::time::timeout(self.config.tor_timeout, self.transport.open(gateway)).await;
+                tokio::time::timeout(self.config.tor_timeout, self.transport.open(&gateway)).await;
             let (ok, error) = match outcome {
                 Ok(Ok(stream)) => {
                     drop(stream);
@@ -2289,13 +2317,17 @@ impl Client {
             };
             let latency = started.elapsed().as_secs_f64() * 1000.0;
             tracing::debug!(gateway = %gateway.label(), ok, latency_ms = latency as u64, "warm-up dial");
-            attempts.push(transport::Attempt {
-                gateway: gateway.clone(),
+            transport::Attempt {
+                gateway,
                 dial_succeeded: ok,
                 error,
                 latency_ms: ok.then_some(latency),
-            });
-        }
+            }
+        });
+        let attempts = futures::stream::iter(dials)
+            .buffer_unordered(8)
+            .collect::<Vec<_>>()
+            .await;
         self.report_health(&attempts);
     }
 
@@ -3124,6 +3156,7 @@ mod tests {
         spends: Arc<AtomicUsize>,
         /// Session initializations still to refuse `payload-limit` before accepting.
         refuse: Arc<AtomicUsize>,
+        ticket_errors: Arc<StdMutex<Vec<&'static str>>>,
         group: Group,
         /// Groups handed out by `isolated()` so far.
         tunnel_groups: Arc<AtomicUsize>,
@@ -3140,6 +3173,7 @@ mod tests {
                 books: Arc::clone(&self.books),
                 spends: Arc::clone(&self.spends),
                 refuse: Arc::clone(&self.refuse),
+                ticket_errors: self.ticket_errors.clone(),
                 group,
                 tunnel_groups: Arc::clone(&self.tunnel_groups),
                 dials: Arc::clone(&self.dials),
@@ -3157,6 +3191,7 @@ mod tests {
                 let (client, mut node) = tokio::io::duplex(64 * 1024);
                 let (books, spends) = (Arc::clone(&self.books), Arc::clone(&self.spends));
                 let refuse = Arc::clone(&self.refuse);
+                let ticket_errors = self.ticket_errors.clone();
                 let (group, dials) = (self.group, Arc::clone(&self.dials));
                 let forwarded = Arc::clone(&self.forwarded);
                 tokio::spawn(async move {
@@ -3202,7 +3237,10 @@ mod tests {
                         None => {
                             assert!(envelope.get("ticket").is_some(), "one proof, one book");
                             spends.fetch_add(1, Ordering::SeqCst);
-                            serde_json::json!({ "ok": true })
+                            match ticket_errors.lock().unwrap().pop() {
+                                Some(reason) => serde_json::json!({"ok": false, "err": reason}),
+                                None => serde_json::json!({ "ok": true }),
+                            }
                         }
                     };
                     let _ = node.write_all(format!("{reply}\n").as_bytes()).await;
@@ -3244,6 +3282,7 @@ mod tests {
         books: Arc<AtomicUsize>,
         spends: Arc<AtomicUsize>,
         refuse: Arc<AtomicUsize>,
+        ticket_errors: Arc<StdMutex<Vec<&'static str>>>,
         dials: Arc<StdMutex<Vec<(Group, String)>>>,
         forwarded: Arc<StdMutex<Vec<u8>>>,
     }
@@ -3319,6 +3358,7 @@ mod tests {
                 })
             });
             let refuse = Arc::new(AtomicUsize::new(0));
+            let ticket_errors = Arc::new(StdMutex::new(Vec::new()));
             let dials = Arc::new(StdMutex::new(Vec::new()));
             let forwarded = Arc::new(StdMutex::new(Vec::new()));
             let dialer = BookNode {
@@ -3326,6 +3366,7 @@ mod tests {
                 books: Arc::clone(&books),
                 spends: Arc::clone(&spends),
                 refuse: Arc::clone(&refuse),
+                ticket_errors: ticket_errors.clone(),
                 group: Group::Base,
                 tunnel_groups: Arc::new(AtomicUsize::new(0)),
                 dials: Arc::clone(&dials),
@@ -3345,6 +3386,7 @@ mod tests {
                 books,
                 spends,
                 refuse,
+                ticket_errors,
                 dials,
                 forwarded,
             }
@@ -3518,6 +3560,98 @@ mod tests {
         // A live book with tickets left: nothing to pre-open.
         assert_eq!(rig.client.preopen_book().await.unwrap(), None);
         assert_eq!(rig.proofs().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_a_refill_releases_the_initialization_gate() {
+        let (_now, clock) = hand_clock();
+        let rig = Rig::with_limit("cancel-refill", None, Duration::from_secs(10), clock, 8);
+        let client = rig.client.clone();
+        let opening = tokio::spawn(async move { client.preopen_book().await });
+        until(|| !rig.proofs().is_empty()).await;
+        assert!(rig.client.session_init_gate.try_lock().is_err());
+        opening.abort();
+        assert!(opening.await.unwrap_err().is_cancelled());
+        assert!(rig.client.session_init_gate.try_lock().is_ok());
+        assert!(rig.client.sessions.needs_refill());
+    }
+
+    #[tokio::test]
+    async fn concurrent_refills_share_one_standby_and_failed_attempts_release_the_gate() {
+        let (_now, clock) = hand_clock();
+        let rig = Rig::with_limit("standby", None, Duration::ZERO, clock, 8);
+        let client = &rig.client;
+        for _ in 0..4 {
+            client.connect(TARGET).await.unwrap();
+        }
+        assert!(client.sessions.needs_refill());
+        let gate = client.session_init_gate.lock().await;
+        assert!(client.preopen_book().await.unwrap().is_none());
+        drop(gate);
+        rig.refuse.store(1, Ordering::SeqCst);
+        assert!(client.preopen_book().await.is_err());
+        assert!(client.sessions.needs_refill());
+        let (a, b) = tokio::join!(client.preopen_book(), client.preopen_book());
+        assert_ne!(a.unwrap().is_some(), b.unwrap().is_some());
+        assert_eq!(client.session_books()[0].1, 2);
+        for _ in 0..3 {
+            client.connect(TARGET).await.unwrap();
+        }
+        assert_eq!(client.session_books()[0].1, 5);
+        assert_eq!(rig.proofs().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn gated_idle_refusal_spends_standby_without_proving() {
+        let (_, clock) = hand_clock();
+        let rig = Rig::with_limit("gated-idle", None, Duration::ZERO, clock, 8);
+        for _ in 0..4 {
+            rig.client.connect(TARGET).await.unwrap();
+        }
+        assert!(rig.client.preopen_book().await.unwrap().is_some());
+        let standby = rig.dials.lock().unwrap().last().unwrap().1.clone();
+        *rig.ticket_errors.lock().unwrap() = vec!["session-idle", "ticket-spent"];
+        let tunnel = rig.client.connect(TARGET).await.unwrap();
+        assert_eq!(tunnel.session, Some(standby));
+        assert_eq!(rig.proofs().len(), 2);
+        assert_eq!(rig.client.session_books()[0].1, 5);
+    }
+
+    #[tokio::test]
+    async fn gated_refusals_reach_standby_after_an_older_dial_refunds() {
+        let (_, clock) = hand_clock();
+        let rig = Rig::with_limit("gated-refund", None, Duration::ZERO, clock, 8);
+        let client = &rig.client;
+        for _ in 0..5 {
+            client.connect(TARGET).await.unwrap();
+        }
+        let pending = client.sessions.take(&[NODE.into()]).unwrap();
+        let a = pending.ticket_book_digest.clone();
+        for _ in 0..4 {
+            client.connect(TARGET).await.unwrap();
+        }
+        let b = rig.dials.lock().unwrap().last().unwrap().1.clone();
+        assert!(client.preopen_book().await.unwrap().is_some());
+        let c = rig.dials.lock().unwrap().last().unwrap().1.clone();
+        assert_eq!(rig.proofs().len(), 3);
+
+        let gate = client.session_init_gate.lock().await;
+        *rig.ticket_errors.lock().unwrap() =
+            vec!["session-unknown", "session-unknown", "ticket-spent"];
+        let refund = async {
+            while rig.ticket_errors.lock().unwrap().len() == 3 {
+                tokio::task::yield_now().await;
+            }
+            // A's last dial definitely failed after the fast spend selected B.
+            client.sessions.refund(&pending);
+            drop(gate);
+        };
+        let (result, ()) = tokio::join!(client.connect(TARGET), refund);
+        assert_eq!(result.unwrap().session, Some(c.clone()));
+        assert_eq!(rig.proofs().len(), 3);
+        let dials = rig.dials.lock().unwrap();
+        let tail = &dials[dials.len() - 4..];
+        assert!(tail.iter().map(|d| &d.1).eq([&b, &a, &b, &c]));
     }
 
     // ---- #380: one Tor circuit per book (ADR 0011) ----
