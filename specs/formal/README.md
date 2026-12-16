@@ -18,7 +18,7 @@ or network-wide enforcement. Native replay is a separate refinement check.
 `mutants/substitutions.json` stores executable mutations rather than source forks. The runner materializes each in a temporary
 directory. A Quint mutant must typecheck and violate the specified invariant;
 a Dafny arithmetic or recovery mutant must fail a postcondition in the named
-lemma. The eighth control requires the scanner to reject a false, bodyless
+lemma. The SameSlot control requires the scanner to reject a false, bodyless
 `SameSlot` both with `@Axiom` and without it. Both the scanner and `dafny audit` must
 independently reject an assumption between quote characters. The scanner distinguishes set displays
 in contracts and frames from declaration bodies. Unexpected
@@ -53,11 +53,18 @@ Source baseline: `36d0032d2cd78951f85d8b133cc4b8d7208df990`.
   compaction sweep. A `Replay` is permitted to open another tunnel. No claim
   about asynchronous fleet tally, byte budget persistence or actual slash
   delivery. `slashed` is the local marker, monotonic for a live generation.
-  **Target extension:** baseline periodically writes snapshots, not a WAL.
-  A changing admission here appends one durable full-entry upsert before ack.
-  `crash` replays the snapshot and committed frames, optionally ignoring an
-  extra incomplete frame (`torn`); `compact` atomically snapshots and resets
-  the log. These guarantees require durable writes and an atomic handoff.
+  **Write before ack (#502):** a changing admission queues one full-entry
+  upsert in `dirty` and its nullifier in `waiting`; a replay waits too while
+  anything is queued. `flush` (`SpentSet::commit`, a group commit) appends
+  all of `dirty` to `wal` in one step and only then copies the waiting rows
+  into the ghost `acked`. `crash` keeps the snapshot and `wal`, drops `dirty`
+  and `waiting`, optionally ignoring an extra incomplete frame (`torn`);
+  `compact` captures `dirty` too, atomically snapshots and resets the log.
+  `inv_acked_admission_survives_crash`: every live acknowledged row stays in
+  memory across any crash. The extra mutant `node_admission_ack_before_flush`
+  acks at admission and must violate it. Native replay holds the real
+  barrier task until `flush` and aborts it on `crash`. These guarantees
+  require durable writes and an atomic handoff.
 * **session_tickets**: `crates/shadenet-node/src/session.rs`, `Books::{open,
   reserve,spend,release,stream_closed,sweep}`, and `tunnel.rs` `Budget::take`.
   One verified book generation, scaled test policy: four tickets, three open,

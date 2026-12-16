@@ -51,6 +51,8 @@ const REASON_SESSION_UNSUPPORTED: &str = "session-unsupported";
 const REASON_NULLIFIER_CONN_LIMIT: &str = "nullifier-conn-limit";
 const REASON_OVER_SPEND_SLASHED: &str = "over-spend-slashed";
 const REASON_REPLAYED_ENVELOPE: &str = "replayed-envelope";
+/// The spent set could not make an admission durable; the request is refused, not acked.
+const REASON_SPENT_UNAVAILABLE: &str = "spent-unavailable";
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const ROOT_ADVERT_MAX: usize = 16;
 const TOR_STOP_SETTLE: Duration = Duration::from_secs(1);
@@ -1089,7 +1091,7 @@ async fn serve(
     };
 
     let nonce = envelope.get("nonce").and_then(|v| v.as_str());
-    if let Err(reason) = admit(&shared, &verified, nonce) {
+    if let Err(reason) = admit(&shared, &verified, nonce).await {
         drop_with(
             &shared,
             &mut stream,
@@ -1244,7 +1246,18 @@ async fn refuse_verification(
 
 /// The spent set's verdict on a verified proof; an over-spend is slashed here. A nullifier
 /// this node has not seen is first checked against the fleet tally (fail-open).
-fn admit(shared: &Shared, verified: &Verified, nonce: Option<&str>) -> Result<(), &'static str> {
+///
+/// Write before ack: an admission that queued a journal change (a first share or an
+/// over-spend), and a replay while any change is still undurable, waits for the spent set's
+/// group commit before this returns. The caller acknowledges, opens a tunnel or book and
+/// records the tally only after `Ok`. When the barrier fails the request is refused with
+/// `spent-unavailable` (fail closed); the change stays queued for a later flush. A refusal
+/// that changed nothing never waits. Without a state file the barrier is a no-op.
+async fn admit(
+    shared: &Shared,
+    verified: &Verified,
+    nonce: Option<&str>,
+) -> Result<(), &'static str> {
     if let Some(tally) = &shared.tally {
         if !shared.spent.is_known(&verified.nullifier)
             && tally.has(&verified.nullifier, &verified.external_nullifier)
@@ -1257,8 +1270,20 @@ fn admit(shared: &Shared, verified: &Verified, nonce: Option<&str>) -> Result<()
         x: verified.share_x.clone(),
         y: verified.share_y.clone(),
     };
-    match shared.spent.admit(&verified.nullifier, share, nonce) {
-        Admission::First | Admission::Replay => Ok(()),
+    let admission = shared.spent.admit(&verified.nullifier, share, nonce);
+    if let Admission::Refused(reason) = admission {
+        return Err(reason);
+    }
+    // First and OverSpend queued a change; a Replay only waits if one is still pending.
+    let durable = shared.spent.commit().await;
+    if let Err(e) = &durable {
+        tracing::error!(
+            reason = REASON_SPENT_UNAVAILABLE,
+            "spent set commit failed: {e}"
+        );
+    }
+    match admission {
+        Admission::First | Admission::Replay => durable.map_err(|_| REASON_SPENT_UNAVAILABLE),
         Admission::Refused(reason) => Err(reason),
         Admission::OverSpend { first, second } => {
             shared
@@ -1276,7 +1301,11 @@ fn admit(shared: &Shared, verified: &Verified, nonce: Option<&str>) -> Result<()
                 }
                 Err(e) => tracing::error!(reason = "slash-submit-failed", "slash failed: {e}"),
             }
-            Err(REASON_OVER_SPEND_SLASHED)
+            // The evidence is valid either way; only the reply depends on durability.
+            Err(match durable {
+                Ok(()) => REASON_OVER_SPEND_SLASHED,
+                Err(_) => REASON_SPENT_UNAVAILABLE,
+            })
         }
     }
 }
@@ -1350,7 +1379,7 @@ async fn session_init(
             return;
         }
     };
-    if let Err(reason) = admit(shared, &verified, Some(&init.nonce)) {
+    if let Err(reason) = admit(shared, &verified, Some(&init.nonce)).await {
         drop_with(
             shared,
             &mut stream,

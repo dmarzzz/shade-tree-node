@@ -577,6 +577,12 @@ At `debug`, the rejected tunnel has the bounded reason
 `over-spend-slashed`. Subsequent attempts use `rate-slashed`. The node does not
 log the nullifier or destination.
 
+A refusal with `spent-unavailable` means the node could not append and fsync the spent
+journal (`SHADE_TREE_SPENT_STATE_FILE`) before acknowledging; the log has `spent set commit
+failed` with the I/O error. The node fails closed: it never opens a tunnel or book it could
+forget on a crash. Check disk space, the mount and permissions; admissions resume by
+themselves once the journal is writable.
+
 If slashing is not configured you instead see a dry-run and **no on-chain tx**:
 
 ```

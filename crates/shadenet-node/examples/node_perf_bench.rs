@@ -1,9 +1,15 @@
 //! Offline component timings, not end-to-end node throughput. The actual
-//! spent::SpentSet, session::Books and verify::Verifier are crate-private.
+//! session::Books and verify::Verifier are crate-private.
 //! cargo run --release -p shadenet-node --example node_perf_bench
+//!
+//! `--spent [--window-us N]` instead measures the real `SpentSet` (through the hidden `det`
+//! re-export) on a file in the temporary directory: memory-only admission, admission plus the
+//! write-before-ack group commit serially and with concurrent admitters, and journal recovery.
+//! Its rows carry their own fields and are not part of the default report.
 
 use ark_bn254::Fr;
 use serde_json::{json, Value};
+use shadenet_node::det::{Admission, Share, SpentSet};
 use shadenet_node::{Config, ShadeNode};
 use shadenet_proto::{self as proto, session};
 use shadenet_rln::{
@@ -19,7 +25,9 @@ use std::hint::black_box;
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const NONCE: &str = "0123456789abcdef0123456789abcdef";
 const TARGET: &str = "example.org:443";
@@ -184,7 +192,143 @@ fn service(metrics: &mut Value, dir: &Path) {
     }
 }
 
+fn percentile(sorted: &[f64], p: usize) -> f64 {
+    sorted[(p * sorted.len()).div_ceil(100).max(1) - 1]
+}
+
+fn spent_set(dir: &Path) -> Arc<SpentSet> {
+    // Long epochs: nothing expires while measuring.
+    Arc::new(SpentSet::new(3600, Duration::from_secs(5), Some(dir.join("spent"))).unwrap())
+}
+
+/// Canonical-width decimal fields, as a verified proof carries them.
+fn spent_share(i: u64) -> (String, Share) {
+    (
+        format!("1{i:075}"),
+        Share {
+            x: format!("2{i:075}"),
+            y: format!("3{i:075}"),
+        },
+    )
+}
+
+fn spent(metrics: &mut Value, window: Duration) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let next = AtomicU64::new(0);
+    let fresh = || {
+        let (n, share) = spent_share(next.fetch_add(1, Ordering::Relaxed));
+        (n, share)
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let set = spent_set(dir.path());
+    measure(metrics, "node.spent.admit_mem", 20_000, || {
+        let (n, share) = fresh();
+        assert_eq!(set.admit(&n, share, Some(NONCE)), Admission::First);
+    });
+    drop(set);
+
+    let dir = tempfile::tempdir().unwrap();
+    let set = spent_set(dir.path());
+    let before = set.journal_appends();
+    measure(metrics, "node.spent.admit_commit.serial", 2000, || {
+        let (n, share) = fresh();
+        assert_eq!(set.admit(&n, share, Some(NONCE)), Admission::First);
+        runtime.block_on(set.commit_with_window(window)).unwrap();
+    });
+    let row = &mut metrics["node.spent.admit_commit.serial"];
+    let calls = row["iterations"].as_u64().unwrap() + row["warmup"].as_u64().unwrap();
+    row["fsyncs_per_admission"] = json!((set.journal_appends() - before) as f64 / calls as f64);
+    drop(set);
+
+    for admitters in [1usize, 4, 16, 64, 128] {
+        let dir = tempfile::tempdir().unwrap();
+        let set = spent_set(dir.path());
+        // About 4,000 admissions per configuration, at least 20 per admitter.
+        let each = (4000 / admitters).max(20) as u64;
+        let base = next.fetch_add(each * admitters as u64 + 1000, Ordering::Relaxed);
+        let appends = set.journal_appends();
+        let started = Instant::now();
+        let latencies: Vec<f64> = runtime.block_on(async {
+            let tasks: Vec<_> = (0..admitters as u64)
+                .map(|a| {
+                    let set = Arc::clone(&set);
+                    tokio::spawn(async move {
+                        let mut own = Vec::with_capacity(each as usize);
+                        for k in 0..each {
+                            let (n, share) = spent_share(base + a * each + k);
+                            let start = Instant::now();
+                            assert_eq!(set.admit(&n, share, Some(NONCE)), Admission::First);
+                            set.commit_with_window(window).await.unwrap();
+                            own.push(start.elapsed().as_nanos() as f64 / 1000.0);
+                        }
+                        own
+                    })
+                })
+                .collect();
+            let mut all = Vec::new();
+            for task in tasks {
+                all.extend(task.await.unwrap());
+            }
+            all
+        });
+        let elapsed = started.elapsed().as_secs_f64();
+        let mut sorted = latencies;
+        sorted.sort_unstable_by(f64::total_cmp);
+        let total = sorted.len() as f64;
+        let fsyncs = set.journal_appends() - appends;
+        metrics[format!("node.spent.admit_commit.concurrent.{admitters}")] = json!({
+            "admitters": admitters, "admissions": sorted.len(),
+            "p50_us": percentile(&sorted, 50), "p95_us": percentile(&sorted, 95),
+            "p99_us": percentile(&sorted, 99), "max_us": sorted[sorted.len() - 1],
+            "admissions_per_sec": total / elapsed, "fsyncs": fsyncs,
+            "fsyncs_per_admission": fsyncs as f64 / total,
+        });
+        drop(set);
+    }
+
+    for (label, bytes) in [("1MiB", 1u64 << 20), ("16MiB", 16u64 << 20)] {
+        let dir = tempfile::tempdir().unwrap();
+        let set = spent_set(dir.path());
+        let journal = dir.path().join("spent.wal");
+        let mut frames = 0u64;
+        while std::fs::metadata(&journal).map_or(0, |m| m.len()) < bytes {
+            for _ in 0..500 {
+                let (n, share) = fresh();
+                assert_eq!(set.admit(&n, share, Some(NONCE)), Admission::First);
+                frames += 1;
+            }
+            set.flush_checked().unwrap();
+        }
+        drop(set);
+        let size = std::fs::metadata(&journal).unwrap().len();
+        let name = format!("node.spent.recover.{label}");
+        measure(metrics, &name, 5, || {
+            let set = spent_set(dir.path());
+            assert!(set.is_known(&spent_share(next.load(Ordering::Relaxed) - 1).0));
+            set
+        });
+        metrics[&name]["journal_bytes"] = json!(size);
+        metrics[&name]["frames"] = json!(frames);
+    }
+    metrics["node.spent.window_us"] = json!(window.as_micros() as u64);
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--spent") {
+        let window = match args.get(2).map(String::as_str) {
+            Some("--window-us") => Duration::from_micros(args[3].parse().unwrap()),
+            _ => Duration::ZERO,
+        };
+        let mut metrics = json!({});
+        spent(&mut metrics, window);
+        println!("{metrics}");
+        return;
+    }
     // Resolve only a synthetic local config, never an operator's deployment record.
     // Use a child instead of mutating the environment of a multithreaded process.
     if std::env::args().nth(1).as_deref() == Some("--config-only") {

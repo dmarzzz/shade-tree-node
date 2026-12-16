@@ -63,6 +63,7 @@ const DROP_LABELS: &[&str] = &[
     "rate-slashed",
     "over-spend-slashed",
     "nullifier-conn-limit",
+    "spent-unavailable",
     "payload-limit",
     "upstream-timeout",
     "upstream-refused",
