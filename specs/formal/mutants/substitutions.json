@@ -31,14 +31,14 @@
   },
   "rln_shamir": {
     "fault": "Negate only the numerator of the recovered slope",
-    "from": "{ (y2-y1)/(x2-x1) }",
-    "to": "{ (y1-y2)/(x2-x1) }",
+    "from": "{ ((y2-y1)*Inv(p,x2-x1)) % p }",
+    "to": "{ ((y1-y2)*Inv(p,x2-x1)) % p }",
     "detect": "Recover"
   },
   "same_slot_axiom": {
     "fault": "Trust a false bodyless SameSlot postcondition",
-    "from": "== a0\n{\n  var a1 := derive(a0,externalNullifier,messageId);\n  Recover(a0,a1,x1,Y(a0,a1,x1),x2,Y(a0,a1,x2));\n}",
-    "to": "== a0 + 1.0",
+    "from": "== a0\n{\n  NullifierBindsSlope(b,d);\n  Recover(p,a0,b,x1,y1,x2,y2);\n}",
+    "to": "== a0 + 1",
     "attribute": "@Axiom",
     "detect": "SameSlot"
   },

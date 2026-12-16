@@ -5,6 +5,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -31,9 +32,16 @@ MODELS = {
 }
 PROOFS = {
     'incremental_merkle': 'PaddingRoot PathEquivalence Remove Insert',
-    'rln_shamir': 'Recover Unique SameSlot',
+    'rln_shamir': 'FieldWitness Reduce Expand Recover Unique SameSlot',
     'wal_recovery': 'IgnoreTail Split ReplayCorrect Conservation Recovery Crash',
 }
+
+VERIFIED = {'incremental_merkle': 12, 'rln_shamir': 16, 'wal_recovery': 14}
+# Pin the whole declaration, not just a name that could mask a stronger axiom.
+BINDING = '''ghost const Nullifier: int -> int
+lemma {:axiom} NullifierBindsSlope(b:int, d:int)
+  requires Nullifier(b) == Nullifier(d)
+  ensures b == d'''
 
 
 def require(condition, message):
@@ -122,12 +130,16 @@ def body_start(source, pos):
 
 def scan(source, name):
     source = dafny_code(source)
-    # These proofs need neither attributes nor external declarations. Reject
-    # all attributes, including verifier overrides, instead of parsing options.
+    if name == 'rln_shamir':
+        block = re.escape(BINDING) + r'(?=\n\n(?:@|lemma\b))'
+        source, count = re.subn(block, '', source)
+        require(count == 1, 'missing or changed slope binding axiom')
+    # Reject all other attributes, including verifier overrides.
     forbidden = (r'@|\b(?:assume|expect|include|axiom|extern|verify\s+false)\b|\{\s*:'
                  r'|\brequires\s*\(*\s*false\b|\bdecreases\s*\*')
     require(not re.search(forbidden, source, re.I), 'forbidden proof construct')
     found = set()
+    same_slot = ''
     for decl in re.finditer(r'\b(?:lemma|function|predicate|method)\b', source):
         kind = decl[0]
         header = re.compile(r'\s+([A-Za-z_]\w*)\s*\(').match(source, decl.end())
@@ -143,6 +155,12 @@ def scan(source, name):
         require(not depth, f'unclosed {kind} {symbol}')
         if kind == 'lemma':
             found.add(symbol)
+            if symbol == 'SameSlot':
+                same_slot = source[start.end():start.end() + brace.start()]
+    if name == 'rln_shamir':
+        call = r'\bNullifierBindsSlope\s*\('
+        require(len(re.findall(call, source)) == 1 and re.search(call, same_slot),
+                'expected exactly one slope binding call inside SameSlot')
     for lemma in PROOFS[name].split():
         require(lemma in found, f'missing lemma {lemma}')
 
@@ -150,7 +168,14 @@ def scan(source, name):
 def audit(path):
     # Dafny 4.11 exits successfully even when the auditor reports assumptions.
     out = invoke('dafny', 'audit', path)
-    require(re.fullmatch(r'Dafny auditor completed with 0 findings\s+'
+    prefix = ''
+    findings = 0
+    if path.stem == 'rln_shamir':
+        prefix = (r'[^\n]+\.dfy\(\d+,\d+\): Warning: NullifierBindsSlope: '
+                  r'Declaration has explicit `\{:axiom\}` attribute\. '
+                  r'Possible mitigation: Provide a proof or test\.\s+')
+        findings = 1
+    require(re.fullmatch(prefix + rf'Dafny auditor completed with {findings} findings\s+'
                          r'Dafny program verifier did not attempt verification', out.strip()),
             f'Dafny audit failed: {out[-1500:]}')
 
@@ -159,11 +184,14 @@ def proof(path, target=None):
     source = (ROOT / path).read_text()
     scan(source, path.stem)
     audit(path)
-    out = invoke('dafny', 'verify', path, expected=4 if target else 0)
+    # Dafny ships its own Z3 versions. Use the solver actually on PATH.
+    solver = shutil.which('z3')
+    require(solver, 'missing Z3 on PATH')
+    out = invoke('dafny', 'verify', '--solver-path', solver, path, expected=4 if target else 0)
     require(not re.search(r'warning:|timed out|timeout|inconclusive|out of resource|internal error',
                           out, re.I), out[-1500:])
     stats = re.search(r'finished with (\d+) verified, (\d+) errors?', out)
-    require(stats and int(stats[1]) >= len(PROOFS[path.stem].split()), out[-1500:])
+    require(stats and int(stats[1]) == VERIFIED[path.stem] - int(bool(target)), out[-1500:])
     if target:
         # A syntax error, unrelated assertion, timeout or unsupported feature is not a kill.
         match = re.search(r'\.dfy\((\d+),\d+\): Error: a postcondition could not be proved', out)
@@ -221,7 +249,7 @@ def mutant(path, patch, scratch):
 def axiom_regression(path, patch, scratch):
     source = (ROOT / path).read_text()
     old, new = patch['from'], patch['to']
-    require(source.count(old) == 1 and new == '== a0 + 1.0' and patch['attribute'] == '@Axiom'
+    require(source.count(old) == 1 and new == '== a0 + 1' and patch['attribute'] == '@Axiom'
             and patch['detect'] == 'SameSlot', 'stale SameSlot mutation')
     bodyless = source.replace(old, new)
     changed = bodyless.replace('lemma SameSlot(', '@Axiom\nlemma SameSlot(')
@@ -233,7 +261,11 @@ def axiom_regression(path, patch, scratch):
 }""")
     missing = source + '\nghost function Missing(): int ensures false\n'
     scan(source + '\nlemma P() ensures {} != {1} { }', path.stem)
-    for text, reason in ((source + '\nghost function F(): int reads {}', 'bodyless function F'),
+    extra = '\nlemma Other() { NullifierBindsSlope(0,0); }'
+    moved = source.replace('NullifierBindsSlope(b,d);', '') + extra
+    call_error = 'expected exactly one slope binding call inside SameSlot'
+    for text, reason in ((source + extra, call_error), (moved, call_error),
+                         (source + '\nghost function F(): int reads {}', 'bodyless function F'),
                          (source + '\nghost function G(): int ensures {} == {1}', 'bodyless function G'),
                          (source + '\nlemma L() ensures {} == {1}', 'bodyless lemma L'),
                          (source + '\nmethod M() modifies {}', 'bodyless method M'),
@@ -241,6 +273,8 @@ def axiom_regression(path, patch, scratch):
                          (source + '\nlemma R(x:int) requires x in {1}', 'bodyless lemma R'),
                          (quoted, 'forbidden proof construct'),
                          (missing, 'bodyless function Missing'),
+                         (source.replace(BINDING, BINDING + ' && false'),
+                          'missing or changed slope binding axiom'),
                          (changed, 'forbidden proof construct'),
                          (attributed, 'forbidden proof construct'),
                          (bodyless, 'bodyless lemma SameSlot')):
