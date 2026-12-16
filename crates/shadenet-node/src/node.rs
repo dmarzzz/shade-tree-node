@@ -1271,42 +1271,53 @@ async fn admit(
         y: verified.share_y.clone(),
     };
     let admission = shared.spent.admit(&verified.nullifier, share, nonce);
-    if let Admission::Refused(reason) = admission {
-        return Err(reason);
-    }
+    finish_admission(&shared.spent, admission, |first, second| {
+        shared
+            .registry
+            .counter("shade_tree_gateway_slashes_total", &[]);
+        match slash::reconstruct_secret(first, second) {
+            Ok(secret) => {
+                let tier = slash::resolve_tier(
+                    secret,
+                    shared.config.tiers(),
+                    shared.config.slots(),
+                    |leaf| shared.roots.has_leaf(leaf),
+                );
+                shared.slasher.submit(secret, tier);
+            }
+            Err(e) => tracing::error!(reason = "slash-submit-failed", "slash failed: {e}"),
+        }
+    })
+    .await
+}
+
+pub(crate) async fn finish_admission(
+    spent: &Arc<SpentSet>,
+    admission: Admission,
+    submit: impl FnOnce(&Share, &Share),
+) -> Result<(), &'static str> {
+    // Hand off the only evidence pair before cancellation can interrupt the barrier.
+    let overspend = match admission {
+        Admission::Refused(reason) => return Err(reason),
+        Admission::OverSpend { first, second } => {
+            submit(&first, &second);
+            true
+        }
+        Admission::First | Admission::Replay => false,
+    };
     // First and OverSpend queued a change; a Replay only waits if one is still pending.
-    let durable = shared.spent.commit().await;
+    let durable = spent.commit().await;
     if let Err(e) = &durable {
         tracing::error!(
             reason = REASON_SPENT_UNAVAILABLE,
             "spent set commit failed: {e}"
         );
     }
-    match admission {
-        Admission::First | Admission::Replay => durable.map_err(|_| REASON_SPENT_UNAVAILABLE),
-        Admission::Refused(reason) => Err(reason),
-        Admission::OverSpend { first, second } => {
-            shared
-                .registry
-                .counter("shade_tree_gateway_slashes_total", &[]);
-            match slash::reconstruct_secret(&first, &second) {
-                Ok(secret) => {
-                    let tier = slash::resolve_tier(
-                        secret,
-                        shared.config.tiers(),
-                        shared.config.slots(),
-                        |leaf| shared.roots.has_leaf(leaf),
-                    );
-                    shared.slasher.submit(secret, tier);
-                }
-                Err(e) => tracing::error!(reason = "slash-submit-failed", "slash failed: {e}"),
-            }
-            // The evidence is valid either way; only the reply depends on durability.
-            Err(match durable {
-                Ok(()) => REASON_OVER_SPEND_SLASHED,
-                Err(_) => REASON_SPENT_UNAVAILABLE,
-            })
-        }
+    durable.map_err(|_| REASON_SPENT_UNAVAILABLE)?;
+    if overspend {
+        Err(REASON_OVER_SPEND_SLASHED)
+    } else {
+        Ok(())
     }
 }
 

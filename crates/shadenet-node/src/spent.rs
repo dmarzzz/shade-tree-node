@@ -210,6 +210,24 @@ impl SpentSet {
         clock: Arc<dyn Clock>,
         limit: usize,
     ) -> Result<Self, String> {
+        Self::open_with_sync(
+            epoch_seconds,
+            replay_window,
+            path,
+            clock,
+            limit,
+            File::sync_all,
+        )
+    }
+
+    fn open_with_sync(
+        epoch_seconds: u64,
+        replay_window: Duration,
+        path: Option<PathBuf>,
+        clock: Arc<dyn Clock>,
+        limit: usize,
+        sync: impl FnMut(&File) -> io::Result<()>,
+    ) -> Result<Self, String> {
         let set = Self {
             inner: Mutex::default(),
             queued: AtomicU64::new(0),
@@ -222,7 +240,7 @@ impl SpentSet {
             path,
             limit,
         };
-        set.load().map_err(|e| {
+        set.load(sync).map_err(|e| {
             let file = set
                 .path
                 .as_ref()
@@ -342,7 +360,7 @@ impl SpentSet {
             .saturating_sub(u64::try_from(self.ttl.as_millis()).unwrap_or(u64::MAX))
     }
 
-    fn load(&self) -> Result<(), String> {
+    fn load(&self, sync: impl FnMut(&File) -> io::Result<()>) -> Result<(), String> {
         let Some(path) = &self.path else {
             return Ok(());
         };
@@ -450,7 +468,7 @@ impl SpentSet {
             limit: self.limit,
             cutoff,
         };
-        disk.offset = recover(&wal(path), &mut inner, &mut disk.sequence, replay)
+        disk.offset = recover(&wal(path), &mut inner, &mut disk.sequence, replay, sync)
             .map_err(|e| e.to_string())?;
         self.expire(&mut inner);
         // Recovery may queue sweeps directly in `dirty`: queued, not yet durable.
@@ -716,8 +734,14 @@ struct Replay {
 }
 
 /// Replay the journal one bounded frame at a time; memory never holds more than one frame.
-fn recover(path: &Path, inner: &mut Inner, sequence: &mut u64, replay: Replay) -> io::Result<u64> {
-    let file = match File::open(path) {
+fn recover(
+    path: &Path,
+    inner: &mut Inner,
+    sequence: &mut u64,
+    replay: Replay,
+    mut sync: impl FnMut(&File) -> io::Result<()>,
+) -> io::Result<u64> {
+    let file = match File::options().read(true).write(true).open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e),
@@ -752,9 +776,7 @@ fn recover(path: &Path, inner: &mut Inner, sequence: &mut u64, replay: Replay) -
                     "corrupt interior WAL frame",
                 ));
             }
-            let f = File::options().write(true).open(path)?;
-            f.set_len(offset as u64)?;
-            f.sync_all()?;
+            reader.get_ref().set_len(offset as u64)?;
             break;
         };
         offset += line.len();
@@ -792,6 +814,12 @@ fn recover(path: &Path, inner: &mut Inner, sequence: &mut u64, replay: Replay) -
             Change::Sweep(c) => SpentSet::sweep(inner, c),
         }
     }
+    // Even complete frames may only be visible in page cache after a failed
+    // append. A nonzero offset lets future appends skip the directory sync,
+    // and an exact replay may not append at all. Publish neither until synced.
+    sync(reader.get_ref())?;
+    #[cfg(unix)]
+    sync(&File::open(parent(path))?)?;
     Ok(offset as u64)
 }
 fn write_private(
@@ -1141,6 +1169,154 @@ mod tests {
         assert!(appends <= 2, "{N} admissions took {appends} appends");
         let (crashed, _copy) = crash_copy(dir.path(), &clock);
         assert!((0..N).all(|i| crashed.is_known(&i.to_string())));
+    }
+
+    #[test]
+    fn recovery_syncs_complete_frames_before_replay() {
+        let clock = Arc::new(ManualClock::new(10_000));
+        let window = Duration::from_secs(5);
+        let rt = runtime();
+        for failure in [
+            None,
+            Some(false),
+            #[cfg(unix)]
+            Some(true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("spent");
+            let open = || SpentSet::open(120, window, Some(path.clone()), clock.clone(), 100);
+            let set = Arc::new(open().unwrap());
+            assert_eq!(set.admit("a", share("1"), Some("x")), Admission::First);
+            set.disk.lock().unwrap().fault = Some(Fault::Sync);
+            assert!(rt.block_on(set.commit()).is_err());
+            drop(set);
+            let bytes = std::fs::read(wal(&path)).unwrap();
+            let mut calls = Vec::new();
+            let result = SpentSet::open_with_sync(
+                120,
+                window,
+                Some(path.clone()),
+                clock.clone(),
+                100,
+                |file| {
+                    let directory = file.metadata()?.is_dir();
+                    calls.push(directory);
+                    if failure == Some(directory) {
+                        return Err(io::Error::other("recovery sync failure"));
+                    }
+                    file.sync_all()
+                },
+            );
+            assert_eq!(
+                calls,
+                if cfg!(unix) && failure != Some(false) {
+                    vec![false, true]
+                } else {
+                    vec![false]
+                }
+            );
+            let recovered = Arc::new(if failure.is_some() {
+                assert!(result.err().unwrap().contains("recovery sync failure"));
+                open().unwrap()
+            } else {
+                result.unwrap()
+            });
+            assert_eq!(
+                recovered.admit("a", share("1"), Some("x")),
+                Admission::Replay
+            );
+            rt.block_on(recovered.commit()).unwrap();
+            assert_eq!(recovered.journal_appends(), 0);
+            assert_eq!(std::fs::read(wal(&path)).unwrap(), bytes);
+        }
+    }
+
+    fn pause_flush(set: &SpentSet) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, paused) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        set.disk.lock().unwrap().hook = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            let _ = resume.recv();
+        }));
+        (paused, release)
+    }
+
+    #[test]
+    fn cancelled_leader_keeps_followers_pending() {
+        use std::{
+            future::Future,
+            task::{Context, Waker},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spent");
+        let clock = Arc::new(ManualClock::new(10_000));
+        let open = || {
+            Arc::new(
+                SpentSet::open(
+                    120,
+                    Duration::from_secs(5),
+                    Some(path.clone()),
+                    clock.clone(),
+                    100,
+                )
+                .unwrap(),
+            )
+        };
+        let set = open();
+        runtime().block_on(async {
+            let mut cx = Context::from_waker(Waker::noop());
+            let (paused, release) = pause_flush(&set);
+            assert_eq!(set.admit("a", share("1"), Some("x")), Admission::First);
+            let mut leader = Box::pin(set.commit());
+            assert!(leader.as_mut().poll(&mut cx).is_pending());
+            paused.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(set.admit("b", share("2"), Some("y")), Admission::First);
+            let mut follower = Box::pin(set.commit());
+            assert!(follower.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(set.admit("b", share("2"), Some("y")), Admission::Replay);
+            let mut replay = Box::pin(set.commit());
+            assert!(replay.as_mut().poll(&mut cx).is_pending());
+            drop(leader);
+            assert!(follower.as_mut().poll(&mut cx).is_pending());
+            assert!(replay.as_mut().poll(&mut cx).is_pending());
+            release.send(()).unwrap();
+            follower.await.unwrap();
+            assert_eq!(set.durable.load(Ordering::Acquire), 2);
+            replay.await.unwrap();
+            assert_eq!(set.journal_appends(), 2);
+        });
+        let recovered = open();
+        assert!(recovered.is_known("a") && recovered.is_known("b"));
+    }
+
+    #[test]
+    fn slash_handoff_precedes_cancellable_flush() {
+        use std::{
+            future::Future,
+            task::{Context, Waker},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(10_000));
+        let set = Arc::new(limited(&dir.path().join("spent"), &clock, 100).unwrap());
+        assert_eq!(set.admit("a", share("1"), None), Admission::First);
+        let (paused, release) = pause_flush(&set);
+        let submitted = std::cell::Cell::new(false);
+        runtime().block_on(async {
+            let admission = set.admit("a", share("2"), None);
+            let mut reply = Box::pin(crate::node::finish_admission(&set, admission, |a, b| {
+                assert_eq!((a.x.as_str(), b.x.as_str()), ("1", "2"));
+                submitted.set(true);
+            }));
+            assert!(reply
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending());
+            paused.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(submitted.get());
+            drop(reply);
+            release.send(()).unwrap();
+        });
+        assert!(!set.pending());
     }
 
     #[test]

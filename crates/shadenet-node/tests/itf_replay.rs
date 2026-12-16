@@ -134,9 +134,10 @@ fn durable(state: &Value) -> Value {
 
 // Drive each Quint step against the real SpentSet and its barrier. After every
 // admission that is not refused, the driver does what node.rs does: start
-// `SpentSet::commit`. A barrier Quint marks as waiting is held unfinished, its
-// admission not acknowledged, until Quint's `flush` or `compact`; a crash drops
-// it. A replay with nothing queued must complete without an append.
+// `SpentSet::commit`. Schedule playback defers a waiting task's first poll
+// until `flush` or `compact`; a crash cancels it unpolled. For in-flight
+// cancellation see `cancelled_leader_keeps_followers_pending` in spent.rs.
+// A replay with nothing queued must complete without an append.
 fn admissions(seed: u32, states: &[Value], hits: &mut BTreeSet<String>) {
     type Barrier = tokio::task::JoinHandle<std::io::Result<()>>;
     let rt = tokio::runtime::Builder::new_current_thread()

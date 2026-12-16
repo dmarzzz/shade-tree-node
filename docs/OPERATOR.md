@@ -577,11 +577,13 @@ At `debug`, the rejected tunnel has the bounded reason
 `over-spend-slashed`. Subsequent attempts use `rate-slashed`. The node does not
 log the nullifier or destination.
 
-A refusal with `spent-unavailable` means the node could not append and fsync the spent
-journal (`SHADE_TREE_SPENT_STATE_FILE`) before acknowledging; the log has `spent set commit
-failed` with the I/O error. The node fails closed: it never opens a tunnel or book it could
-forget on a crash. Check disk space, the mount and permissions; admissions resume by
-themselves once the journal is writable.
+On a Rust node with `SHADE_TREE_SPENT_STATE_FILE` enabled, `spent-unavailable`
+means the spent commit failed. Check `spent set commit failed` in the log, disk
+space, mount and permissions. The node refuses the request without opening a
+new tunnel or session book. Only the spent marker is durable, not books or
+open tunnels. A refusal can still consume the in-memory budget, leave a partial
+or complete write, or trigger over-spend evidence submission. Keep the snapshot
+and `.wal` together. The JavaScript gateway uses periodic JSON snapshots only.
 
 If slashing is not configured you instead see a dry-run and **no on-chain tx**:
 
