@@ -1,6 +1,6 @@
 # Release benchmarks: proving, membership and node operations
 
-At 1,024 leaves, warm envelope construction fell from 1.83 s to 165.44 ms. Of the **11.05×** total speedup, changing build settings gave **1.25×** and changing the implementation at those settings gave another **8.82×**. Standalone verification was different: settings alone accounted for essentially all of its 1.47× gain. These are local operations, not network or admission throughput.
+At 1,024 leaves, warm envelope construction fell from 1.83 s to 165.44 ms. Of the **11.05×** total speedup, changing build settings gave **1.25×** and changing the implementation at those settings gave another **8.82×** on 8 pinned CPUs, including prover parallelism. Standalone verification was different: settings alone accounted for essentially all of its 1.47× gain. These are local operations, not network or admission throughput.
 
 ## Run provenance
 

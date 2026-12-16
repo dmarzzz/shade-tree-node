@@ -1,7 +1,8 @@
 # Local state-machine and algebra checks (#477, #482)
 
 ```sh
-python3 -B scripts/perf_formal_gate.py
+npm ci --prefix specs/formal/tools
+PATH="$PWD/specs/formal/tools/node_modules/.bin:$PATH" python3 -B scripts/perf_formal_gate.py
 ```
 
 Tested with Quint 0.33.1 (Rust simulator), Dafny 4.11.0 and Z3 4.12.6.
@@ -130,10 +131,12 @@ Source baseline: `36d0032d2cd78951f85d8b133cc4b8d7208df990`.
   per level. See `tree.rs` `MerkleTree::new` and Solidity `_updateLeaf`.
 * `rln_shamir.dfy`: integer arithmetic modulo `p` for `slash.rs`
   `reconstruct_secret`. `PrimeField(p)` requires every nonzero residue to
-  have an inverse. `Recover` and `Unique` use canonical coefficients and
+  have an inverse. `FieldWitness` proves this holds for `p = 2`.
+  `Recover` and `Unique` use canonical coefficients and
   distinct residues for x. `SameSlot` takes two possibly different slopes,
   equal nullifiers and the same secret. Only `NullifierBindsSlope` is an
-  axiom: the gate pins its declaration and the single audit warning. This
+  axiom: the gate pins its declaration and the single audit warning, and
+  requires exactly one call inside `SameSlot` and none elsewhere. This
   idealizes hash binding; no proof of BN254 primality, field implementation,
   circuit correctness or recovery across slots.
 * `wal_recovery.dfy`: ordered full-entry upserts, arbitrary snapshot and

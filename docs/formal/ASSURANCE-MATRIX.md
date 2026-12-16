@@ -1,6 +1,6 @@
 # #477: Property-to-code assurance matrix
 
-Original evidence revision `985f4c6c456baf64e897ef937859add683e0ec10`. Formal results below include the modular Shamir revision in this checkout. The strongest claims here are about mathematical models. Replaying selected state transitions and comparing independent implementations tests the connection to production code; it does not prove refinement. [Release performance](../perf/RESULTS-perf-formal.md) is a separate measurement.
+Original evidence revision `985f4c6c456baf64e897ef937859add683e0ec10`. Formal gate rerun revision: `cc69c388727975bfc89b1f84941daa2b0e90a870`. The strongest claims here are about mathematical models. Replaying selected state transitions and comparing independent implementations tests the connection to production code; it does not prove refinement. [Release performance](../perf/RESULTS-perf-formal.md) is a separate measurement.
 
 ## Verification ledger
 
@@ -8,7 +8,7 @@ Original evidence revision `985f4c6c456baf64e897ef937859add683e0ec10`. Formal re
 |---|---|
 | `scripts/perf_formal_gate.py` | Exit 0, 32/32: one anti-vacuity inventory, four typechecks, four simulations, three verification runs, twelve ITF fixture checks and eight negative controls (8/8 killed, included in 32) |
 | Quint 0.33.1 | 18 invariants across four models; all 25 required witness categories observed. Each model: 2,000 sampled traces × 40 steps, simulation seed 42, one thread. Each ITF fixture: 41 states. |
-| Dafny 4.11.0+fcb2042d6d043a2634f0854338c08feeaaaf4ae2, Z3 4.12.6 | Merkle 12 verified, Shamir 15, WAL 14; zero errors. Audit: one allowed finding, `NullifierBindsSlope`. These are verifier counts, not distinct named lemmas. |
+| Dafny 4.11.0+fcb2042d6d043a2634f0854338c08feeaaaf4ae2, Z3 4.12.6 | Merkle 12 verified, Shamir 16, WAL 14; zero errors. Audit: one allowed finding, `NullifierBindsSlope`. These are verifier counts, not distinct named lemmas. |
 | Forge 1.5.1-stable (`b0a9dd9ceda36f63e2326ce530c10e6916f4b8a2`), configured solc 0.8.24 | 187/187 across 20 suites; `scripts/foundry_invariant_gate.py` baseline true, 6/6 compiled mutants killed |
 | rustc 1.98.0 (`88d9e12ae`), Cargo 1.98.0 (`797e8a9bc`) | Clippy (`shadenet`, `shadenet-node`) clean with warnings denied, default and `--no-default-features` builds; `rustfmt --check` clean |
 | `shadenet` | Default / no-default: lib 177/177 and 87/87; `client_det_sim` 5/5 each; `itf_replay` 2/2 each. Default `leaves_sync_oracle` 6/6. |
@@ -111,8 +111,8 @@ Quint samples bounded executions; witness coverage rules out some vacuous passes
 
 Shamir assumptions:
 
-- `PrimeField(p)` is a precondition: `p > 1` and every nonzero residue has a multiplicative inverse. `Inv` selects such an inverse only for nonzero differences. This does not certify BN254 primality, concrete field operations or circuit constraints.
-- `NullifierBindsSlope` is the **only** `{:axiom}`. It models the abstract nullifier as injective on slopes, stronger than computational collision resistance. Only `SameSlot` invokes it. A shared secret and valid evaluations are still premises, not consequences of a matching nullifier. The scanner pins the exact declaration, and the auditor must report exactly this finding for Shamir and none for Merkle or WAL.
+- `PrimeField(p)` is a precondition: `p > 1` and every nonzero residue has a multiplicative inverse. `FieldWitness` proves `PrimeField(2)`, so the precondition is satisfiable. `Inv` selects such an inverse only for nonzero differences. This does not certify BN254 primality, concrete field operations or circuit constraints.
+- `NullifierBindsSlope` is the **only** `{:axiom}`. It models the abstract nullifier as injective on slopes, stronger than computational collision resistance. The scanner requires exactly one invocation, inside `SameSlot`. A shared secret and valid evaluations are still premises, not consequences of a matching nullifier. The scanner pins the exact declaration, and the auditor must report exactly this finding for Shamir and none for Merkle or WAL.
 
 The contract checks rely on the EVM, solc, Forge and harness adapters. They do not verify deployed bytecode or all economic outcomes. Cryptographic claims depend on the circuit specification, trusted setup ceremony, keys, libraries, randomness and hash assumptions. Differential tests cannot exclude shared mistakes. Neither a performance guarantee nor a general security certification follows from these results.
 
