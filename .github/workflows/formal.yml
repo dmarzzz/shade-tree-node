@@ -1,22 +1,34 @@
 name: formal
 
 on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "37 6 * * *"
   pull_request:
     paths:
       - .github/workflows/formal.yml
       - specs/**
       - contracts/**
-      - test/invariants/**
+      - circuits/**
+      - group/**
+      - testdata/**
+      - .gitattributes
+      - test/**
       - foundry.toml
       - scripts/perf_formal_gate.py
       - scripts/foundry_invariant_gate.py
-      - crates/shadenet-node/src/spent.rs
-      - crates/shadenet-node/src/session.rs
-      - crates/shadenet-node/src/slash.rs
-      - crates/shadenet/src/slot.rs
-      - crates/shadenet-rln/src/tree.rs
-      - packages/node/lib/parity-oracle.rs
-      - packages/node/lib/rust-js-parity.selftest.mjs
+      - lib/**
+      - .gitmodules
+      - crates/**
+      - Cargo.toml
+      - Cargo.lock
+      - .cargo/**
+      - rust-toolchain*
+      - packages/**
+      - package.json
+      - package-lock.json
+      - .npmrc
   workflow_dispatch:
 
 permissions:
@@ -43,9 +55,10 @@ jobs:
           cache: npm
 
       - name: Install formal tools
-        working-directory: ${{ runner.temp }}
         run: |
-          npm install --prefix "$PWD" @informalsystems/quint@0.33.1
+          npm ci --prefix specs/formal/tools
+          echo "$PWD/specs/formal/tools/node_modules/.bin" >> "$GITHUB_PATH"
+          cd "$RUNNER_TEMP"
           curl -fLsS --retry 3 -o dafny.zip https://github.com/dafny-lang/dafny/releases/download/v4.11.0/dafny-4.11.0-x64-ubuntu-22.04.zip
           curl -fLsS --retry 3 -o z3.zip https://github.com/Z3Prover/z3/releases/download/z3-4.12.6/z3-4.12.6-x64-glibc-2.35.zip
           sha256sum -c <<'CHECKSUMS'
@@ -54,7 +67,6 @@ jobs:
           CHECKSUMS
           unzip -q dafny.zip
           unzip -q z3.zip
-          echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
           echo "$PWD/dafny" >> "$GITHUB_PATH"
           echo "$PWD/z3-4.12.6-x64-glibc-2.35/bin" >> "$GITHUB_PATH"
 
@@ -85,10 +97,16 @@ jobs:
           export CARGO_TARGET_DIR=$(mktemp -d)
           cargo build --locked -p shadenet-rln -p shadenet-proto --features prove,embedded-artifacts
           D=$CARGO_TARGET_DIR/debug
+          shopt -s nullglob
+          matches=("$D/deps"/libserde_json-*.rlib)
+          if [[ ${#matches[@]} -ne 1 ]]; then
+            echo "Expected exactly one serde_json rlib in $D/deps, found ${#matches[@]}" >&2
+            exit 1
+          fi
           rustc --edition=2021 -L dependency="$D/deps" \
             --extern shadenet_rln="$D/libshadenet_rln.rlib" \
             --extern shadenet_proto="$D/libshadenet_proto.rlib" \
-            --extern serde_json="$(find "$D/deps" -name 'libserde_json-*.rlib' -print -quit)" \
+            --extern serde_json="${matches[0]}" \
             packages/node/lib/parity-oracle.rs -o "$D/oracle"
           SHADENET_PARITY_ORACLE="$D/oracle" SHADENET_PARITY_REQUIRE_ORACLE=1 \
             node packages/node/lib/rust-js-parity.selftest.mjs

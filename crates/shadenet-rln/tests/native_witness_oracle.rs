@@ -239,10 +239,9 @@ fn resident_reuses_keys_and_native_envelope_cross_verifies() {
     // Rust-only checkouts need no npm installation. Set SHADENET_RLN_JS=1
     // to make absence of Node or the locked dependencies a hard failure.
     if !std::path::Path::new("../../node_modules/rlnjs").is_dir() {
-        assert!(
-            std::env::var_os("SHADENET_RLN_JS").is_none(),
-            "SHADENET_RLN_JS requires rlnjs: run npm ci before cargo test"
-        );
+        if std::env::var("SHADENET_RLN_JS").ok().as_deref() == Some("1") {
+            panic!("SHADENET_RLN_JS=1 requires rlnjs: run npm ci before cargo test");
+        }
         eprintln!("JS cross-check skipped: run npm ci or set SHADENET_RLN_JS=1");
         return;
     }

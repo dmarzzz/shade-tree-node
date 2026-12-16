@@ -97,3 +97,11 @@ lemma SameSlot(p:int, a0:int, b:int, d:int, x1:int, y1:int, x2:int, y2:int)
   NullifierBindsSlope(b,d);
   Recover(p,a0,b,x1,y1,x2,y2);
 }
+
+lemma FieldWitness()
+  ensures PrimeField(2)
+{
+  forall d:int | d % 2 != 0 ensures Unit(2,d) {
+    assert (d * 1) % 2 == 1;
+  }
+}

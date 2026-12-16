@@ -32,11 +32,11 @@ MODELS = {
 }
 PROOFS = {
     'incremental_merkle': 'PaddingRoot PathEquivalence Remove Insert',
-    'rln_shamir': 'Reduce Expand Recover Unique SameSlot',
+    'rln_shamir': 'FieldWitness Reduce Expand Recover Unique SameSlot',
     'wal_recovery': 'IgnoreTail Split ReplayCorrect Conservation Recovery Crash',
 }
 
-VERIFIED = {'incremental_merkle': 12, 'rln_shamir': 15, 'wal_recovery': 14}
+VERIFIED = {'incremental_merkle': 12, 'rln_shamir': 16, 'wal_recovery': 14}
 # Pin the whole declaration, not just a name that could mask a stronger axiom.
 BINDING = '''ghost const Nullifier: int -> int
 lemma {:axiom} NullifierBindsSlope(b:int, d:int)
@@ -139,6 +139,7 @@ def scan(source, name):
                  r'|\brequires\s*\(*\s*false\b|\bdecreases\s*\*')
     require(not re.search(forbidden, source, re.I), 'forbidden proof construct')
     found = set()
+    same_slot = ''
     for decl in re.finditer(r'\b(?:lemma|function|predicate|method)\b', source):
         kind = decl[0]
         header = re.compile(r'\s+([A-Za-z_]\w*)\s*\(').match(source, decl.end())
@@ -154,6 +155,12 @@ def scan(source, name):
         require(not depth, f'unclosed {kind} {symbol}')
         if kind == 'lemma':
             found.add(symbol)
+            if symbol == 'SameSlot':
+                same_slot = source[start.end():start.end() + brace.start()]
+    if name == 'rln_shamir':
+        call = r'\bNullifierBindsSlope\s*\('
+        require(len(re.findall(call, source)) == 1 and re.search(call, same_slot),
+                'expected exactly one slope binding call inside SameSlot')
     for lemma in PROOFS[name].split():
         require(lemma in found, f'missing lemma {lemma}')
 
@@ -254,7 +261,11 @@ def axiom_regression(path, patch, scratch):
 }""")
     missing = source + '\nghost function Missing(): int ensures false\n'
     scan(source + '\nlemma P() ensures {} != {1} { }', path.stem)
-    for text, reason in ((source + '\nghost function F(): int reads {}', 'bodyless function F'),
+    extra = '\nlemma Other() { NullifierBindsSlope(0,0); }'
+    moved = source.replace('NullifierBindsSlope(b,d);', '') + extra
+    call_error = 'expected exactly one slope binding call inside SameSlot'
+    for text, reason in ((source + extra, call_error), (moved, call_error),
+                         (source + '\nghost function F(): int reads {}', 'bodyless function F'),
                          (source + '\nghost function G(): int ensures {} == {1}', 'bodyless function G'),
                          (source + '\nlemma L() ensures {} == {1}', 'bodyless lemma L'),
                          (source + '\nmethod M() modifies {}', 'bodyless method M'),
