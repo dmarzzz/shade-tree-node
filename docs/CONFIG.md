@@ -136,7 +136,7 @@ Read by the Rust Elder (`shadenet-elder`, ADR 0015; the JavaScript `packages/nod
 
 Read by `packages/node/gateway/gateway.mjs` (egress proxy) unless marked Rust.
 
-For persistent Rust nodes, stop the writer and preserve the snapshot and `.wal` together for backup or migration. The WAL alone can contain live admissions before the first compaction; a missing snapshot does not imply first start. Recovery can truncate a torn or checksum-invalid final frame, but interior corruption, unsupported snapshots and recovery sync errors stop startup. Preserve the files for repair rather than deleting live budgets.
+For persistent Rust nodes, stop the writer and preserve the snapshot and `.wal` together for backup or migration. The WAL alone can contain live admissions before the first compaction; a missing snapshot does not imply first start. Startup opens the journal read-write so it can sync the accepted WAL and parent directory before serving replays, so a read-only mount or read-only backup fails startup. Recovery can truncate a torn or checksum-invalid final frame, but interior corruption, unsupported snapshots and recovery sync errors stop startup. Preserve the files for repair rather than deleting live budgets.
 
 See also On-chain and Common groups.
 

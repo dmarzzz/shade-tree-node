@@ -7,7 +7,7 @@ PATH="$PWD/specs/formal/tools/node_modules/.bin:$PATH" python3 -B scripts/perf_f
 
 Tested with Quint 0.33.1 (Rust simulator), Dafny 4.11.0 and Z3 4.12.6.
 The gate selects Z3 from PATH explicitly rather than using Dafny's bundled solver.
-S502 rerun: 33/33 checks passed, including 9/9 mutants killed; 19 invariants and 27 observed witness categories across four models.
+Latest rerun (`e2114f240b858ed17ca68348677b54e59e841788`): 33/33 checks passed, including 9/9 mutants killed; 19 invariants and 27 observed witness categories across four models.
 The gate writes JSON to stdout and progress to stderr. Each baseline simulation checks
 the conjunction of the named invariants for **2,000 sampled traces of 40 steps**
 (simulation seed 42, one thread), not exhaustive model checking. Fixture generation
@@ -53,7 +53,7 @@ Source baseline: `36d0032d2cd78951f85d8b133cc4b8d7208df990`.
   epoch 4 s, window 2 s inclusive, TTL 8 s inclusive. Only restart and
   compaction sweep. A `Replay` is permitted to open another tunnel. No claim
   about asynchronous fleet tally, byte budget persistence or actual slash
-  delivery. `slashed` is the local marker, monotonic for a live generation.
+  delivery. `slashed` is the local marker, monotonic for a live generation across non-crash steps (an unacknowledged slash dropped on crash is not preserved).
   **Write before ack (#502):** a changing admission queues one full-entry
   upsert in `dirty` and its nullifier in `waiting`; a replay waits too while
   anything is queued. `flush` (`SpentSet::commit`, a group commit) appends
