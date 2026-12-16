@@ -5,6 +5,7 @@ python3 -B scripts/perf_formal_gate.py
 ```
 
 Tested with Quint 0.33.1 (Rust simulator), Dafny 4.11.0 and Z3 4.12.6.
+The gate selects Z3 from PATH explicitly rather than using Dafny's bundled solver.
 The gate writes JSON to stdout and progress to stderr. Each baseline simulation checks
 the conjunction of the named invariants for **2,000 sampled traces of 40 steps**
 (simulation seed 42, one thread), not exhaustive model checking. Fixture generation
@@ -127,10 +128,14 @@ Source baseline: `36d0032d2cd78951f85d8b133cc4b8d7208df990`.
   padding to the zero chain. Structural tree equality includes every internal
   digest. `UpdatePath` reuses the untouched subtree and makes one hash call
   per level. See `tree.rs` `MerkleTree::new` and Solidity `_updateLeaf`.
-* `rln_shamir.dfy`: exact real field arithmetic, including rational inputs,
-  for the slope/intercept formula of `slash.rs` `reconstruct_secret`. Same
-  identity and external nullifier **and message ID** fix the slope. Different
-  slots need not lie on one line. No proof of BN254 field implementation.
+* `rln_shamir.dfy`: integer arithmetic modulo `p` for `slash.rs`
+  `reconstruct_secret`. `PrimeField(p)` requires every nonzero residue to
+  have an inverse. `Recover` and `Unique` use canonical coefficients and
+  distinct residues for x. `SameSlot` takes two possibly different slopes,
+  equal nullifiers and the same secret. Only `NullifierBindsSlope` is an
+  axiom: the gate pins its declaration and the single audit warning. This
+  idealizes hash binding; no proof of BN254 primality, field implementation,
+  circuit correctness or recovery across slots.
 * `wal_recovery.dfy`: ordered full-entry upserts, arbitrary snapshot and
   compaction split, independent forward application and last-record replay.
   A validated frame end carries its decoded record. Arbitrary retained bytes
