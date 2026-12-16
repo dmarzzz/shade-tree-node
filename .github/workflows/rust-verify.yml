@@ -84,11 +84,6 @@ jobs:
         with:
           version: stable
 
-      - name: Test workspace (all features)
-        env:
-          SHADENET_REQUIRE_FOUNDRY: "1"
-        run: cargo test --workspace --all-features --locked
-
       - name: Set up Node for cross-implementation verification
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -97,6 +92,12 @@ jobs:
 
       - name: Install JavaScript reference dependencies
         run: npm ci
+
+      - name: Test workspace (all features)
+        env:
+          SHADENET_REQUIRE_FOUNDRY: "1"
+          SHADENET_RLN_JS: "1"
+        run: cargo test --workspace --all-features --locked
 
       - name: Rust proof -> JavaScript verifier interop (blocking)
         run: bash crates/shadenet-rln/interop/run.sh
