@@ -2,13 +2,23 @@
 //! share per nullifier, an honest-retry window for an exact replay, over-spend detection on a
 //! second distinct share, and a restart snapshot that keeps budgets closed across a restart.
 //!
-//! Durability boundary: [`SpentSet::admit`] changes memory only. A change is durable once a
-//! later [`SpentSet::flush_checked`] (or [`SpentSet::compact`]) returns `Ok`; a failed call
-//! keeps the pending batch for the next attempt. A caller that acknowledges an admission
-//! before a checked flush accepts losing it on a crash: with [`SpentSet::flush_periodically`]
-//! that loss window is the flush interval (two seconds) plus any run of failed flushes. A
-//! caller that needs durable acknowledgements awaits `flush_checked` (batched if it likes)
-//! before it answers.
+//! Durability boundary: [`SpentSet::admit`] changes memory only and queues the change. A
+//! change is durable once a checked flush that captured it ([`SpentSet::flush_checked`] or
+//! [`SpentSet::compact`]) returns `Ok`; a failed call keeps the pending batch for the next
+//! attempt. [`SpentSet::commit`] is the write-before-ack barrier: it returns `Ok` only after
+//! a flush that captured every change queued before the call (its own admission included)
+//! has appended and synced the journal. Concurrent callers share that work (group commit):
+//! one caller leads a single append and fsync on the blocking pool while the others wait on
+//! the leader lock, then return without touching the disk if the leader's batch covered
+//! them. A flush that captured its batch before a change was queued never releases that
+//! change's waiter. The node awaits `commit` after every admission that queued a change (and
+//! after a replay while changes are pending) before it acknowledges, opens a tunnel or book,
+//! records the tally or answers an over-spend, and refuses with `spent-unavailable` when the
+//! barrier fails. A refused admission stays queued, so a later flush may still make it
+//! durable: the failure mode is a consumed but unacknowledged budget, never an acknowledged
+//! one that a crash reopens. [`SpentSet::flush_periodically`] remains the backstop for sweep
+//! records, for callers without a barrier and for compaction. With no state file every call
+//! is a no-op and nothing is durable.
 //!
 //! Capacity: one limit bounds both the live nullifiers and the live envelope fingerprints.
 //! Admission refuses a new nullifier at the limit after expiring what it can, replay enforces
@@ -24,6 +34,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -42,6 +53,12 @@ const MAX_ADMISSION_BYTES: usize = 1536;
 const MAX_FRAME: usize = 4096;
 /// The refusal when the set is full or an admission is too large to journal.
 const REASON_CAPACITY: &str = "spent-capacity";
+/// How long a commit leader waits for more admissions before it flushes. Zero means purely
+/// opportunistic batching: admissions that arrive while one append and fsync is in flight
+/// share the next one. On the measured ext4 disk an append+fsync costs about 0.7 ms, so a
+/// window would add up to its own length to every lone admission while the in-flight sync
+/// already batches concurrent ones (docs/perf/RESULTS-perf-formal.md, durable admission).
+const COALESCE_WINDOW: Duration = Duration::ZERO;
 
 #[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
 pub struct Share {
@@ -87,8 +104,13 @@ struct Disk {
     sequence: u64,
     offset: u64,
     retry: Vec<Change>,
+    /// Successful journal appends (each one write plus one fsync of the journal).
+    appends: u64,
     #[cfg(test)]
     fault: Option<Fault>,
+    /// Runs once after a flush captures its batch, before the append.
+    #[cfg(test)]
+    hook: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// A one-shot journal fault for tests: the next append fails after the real file has been
@@ -124,6 +146,12 @@ pub enum Admission {
 
 pub struct SpentSet {
     inner: Mutex<Inner>,
+    /// Changes ever queued in `inner.dirty`. Written only under the `inner` lock.
+    queued: AtomicU64,
+    /// Every change up to this count is in the synced journal or snapshot.
+    durable: AtomicU64,
+    /// Held by the one waiter that flushes for a group commit.
+    committer: tokio::sync::Mutex<()>,
     // Serializes snapshot capture and replacement across the timer and shutdown.
     disk: Mutex<Disk>,
     clock: Arc<dyn Clock>,
@@ -182,8 +210,29 @@ impl SpentSet {
         clock: Arc<dyn Clock>,
         limit: usize,
     ) -> Result<Self, String> {
+        Self::open_with_sync(
+            epoch_seconds,
+            replay_window,
+            path,
+            clock,
+            limit,
+            File::sync_all,
+        )
+    }
+
+    fn open_with_sync(
+        epoch_seconds: u64,
+        replay_window: Duration,
+        path: Option<PathBuf>,
+        clock: Arc<dyn Clock>,
+        limit: usize,
+        sync: impl FnMut(&File) -> io::Result<()>,
+    ) -> Result<Self, String> {
         let set = Self {
             inner: Mutex::default(),
+            queued: AtomicU64::new(0),
+            durable: AtomicU64::new(0),
+            committer: tokio::sync::Mutex::new(()),
             disk: Mutex::default(),
             clock,
             ttl: Duration::from_secs(epoch_seconds.saturating_mul(2)),
@@ -191,7 +240,7 @@ impl SpentSet {
             path,
             limit,
         };
-        set.load().map_err(|e| {
+        set.load(sync).map_err(|e| {
             let file = set
                 .path
                 .as_ref()
@@ -231,12 +280,10 @@ impl SpentSet {
                 }
             }
             if self.path.is_some() {
-                inner.dirty.push(Change::Put(
-                    nullifier.into(),
-                    share.clone(),
-                    envelope_key.clone(),
-                    now,
-                ));
+                self.record(
+                    &mut inner,
+                    Change::Put(nullifier.into(), share.clone(), envelope_key.clone(), now),
+                );
             }
             inner.put(nullifier.into(), share, envelope_key, now);
             return Admission::First;
@@ -261,12 +308,19 @@ impl SpentSet {
         seen.slashed = true;
         let first = seen.first.clone();
         if self.path.is_some() {
-            inner.dirty.push(Change::Slash(nullifier.into()));
+            self.record(&mut inner, Change::Slash(nullifier.into()));
         }
         Admission::OverSpend {
             first,
             second: share,
         }
+    }
+
+    /// Queue a journal change. The caller holds the `inner` lock, so a flush that captures
+    /// `dirty` under that lock reads a matching `queued`.
+    fn record(&self, inner: &mut Inner, change: Change) {
+        inner.dirty.push(change);
+        self.queued.fetch_add(1, Ordering::AcqRel);
     }
 
     fn sweep(inner: &mut Inner, cutoff: u64) {
@@ -296,7 +350,7 @@ impl SpentSet {
         {
             Self::sweep(inner, cutoff);
             if self.path.is_some() {
-                inner.dirty.push(Change::Sweep(cutoff));
+                self.record(inner, Change::Sweep(cutoff));
             }
         }
     }
@@ -306,7 +360,7 @@ impl SpentSet {
             .saturating_sub(u64::try_from(self.ttl.as_millis()).unwrap_or(u64::MAX))
     }
 
-    fn load(&self) -> Result<(), String> {
+    fn load(&self, sync: impl FnMut(&File) -> io::Result<()>) -> Result<(), String> {
         let Some(path) = &self.path else {
             return Ok(());
         };
@@ -414,9 +468,12 @@ impl SpentSet {
             limit: self.limit,
             cutoff,
         };
-        disk.offset = recover(&wal(path), &mut inner, &mut disk.sequence, replay)
+        disk.offset = recover(&wal(path), &mut inner, &mut disk.sequence, replay, sync)
             .map_err(|e| e.to_string())?;
         self.expire(&mut inner);
+        // Recovery may queue sweeps directly in `dirty`: queued, not yet durable.
+        self.queued
+            .store(inner.dirty.len() as u64, Ordering::Release);
         Ok(())
     }
 
@@ -424,15 +481,69 @@ impl SpentSet {
     /// on error the batch stays pending and the next call retries it from the last commit.
     pub fn flush_checked(&self) -> io::Result<()> {
         let mut disk = self.disk.lock().unwrap();
-        {
+        let taken = {
             let mut inner = self.inner.lock().unwrap();
             self.expire(&mut inner);
             disk.retry.append(&mut inner.dirty);
-        }
+            self.queued.load(Ordering::Acquire)
+        };
         let Some(path) = &self.path else {
             return Ok(());
         };
-        Self::append(path, &mut disk)
+        #[cfg(test)]
+        if let Some(hook) = disk.hook.take() {
+            hook();
+        }
+        Self::append(path, &mut disk)?;
+        // Only what this flush captured is durable, never a change queued during the sync.
+        self.durable.fetch_max(taken, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// The write-before-ack barrier: return once every change queued before this call is in
+    /// the synced journal. Concurrent callers coalesce: one leads a single `flush_checked`
+    /// on the blocking pool, the rest reuse its result when it covered them. An error means
+    /// this caller's changes may not be durable and it must not acknowledge them; they stay
+    /// queued for the next flush. A no-op without a state file.
+    pub async fn commit(self: &Arc<Self>) -> io::Result<()> {
+        self.commit_with_window(COALESCE_WINDOW).await
+    }
+
+    /// [`SpentSet::commit`] with an explicit leader coalescing window, for measurement.
+    #[doc(hidden)]
+    pub async fn commit_with_window(self: &Arc<Self>, window: Duration) -> io::Result<()> {
+        if self.path.is_none() {
+            return Ok(());
+        }
+        let target = self.queued.load(Ordering::Acquire);
+        if self.durable.load(Ordering::Acquire) >= target {
+            return Ok(());
+        }
+        let _leader = self.committer.lock().await;
+        // A leader that finished while we waited may already have captured our change.
+        if self.durable.load(Ordering::Acquire) >= target {
+            return Ok(());
+        }
+        if !window.is_zero() {
+            tokio::time::sleep(window).await;
+        }
+        let set = Arc::clone(self);
+        tokio::task::spawn_blocking(move || set.flush_checked())
+            .await
+            .map_err(io::Error::other)??;
+        debug_assert!(self.durable.load(Ordering::Acquire) >= target);
+        Ok(())
+    }
+
+    /// Are changes queued that no checked flush has made durable yet?
+    pub fn pending(&self) -> bool {
+        self.durable.load(Ordering::Acquire) < self.queued.load(Ordering::Acquire)
+    }
+
+    /// Successful journal appends so far; each is one write and one fsync of the journal.
+    #[doc(hidden)]
+    pub fn journal_appends(&self) -> u64 {
+        self.disk.lock().unwrap_or_else(|e| e.into_inner()).appends
     }
     fn append(path: &Path, disk: &mut Disk) -> io::Result<()> {
         if disk.retry.is_empty() {
@@ -488,6 +599,7 @@ impl SpentSet {
         disk.offset += bytes.len() as u64;
         disk.sequence = sequence;
         disk.retry.clear();
+        disk.appends += 1;
         Ok(())
     }
     pub fn compact(&self) -> io::Result<()> {
@@ -502,6 +614,7 @@ impl SpentSet {
         };
         // Capture the same prefix in both formats before replacing the snapshot.
         disk.retry.append(&mut inner.dirty);
+        let taken = self.queued.load(Ordering::Acquire);
         let mut snapshot = Snapshot {
             through: 0,
             version: 1,
@@ -524,6 +637,7 @@ impl SpentSet {
         };
         drop(inner);
         Self::append(path, &mut disk)?;
+        self.durable.fetch_max(taken, Ordering::AcqRel);
         snapshot.through = disk.sequence;
         let body = serde_json::to_vec(&snapshot)?;
         // Never install what the loader would refuse: keep the journal and fail instead.
@@ -620,8 +734,14 @@ struct Replay {
 }
 
 /// Replay the journal one bounded frame at a time; memory never holds more than one frame.
-fn recover(path: &Path, inner: &mut Inner, sequence: &mut u64, replay: Replay) -> io::Result<u64> {
-    let file = match File::open(path) {
+fn recover(
+    path: &Path,
+    inner: &mut Inner,
+    sequence: &mut u64,
+    replay: Replay,
+    mut sync: impl FnMut(&File) -> io::Result<()>,
+) -> io::Result<u64> {
+    let file = match File::options().read(true).write(true).open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e),
@@ -656,9 +776,7 @@ fn recover(path: &Path, inner: &mut Inner, sequence: &mut u64, replay: Replay) -
                     "corrupt interior WAL frame",
                 ));
             }
-            let f = File::options().write(true).open(path)?;
-            f.set_len(offset as u64)?;
-            f.sync_all()?;
+            reader.get_ref().set_len(offset as u64)?;
             break;
         };
         offset += line.len();
@@ -696,6 +814,12 @@ fn recover(path: &Path, inner: &mut Inner, sequence: &mut u64, replay: Replay) -
             Change::Sweep(c) => SpentSet::sweep(inner, c),
         }
     }
+    // Even complete frames may only be visible in page cache after a failed
+    // append. A nonzero offset lets future appends skip the directory sync,
+    // and an exact replay may not append at all. Publish neither until synced.
+    sync(reader.get_ref())?;
+    #[cfg(unix)]
+    sync(&File::open(parent(path))?)?;
     Ok(offset as u64)
 }
 fn write_private(
@@ -933,6 +1057,302 @@ mod tests {
             x: x.into(),
             y: "9".into(),
         }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// Reopen a copy of the files on disk, as a crash would leave them: no flush, no
+    /// shutdown hook, only what an earlier checked flush synced.
+    fn crash_copy(dir: &Path, clock: &Arc<ManualClock>) -> (SpentSet, tempfile::TempDir) {
+        let copy = tempfile::tempdir().unwrap();
+        for file in std::fs::read_dir(dir).unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(file.path(), copy.path().join(file.file_name())).unwrap();
+        }
+        (
+            limited(&copy.path().join("spent"), clock, 1000).unwrap(),
+            copy,
+        )
+    }
+
+    #[test]
+    fn an_acknowledged_admission_survives_a_crash() {
+        let rt = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spent");
+        let clock = Arc::new(ManualClock::new(10_000));
+        let set = Arc::new(limited(&path, &clock, 1000).unwrap());
+        assert_eq!(set.admit("1", share("1"), None), Admission::First);
+        // Not committed yet: a crash here reopens the budget, which is why the node waits.
+        assert!(set.pending());
+        assert!(!crash_copy(dir.path(), &clock).0.is_known("1"));
+        rt.block_on(set.commit()).unwrap();
+        assert!(!set.pending());
+        assert!(matches!(
+            set.admit("1", share("2"), None),
+            Admission::OverSpend { .. }
+        ));
+        rt.block_on(set.commit()).unwrap();
+        // Drop without any flush or compaction: only the committed journal remains.
+        drop(set);
+        let reopened = limited(&path, &clock, 1000).unwrap();
+        assert_eq!(
+            reopened.admit("1", share("1"), None),
+            Admission::Refused("rate-slashed"),
+            "the acknowledged first share and slash survived the crash"
+        );
+    }
+
+    #[test]
+    fn a_failed_commit_is_an_error_and_the_change_stays_pending() {
+        let rt = runtime();
+        for fault in [Fault::PartialWrite(3), Fault::Sync] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("spent");
+            let clock = Arc::new(ManualClock::new(10_000));
+            let set = Arc::new(limited(&path, &clock, 1000).unwrap());
+            assert_eq!(set.admit("1", share("1"), None), Admission::First);
+            set.disk.lock().unwrap().fault = Some(fault);
+            assert!(rt.block_on(set.commit()).is_err(), "the caller must refuse");
+            assert!(set.pending());
+            assert_eq!(set.journal_appends(), 0);
+            // A torn write leaves no valid frame. After a failed sync the bytes may still
+            // reach disk: a consumed but unacknowledged budget, the fail-closed direction.
+            if let Fault::PartialWrite(_) = fault {
+                assert!(!crash_copy(dir.path(), &clock).0.is_known("1"));
+            }
+            // The next barrier retries the same change from the committed prefix.
+            rt.block_on(set.commit()).unwrap();
+            assert!(!set.pending());
+            assert!(crash_copy(dir.path(), &clock).0.is_known("1"));
+        }
+    }
+
+    #[test]
+    fn concurrent_commits_coalesce_into_few_appends() {
+        const N: u64 = 64;
+        let rt = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spent");
+        let clock = Arc::new(ManualClock::new(10_000));
+        let set = Arc::new(limited(&path, &clock, 1000).unwrap());
+        // Hold the first flush after it captured its batch until every admission is queued,
+        // so the schedule is deterministic: one leader, then one follower flush for the rest.
+        let gate = Arc::clone(&set);
+        set.disk.lock().unwrap().hook = Some(Box::new(move || {
+            while gate.queued.load(Ordering::Acquire) < N {
+                std::thread::yield_now();
+            }
+        }));
+        let tasks: Vec<_> = (0..N)
+            .map(|i| {
+                let set = Arc::clone(&set);
+                rt.spawn(async move {
+                    assert_eq!(
+                        set.admit(&i.to_string(), share("1"), None),
+                        Admission::First
+                    );
+                    set.commit().await
+                })
+            })
+            .collect();
+        for task in tasks {
+            rt.block_on(task).unwrap().unwrap();
+        }
+        let appends = set.journal_appends();
+        assert!(appends <= 2, "{N} admissions took {appends} appends");
+        let (crashed, _copy) = crash_copy(dir.path(), &clock);
+        assert!((0..N).all(|i| crashed.is_known(&i.to_string())));
+    }
+
+    #[test]
+    fn recovery_syncs_complete_frames_before_replay() {
+        let clock = Arc::new(ManualClock::new(10_000));
+        let window = Duration::from_secs(5);
+        let rt = runtime();
+        for failure in [
+            None,
+            Some(false),
+            #[cfg(unix)]
+            Some(true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("spent");
+            let open = || SpentSet::open(120, window, Some(path.clone()), clock.clone(), 100);
+            let set = Arc::new(open().unwrap());
+            assert_eq!(set.admit("a", share("1"), Some("x")), Admission::First);
+            set.disk.lock().unwrap().fault = Some(Fault::Sync);
+            assert!(rt.block_on(set.commit()).is_err());
+            drop(set);
+            let bytes = std::fs::read(wal(&path)).unwrap();
+            let mut calls = Vec::new();
+            let result = SpentSet::open_with_sync(
+                120,
+                window,
+                Some(path.clone()),
+                clock.clone(),
+                100,
+                |file| {
+                    let directory = file.metadata()?.is_dir();
+                    calls.push(directory);
+                    if failure == Some(directory) {
+                        return Err(io::Error::other("recovery sync failure"));
+                    }
+                    file.sync_all()
+                },
+            );
+            assert_eq!(
+                calls,
+                if cfg!(unix) && failure != Some(false) {
+                    vec![false, true]
+                } else {
+                    vec![false]
+                }
+            );
+            let recovered = Arc::new(if failure.is_some() {
+                assert!(result.err().unwrap().contains("recovery sync failure"));
+                open().unwrap()
+            } else {
+                result.unwrap()
+            });
+            assert_eq!(
+                recovered.admit("a", share("1"), Some("x")),
+                Admission::Replay
+            );
+            rt.block_on(recovered.commit()).unwrap();
+            assert_eq!(recovered.journal_appends(), 0);
+            assert_eq!(std::fs::read(wal(&path)).unwrap(), bytes);
+        }
+    }
+
+    fn pause_flush(set: &SpentSet) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, paused) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        set.disk.lock().unwrap().hook = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            let _ = resume.recv();
+        }));
+        (paused, release)
+    }
+
+    #[test]
+    fn cancelled_leader_keeps_followers_pending() {
+        use std::{
+            future::Future,
+            task::{Context, Waker},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spent");
+        let clock = Arc::new(ManualClock::new(10_000));
+        let open = || {
+            Arc::new(
+                SpentSet::open(
+                    120,
+                    Duration::from_secs(5),
+                    Some(path.clone()),
+                    clock.clone(),
+                    100,
+                )
+                .unwrap(),
+            )
+        };
+        let set = open();
+        runtime().block_on(async {
+            let mut cx = Context::from_waker(Waker::noop());
+            let (paused, release) = pause_flush(&set);
+            assert_eq!(set.admit("a", share("1"), Some("x")), Admission::First);
+            let mut leader = Box::pin(set.commit());
+            assert!(leader.as_mut().poll(&mut cx).is_pending());
+            paused.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(set.admit("b", share("2"), Some("y")), Admission::First);
+            let mut follower = Box::pin(set.commit());
+            assert!(follower.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(set.admit("b", share("2"), Some("y")), Admission::Replay);
+            let mut replay = Box::pin(set.commit());
+            assert!(replay.as_mut().poll(&mut cx).is_pending());
+            drop(leader);
+            assert!(follower.as_mut().poll(&mut cx).is_pending());
+            assert!(replay.as_mut().poll(&mut cx).is_pending());
+            release.send(()).unwrap();
+            follower.await.unwrap();
+            assert_eq!(set.durable.load(Ordering::Acquire), 2);
+            replay.await.unwrap();
+            assert_eq!(set.journal_appends(), 2);
+        });
+        let recovered = open();
+        assert!(recovered.is_known("a") && recovered.is_known("b"));
+    }
+
+    #[test]
+    fn slash_handoff_precedes_cancellable_flush() {
+        use std::{
+            future::Future,
+            task::{Context, Waker},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(10_000));
+        let set = Arc::new(limited(&dir.path().join("spent"), &clock, 100).unwrap());
+        assert_eq!(set.admit("a", share("1"), None), Admission::First);
+        let (paused, release) = pause_flush(&set);
+        let submitted = std::cell::Cell::new(false);
+        runtime().block_on(async {
+            let admission = set.admit("a", share("2"), None);
+            let mut reply = Box::pin(crate::node::finish_admission(&set, admission, |a, b| {
+                assert_eq!((a.x.as_str(), b.x.as_str()), ("1", "2"));
+                submitted.set(true);
+            }));
+            assert!(reply
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending());
+            paused.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(submitted.get());
+            drop(reply);
+            release.send(()).unwrap();
+        });
+        assert!(!set.pending());
+    }
+
+    #[test]
+    fn a_waiter_is_never_released_by_an_older_flush() {
+        let rt = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spent");
+        let clock = Arc::new(ManualClock::new(10_000));
+        let set = Arc::new(limited(&path, &clock, 1000).unwrap());
+        assert_eq!(set.admit("a", share("1"), None), Admission::First);
+        // B is admitted after A's flush captured its batch but before that flush syncs.
+        let late = Arc::clone(&set);
+        set.disk.lock().unwrap().hook = Some(Box::new(move || {
+            assert_eq!(late.admit("b", share("1"), None), Admission::First);
+        }));
+        rt.block_on(set.commit()).unwrap();
+        assert_eq!(set.journal_appends(), 1);
+        let (crashed, _copy) = crash_copy(dir.path(), &clock);
+        assert!(crashed.is_known("a") && !crashed.is_known("b"));
+        // A's flush completed, but it does not cover B: B's barrier must flush again.
+        assert!(set.pending());
+        rt.block_on(set.commit()).unwrap();
+        assert_eq!(set.journal_appends(), 2);
+        assert!(crash_copy(dir.path(), &clock).0.is_known("b"));
+        // Nothing pending: a replay or a second barrier returns without touching the disk.
+        rt.block_on(set.commit()).unwrap();
+        assert_eq!(set.journal_appends(), 2);
+    }
+
+    #[test]
+    fn without_a_state_file_the_barrier_is_a_no_op() {
+        let set = Arc::new(set_for_test(120, Duration::ZERO, None));
+        assert_eq!(set.admit("1", share("1"), None), Admission::First);
+        assert!(!set.pending());
+        runtime().block_on(set.commit()).unwrap();
+        assert_eq!(set.journal_appends(), 0);
     }
 
     #[test]

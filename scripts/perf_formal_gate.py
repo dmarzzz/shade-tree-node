@@ -16,8 +16,8 @@ SAMPLES, STEPS = 2000, 40
 MODELS = {
     'node_admission': (
         'no_unslashed_double_spend slashed_monotonic wal_crash_no_budget_reopen '
-        'replay_only_within_window_and_same_share',
-        'replayed late conflict expired tornReload'),
+        'acked_admission_survives_crash replay_only_within_window_and_same_share',
+        'replayed late conflict expired tornReload dropped replayWaits'),
     'session_tickets': (
         'single_use_tickets no_new_spend_after_expiry concurrent_stream_cap '
         'pending_connect_cap byte_ceiling active_streams_drain_after_expiry',
@@ -35,6 +35,10 @@ PROOFS = {
     'rln_shamir': 'FieldWitness Reduce Expand Recover Unique SameSlot',
     'wal_recovery': 'IgnoreTail Split ReplayCorrect Conservation Recovery Crash',
 }
+# Further negative controls on a model that already has one, keyed by mutant name.
+EXTRA_MUTANTS = {'node_admission_ack_before_flush': 'node_admission'}
+# One per model and proof, the SameSlot axiom regression, and the extras.
+MUTANTS = len(MODELS) + len(PROOFS) + 1 + len(EXTRA_MUTANTS)
 
 VERIFIED = {'incremental_merkle': 12, 'rln_shamir': 16, 'wal_recovery': 14}
 # Pin the whole declaration, not just a name that could mask a stronger axiom.
@@ -348,7 +352,8 @@ def main():
 
     def inventory():
         patches = json.loads((ROOT / BASE / 'mutants/substitutions.json').read_text())
-        require(set(patches) == set(MODELS) | set(PROOFS) | {'same_slot_axiom'}, 'incorrect mutant inventory')
+        require(set(patches) == set(MODELS) | set(PROOFS) | {'same_slot_axiom'} | set(EXTRA_MUTANTS),
+                'incorrect mutant inventory')
         for f in (ROOT / BASE).rglob('*.dfy'):
             require(f.parent == ROOT / BASE / 'dafny' and f.stem in PROOFS, f'unlisted proof {f.name}')
             scan(f.read_text(), f.stem)
@@ -368,6 +373,8 @@ def main():
             check('verify:' + name, proof, path)
         for name, path in paths.items():
             check('kill:' + name, mutant, path, changes.get(name, {}), scratch)
+        for name, model in EXTRA_MUTANTS.items():
+            check('kill:' + name, mutant, paths[model], changes.get(name, {}), scratch)
         check('kill:same_slot_axiom', axiom_regression, paths['rln_shamir'],
               changes.get('same_slot_axiom', {}), scratch)
         extra = {'session_tickets': (1, 2), 'contracts_lifecycle': (3,)}
@@ -379,10 +386,10 @@ def main():
     total = len(checks)
     passed = sum(v['pass'] for v in checks.values())
     kills = sum(v['pass'] for k, v in checks.items() if k.startswith('kill:'))
-    print(f'{passed}/{total} checks passed, {kills}/8 mutants killed', file=sys.stderr)
+    print(f'{passed}/{total} checks passed, {kills}/{MUTANTS} mutants killed', file=sys.stderr)
     print(json.dumps({'passed': passed, 'failed': total-passed, 'killed': kills,
                       'samples': SAMPLES, 'steps': STEPS, 'checks': checks}, sort_keys=True))
-    return 0 if passed == total and kills == 8 else 1
+    return 0 if passed == total and kills == MUTANTS else 1
 
 
 if __name__ == '__main__':

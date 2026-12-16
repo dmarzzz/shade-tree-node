@@ -5,6 +5,12 @@
     "to": "seen' = sweep(snapshot,now)",
     "detect": "inv_wal_crash_no_budget_reopen"
   },
+  "node_admission_ack_before_flush": {
+    "fault": "Acknowledge a changing admission before the group commit syncs it",
+    "from": "val ackNow = result == \"Replay\" and dirty.length() == 0",
+    "to": "val ackNow = not(refused)",
+    "detect": "inv_acked_admission_survives_crash"
+  },
   "session_tickets": {
     "fault": "Accept a second commit for an established stream",
     "from": "op == \"close_stream\" or t.state == \"RESERVED\"",

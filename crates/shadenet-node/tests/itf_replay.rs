@@ -90,7 +90,10 @@ fn check_recovery(dir: &Path, clock: &Arc<ManualClock>, state: &Value) {
                 "recovered slash for {key}"
             );
         } else if age <= 2 {
-            assert!(matches!(exact, Admission::Replay));
+            assert!(
+                matches!(exact, Admission::Replay),
+                "{key} {exact:?} {state}"
+            );
         } else {
             assert!(matches!(exact, Admission::Refused("replayed-envelope")));
         }
@@ -117,15 +120,43 @@ fn check_recovery(dir: &Path, clock: &Arc<ManualClock>, state: &Value) {
     }
 }
 
+// The durable rows Quint says a crash right now would restore: snapshot plus synced WAL.
+fn durable(state: &Value) -> Value {
+    let mut rows = state["snapshot"].clone();
+    for frame in state["wal"].as_array().unwrap() {
+        assert_eq!(frame["complete"], true);
+        rows[num(&frame["n"]) as usize] = frame["entry"].clone();
+    }
+    let mut out = state.clone();
+    out["seen"] = rows;
+    out
+}
+
+// Drive each Quint step against the real SpentSet and its barrier. After every
+// admission that is not refused, the driver does what node.rs does: start
+// `SpentSet::commit`. Schedule playback defers a waiting task's first poll
+// until `flush` or `compact`; a crash cancels it unpolled. For in-flight
+// cancellation see `cancelled_leader_keeps_followers_pending` in spent.rs.
+// A replay with nothing queued must complete without an append.
 fn admissions(seed: u32, states: &[Value], hits: &mut BTreeSet<String>) {
+    type Barrier = tokio::task::JoinHandle<std::io::Result<()>>;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("spent");
     let clock = Arc::new(ManualClock::new(100_000));
-    let open =
-        || SpentSet::new_with_clock(4, SECOND * 2, Some(path.clone()), clock.clone()).unwrap();
+    let open = || {
+        Arc::new(
+            SpentSet::new_with_clock(4, SECOND * 2, Some(path.clone()), clock.clone()).unwrap(),
+        )
+    };
     let mut spent = open();
     let empty = json!(vec![json!({"at":0,"x":0,"nonce":0,"slashed":false}); 2]);
     let mut previous = &empty;
+    let mut waiters: Vec<(usize, Barrier)> = Vec::new();
+    let mut acked = empty.clone();
     for (step, s) in states.iter().enumerate() {
         let e = &s["event"];
         let op = e["op"].as_str().unwrap();
@@ -137,11 +168,47 @@ fn admissions(seed: u32, states: &[Value], hits: &mut BTreeSet<String>) {
         }
         let mut variant = "none";
         let mut result = "ok";
+        let release = |acked: &mut Value, waiters: &mut Vec<(usize, Barrier)>| {
+            for (n, task) in waiters.drain(..) {
+                rt.block_on(task).unwrap().unwrap();
+                acked[n] = s["before"][n].clone();
+            }
+        };
         match op {
             "init" => (),
             "tick" => clock.advance(SECOND),
-            "compact" => spent.compact().unwrap(),
+            "flush" => {
+                assert!(
+                    spent.pending(),
+                    "Quint flushes only queued frames {seed}:{step}"
+                );
+                let appends = spent.journal_appends();
+                if waiters.is_empty() {
+                    spent.flush_checked().unwrap();
+                } else {
+                    hits.insert(format!("group:{}", waiters.len().min(2)));
+                }
+                release(&mut acked, &mut waiters);
+                assert!(!spent.pending());
+                // Every waiting barrier was released by one shared append and fsync.
+                assert_eq!(spent.journal_appends(), appends + 1, "group {seed}:{step}");
+            }
+            "compact" => {
+                spent.compact().unwrap();
+                let appends = spent.journal_appends();
+                release(&mut acked, &mut waiters);
+                assert_eq!(spent.journal_appends(), appends, "compaction covered them");
+            }
             "crash" => {
+                // Unreleased barriers die with the process: never acknowledged. Abort all
+                // before driving the runtime, so none of them starts a flush.
+                for (_, task) in &waiters {
+                    task.abort();
+                }
+                for (_, task) in waiters.drain(..) {
+                    assert!(rt.block_on(task).unwrap_err().is_cancelled());
+                    hits.insert("crash-drops-waiter".into());
+                }
                 drop(spent);
                 let torn = e["torn"].as_bool().unwrap();
                 hits.insert(format!("crash:{torn}"));
@@ -157,7 +224,7 @@ fn admissions(seed: u32, states: &[Value], hits: &mut BTreeSet<String>) {
                 spent = open();
             }
             "admit" => {
-                let n = num(&e["n"]);
+                let n = num(&e["n"]) as usize;
                 let x = num(&e["x"]).to_string();
                 let nonce = num(&e["nonce"]).to_string();
                 let a = spent.admit(
@@ -173,50 +240,59 @@ fn admissions(seed: u32, states: &[Value], hits: &mut BTreeSet<String>) {
                     Admission::Replay => ("Replay", "Replay"),
                     Admission::Refused(reason) => ("Refused", reason),
                     Admission::OverSpend { first, second } => {
-                        assert_eq!(first.x, num(&s["before"][n as usize]["x"]).to_string());
+                        assert_eq!(first.x, num(&s["before"][n]["x"]).to_string());
                         assert_eq!(second.x, x);
                         assert_eq!(first.y, "9");
                         assert_eq!(second.y, "9");
                         ("OverSpend", "OverSpend")
                     }
                 };
-                if matches!(variant, "First" | "OverSpend") {
-                    for id in 0..2 {
-                        assert_eq!(
-                            spent.is_known(&id.to_string()),
-                            num(&s["seen"][id]["x"]) != 0,
-                            "pre-flush {seed}:{step}"
-                        );
+                let waits = s["waiting"]["#set"].as_array().unwrap().contains(&json!(n));
+                if variant != "Refused" {
+                    let set = Arc::clone(&spent);
+                    let task = rt.spawn(async move { set.commit().await });
+                    if waits {
+                        // Not durable yet: a crash now would reopen it, so no ack.
+                        assert!(spent.pending(), "nothing to wait for {seed}:{step}");
+                        waiters.push((n, task));
+                        hits.insert("barrier-waits".into());
+                    } else {
+                        assert_eq!(variant, "Replay");
+                        rt.block_on(task).unwrap().unwrap();
+                        acked[n] = s["seen"][n].clone();
+                        hits.insert("replay-no-wait".into());
                     }
-                    spent.flush_checked().unwrap()
                 }
             }
             _ => panic!("{op}"),
         }
         assert_eq!(e["admission"], variant, "admission at state {step}");
         assert_eq!(e["result"], result, "result at state {step}");
+        assert_eq!(acked, s["acked"], "acked at state {seed}:{step}");
         hits.insert(result.into());
         hits.insert(op.into());
         assert_eq!(clock.monotonic_ms(), num(&s["now"]) * 1000);
         if op == "compact" {
             check_snapshot(&path, s);
         }
-        check_recovery(dir.path(), &clock, s);
+        // Reopen a copy of the files as a crash now would: exactly Quint's durable rows,
+        // which include every acknowledged admission.
+        let on_disk = durable(s);
         for i in 0..2 {
-            // Native flush also sweeps. Quint retains this expired row until
-            // the next crash, whereas Rust removes it after the admission.
-            if seed == 1337 && matches!(step, 33 | 34) && i == 1 {
-                assert_eq!(s["seen"][i]["at"], 0);
-                assert_eq!(s["seen"][i]["x"], 1);
-                assert!(num(&s["now"]) > 8);
-                assert!(!spent.is_known("1"));
-                hits.insert("flush-sweep".into());
-                continue;
+            let row = &acked[i];
+            if num(&row["x"]) != 0 && num(&s["now"]) - num(&row["at"]) <= 8 {
+                assert_eq!(
+                    on_disk["seen"][i]["x"], row["x"],
+                    "acked lost {seed}:{step}"
+                );
             }
+        }
+        check_recovery(dir.path(), &clock, &on_disk);
+        for i in 0..2 {
             assert_eq!(
                 spent.is_known(&i.to_string()),
                 num(&s["seen"][i]["x"]) != 0,
-                "state {step}"
+                "state {seed}:{step}"
             )
         }
     }
@@ -234,7 +310,10 @@ fn node_traces() {
         "rate-slashed",
         "replayed-envelope",
         "compact",
-        "flush-sweep",
+        "flush",
+        "barrier-waits",
+        "replay-no-wait",
+        "crash-drops-waiter",
         "crash:true",
         "crash:false",
     ] {

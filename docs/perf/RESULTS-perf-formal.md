@@ -122,3 +122,41 @@ To recompute the table from the checked-in captures without building or timing a
 ```sh
 python3 -B scripts/perf_ablation.py docs/perf
 ```
+
+## Durable admission (group commit)
+
+Closes #502. Before this change an admission was acknowledged (tunnel opened, book opened, tally recorded, over-spend answered) from memory, and the spent-set journal was synced by a two-second timer, so a crash in that window reopened the nullifier budget. Now `node.rs` awaits `SpentSet::commit` after every admission that queued a journal change (and after a replay while changes are pending) before any of those steps, and refuses with `spent-unavailable` if the append or fsync fails. Concurrent admissions share one append and one fsync of the `.wal`: the first waiter leads a `flush_checked` on the blocking pool, later waiters queue on the leader lock and return without touching the disk if the leader's batch already captured their change. A flush that captured its batch before a change was queued never releases that change's waiter. Without a state file the barrier is a no-op.
+
+### Method
+
+`cargo run --locked --release -p shadenet-node --example node_perf_bench -- --spent [--window-us N]`, the real `SpentSet` on an ext4 temporary directory, canonical 76-digit decimal fields and a 32-character nonce. Five separate processes per configuration, each pinned with `taskset -c 2-9`, on a shared 16-CPU AMD EPYC-Rome host (rustc 1.98.0, Linux 6.8.0-100-generic). Each concurrent configuration runs about 4,000 admissions (`admitters` tasks on a default multi-thread Tokio runtime, each admitting then awaiting the barrier in a loop) and reports per-request latency percentiles (nearest rank), aggregate admissions per second over wall time and journal appends per admission (each append is one write plus one `fsync`). The tables give the median across the five processes; brackets give the range of the five per-process values. One-minute load during the zero-window runs was 4.0 to 5.7 and during the 1 ms runs 4.0 to 5.5. A raw Python `write`+`fsync` of 520 bytes on the same disk measured p50 0.71 ms, p95 1.05 ms.
+
+### `SpentSet`-only results (shipped configuration: no coalescing window)
+
+| Row | p50 (µs) | p95 (µs) | p99 (µs) | Admissions/s | fsyncs per admission |
+|---|---:|---:|---:|---:|---:|
+| `node.spent.admit_mem` (memory only) | 5.15 [4.98..6.35] | 8.43 | | | 0 |
+| `node.spent.admit_commit.serial` | 838 [830..888] | 1,280 | | ≈1,030 (1/mean) | 1.000 |
+| `node.spent.admit_commit.concurrent.1` | 866 [849..903] | 1,198 | 2,052 | 1,071 [1,019..1,117] | 1.000 |
+| `node.spent.admit_commit.concurrent.4` | 1,018 [986..1,036] | 1,464 | 2,483 | 3,650 [3,572..3,750] | 0.250 |
+| `node.spent.admit_commit.concurrent.16` | 1,296 [1,198..1,499] | 2,034 | 4,145 | 11,001 [10,096..12,621] | 0.063 |
+| `node.spent.admit_commit.concurrent.64` | 2,439 [1,980..2,517] | 4,245 | 6,116 | 23,389 [14,126..30,250] | 0.016 |
+| `node.spent.admit_commit.concurrent.128` | 3,099 [2,952..3,943] | 5,707 | 6,340 | 37,890 [28,639..38,268] | 0.008 |
+
+| Recovery | Journal | Median (ms) | p95 (ms) |
+|---|---|---:|---:|
+| `node.spent.recover.1MiB` | 1,064,893 bytes, 2,000 frames | 13.9 [12.8..19.6] | 15.3 |
+| `node.spent.recover.16MiB` | 16,809,894 bytes, 31,500 frames | 233.5 [230.0..242.8] | 247.6 |
+
+The sampled median at 16 MiB was 233.5 ms, not a startup bound. The periodic timer checks this compaction threshold; continued appends or delayed or failed compaction can leave a larger journal. These samples predate the additional recovery file and directory syncs.
+
+### Coalescing window
+
+The same five-process runs with a 1 ms leader window (`--window-us 1000`) gave no fsync saving and were slower everywhere: serial 3,087 µs p50 (a Tokio 1 ms sleep costs about 2 ms), concurrency 4 at 3,254 µs and 1,182/s, 16 at 3,529 µs and 4,302/s, 128 at 5,533 µs and 20,816/s, with fsyncs per admission identical to the zero window (0.250, 0.063, 0.016, 0.008). Admissions arriving during an in-flight fsync batch together on the next flush, so `COALESCE_WINDOW` ships as zero (pure opportunistic batching).
+
+### Cost and limits
+
+- **Added latency per admission:** at queue depth 1 an admission now costs one append+fsync, about 0.84 ms median and 1.3 ms p95 on this disk, instead of about 5 µs. That is the price of the guarantee and it is dominated by the device's fsync latency; a slower disk or a network volume pays its own fsync time here.
+- **`SpentSet` component throughput (not full node throughput):** one admitter is bounded at about 1,000 durable admissions per second. Group commit lifts the component to 3,650/s at 4 concurrent admitters and 37,900/s at 128, with one fsync per batch. Per-request latency grows with concurrency (3.1 ms p50 at 128) because a waiter that arrives during a flush waits for it and then for the next one, and the batch's serialization grows.
+- **End to end (`scripts/lunarproxy_e2e.py`):** five interleaved before/after pairs at the same load (one-minute 5.9 to 7.3), swapping only the node binary (`9daafc1` versus this change): warm ticket p50 2.154 to 2.077 ms (-0.08), p95 3.256 to 3.194 ms; first proof CONNECT 1,366.8 to 1,400.3 ms (+33.5); CLI proof p50 203.0 to 213.2 ms (+10.2); rollover 1.74 to 1.40 ms; restart 207.1 to 206.8 ms. The sub-millisecond admission cost is inside run-to-run noise here: warm tickets do not admit a proof at all, and a proof-bearing CONNECT spends about 150 ms proving. The proof-CONNECT medians moved by +10 to +33 ms, larger than the barrier costs and inside the spread of the five runs (CLI p50 183 to 309 ms before, 188 to 219 ms after).
+- **Fail closed, not exactly once:** a failed fsync refuses the request but keeps the change queued, so a later flush can still make it durable. The budget is then consumed without an acknowledgement, never acknowledged and reopened.
