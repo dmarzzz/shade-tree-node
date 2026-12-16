@@ -3,10 +3,11 @@
 //! (`packages/node/lib/zk-artifacts.mjs`) decides which verification key a proof is checked
 //! under.
 
+use shadenet_rln::verify::{canonical_scalar, verify_batch, ParsedProof};
+use shadenet_service::clock::{Clock, SystemClock};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use ark_bn254::Fr;
 use num_bigint::BigUint;
@@ -51,7 +52,7 @@ impl ArtifactSet {
     /// `SHADE_TREE_ZK_ARTIFACTS="id=path,path,..."` names the keys; unset means the built-in
     /// key under its own id. `SHADE_TREE_ZK_ARTIFACT_LEGACY` names what an envelope with no
     /// `artifact` field means; its default is the lock's previous id, else the built-in id.
-    pub(crate) fn load(spec: Option<&str>, legacy: Option<&str>) -> Result<Self, Error> {
+    pub fn load(spec: Option<&str>, legacy: Option<&str>) -> Result<Self, Error> {
         let name = "SHADE_TREE_ZK_ARTIFACTS";
         let builtin_id = artifact_id_of(CIRCUIT, BUILTIN_VKEY);
         let mut accepted = HashMap::new();
@@ -135,7 +136,7 @@ impl ArtifactSet {
         })
     }
 
-    pub(crate) fn ids(&self) -> &[String] {
+    pub fn ids(&self) -> &[String] {
         &self.ids
     }
 
@@ -200,15 +201,17 @@ fn artifact_repr(value: &Value) -> String {
 }
 
 /// A verified envelope: the values the node acts on, read from the proof's public signals.
-pub(crate) struct Verified {
-    pub(crate) nullifier: String,
-    pub(crate) external_nullifier: String,
-    pub(crate) share_x: String,
-    pub(crate) share_y: String,
+#[derive(Debug, PartialEq, Eq)]
+pub struct Verified {
+    pub nullifier: String,
+    pub external_nullifier: String,
+    pub share_x: String,
+    pub share_y: String,
 }
 
 /// Why an envelope was refused, with the extras the reply carries.
-pub(crate) enum Refusal {
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refusal {
     Reason(String),
     WrongRoot,
     Artifact { reason: String, ids: Vec<String> },
@@ -225,32 +228,60 @@ impl Refusal {
 }
 
 /// What the proof's public `x` must be the hash of.
-pub(crate) enum Binding {
+#[derive(Clone)]
+pub enum Binding {
     /// A v4 tunnel: `requestSignal(target, nonce)` from the envelope's own fields.
     Target,
     /// A session initialization: the signal rebuilt from the validated `session` fields.
     Signal(String),
 }
 
-pub(crate) struct Verifier {
+pub struct Verifier {
     artifacts: Arc<ArtifactSet>,
     epoch_seconds: u64,
     rln_identifier: BigUint,
-    parallel: Semaphore,
+    parallel: Arc<Semaphore>,
+    clock: Arc<dyn Clock>,
+    epochs: std::sync::RwLock<Option<(u64, String, String)>>,
 }
 
+struct Pending {
+    id: String,
+    key: Arc<VerifyingKey>,
+    proof: ParsedProof,
+    inputs: [Fr; 5],
+    verified: Verified,
+}
+fn checked(result: Result<bool, shadenet_rln::verify::Error>) -> Result<(), Refusal> {
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Refusal::reason("invalid-proof")),
+        Err(e) => Err(Refusal::Reason(format!("verify-threw:{e}"))),
+    }
+}
 impl Verifier {
-    pub(crate) fn new(
+    pub fn new(artifacts: Arc<ArtifactSet>, epoch_seconds: u64, rln_identifier: BigUint) -> Self {
+        Self::new_with_clock(
+            artifacts,
+            epoch_seconds,
+            rln_identifier,
+            Arc::new(SystemClock),
+        )
+    }
+    pub fn new_with_clock(
         artifacts: Arc<ArtifactSet>,
         epoch_seconds: u64,
         rln_identifier: BigUint,
+        clock: Arc<dyn Clock>,
     ) -> Self {
         let parallel = std::thread::available_parallelism().map_or(1, usize::from);
         Self {
             artifacts,
             epoch_seconds,
             rln_identifier,
-            parallel: Semaphore::new(parallel),
+            parallel: Arc::new(Semaphore::new(parallel)),
+            clock,
+            epochs: Default::default(),
         }
     }
 
@@ -259,22 +290,127 @@ impl Verifier {
     }
 
     pub(crate) fn current_epoch(&self) -> u64 {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        now / self.epoch_seconds
+        self.clock.now_secs() / self.epoch_seconds
     }
-
+    fn fresh(&self, now: u64, external: &str) -> bool {
+        if let Some((epoch, current, previous)) =
+            &*self.epochs.read().unwrap_or_else(|e| e.into_inner())
+        {
+            if *epoch == now {
+                return current == external || previous == external;
+            }
+        }
+        let current = self.external_nullifier_for(now);
+        let previous = self.external_nullifier_for(now.saturating_sub(1));
+        let valid = current == external || previous == external;
+        *self.epochs.write().unwrap_or_else(|e| e.into_inner()) = Some((now, current, previous));
+        valid
+    }
+    fn matches_epoch(&self, epoch: u64, external: &str) -> bool {
+        if let Some((now, current, previous)) =
+            &*self.epochs.read().unwrap_or_else(|e| e.into_inner())
+        {
+            if *now == epoch {
+                return current == external;
+            }
+            if now.saturating_sub(1) == epoch {
+                return previous == external;
+            }
+        }
+        self.external_nullifier_for(epoch) == external
+    }
     fn external_nullifier_for(&self, epoch: u64) -> String {
         fr_to_dec(&external_nullifier(epoch, &self.rln_identifier))
     }
 
-    pub(crate) async fn verify(
+    pub async fn verify(
         &self,
         envelope: &Value,
         roots: &HashSet<String>,
         binding: Binding,
     ) -> Result<Verified, Refusal> {
+        let p = self.prepare(envelope, roots, binding)?;
+        let permit = self
+            .parallel
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Refusal::reason("verify-threw:verifier closed"))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            checked(verify(&p.key, &p.proof, &p.inputs))?;
+            Ok(p.verified)
+        })
+        .await
+        .map_err(|e| Refusal::Reason(format!("verify-threw:verifier task: {e}")))?
+    }
+
+    pub async fn verify_batch(
+        &self,
+        items: &[(&Value, &HashSet<String>, Binding)],
+    ) -> Vec<Result<Verified, Refusal>> {
+        let mut groups: HashMap<String, Vec<(usize, Pending)>> = HashMap::new();
+        let mut results = Vec::with_capacity(items.len());
+        for (i, (e, roots, binding)) in items.iter().enumerate() {
+            match self.prepare(e, roots, binding.clone()) {
+                Err(err) => results.push(Err(err)),
+                Ok(p) => {
+                    groups.entry(p.id.clone()).or_default().push((i, p));
+                    results.push(Err(Refusal::reason("verify-threw:verifier closed")));
+                }
+            }
+        }
+        for group in groups.into_values() {
+            let Ok(permit) = self.parallel.clone().acquire_owned().await else {
+                continue;
+            };
+            let indices: Vec<_> = group.iter().map(|(i, _)| *i).collect();
+            let task = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let pairs: Vec<_> = group
+                    .iter()
+                    .map(|(_, p)| (&p.proof, p.inputs.as_slice()))
+                    .collect();
+                let valid = matches!(
+                    verify_batch(&group[0].1.key, &pairs, &mut |buf| getrandom::fill(buf)
+                        .map_err(|e| shadenet_rln::verify::Error::Pairing(e.to_string()))),
+                    Ok(true)
+                );
+                group
+                    .into_iter()
+                    .map(|(i, p)| {
+                        let result = if valid {
+                            Ok(())
+                        } else {
+                            checked(verify(&p.key, &p.proof, &p.inputs))
+                        };
+                        (i, result.map(|_| p.verified))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await;
+            match task {
+                Ok(rows) => {
+                    for (i, row) in rows {
+                        results[i] = row
+                    }
+                }
+                Err(e) => {
+                    for i in indices {
+                        results[i] =
+                            Err(Refusal::Reason(format!("verify-threw:verifier task: {e}")))
+                    }
+                }
+            }
+        }
+        results
+    }
+    fn prepare(
+        &self,
+        envelope: &Value,
+        roots: &HashSet<String>,
+        binding: Binding,
+    ) -> Result<Pending, Refusal> {
         let proof = &envelope["proof"];
         let snark = &proof["snarkProof"];
         let signals = &snark["publicSignals"];
@@ -285,10 +421,7 @@ impl Verifier {
 
         let now = self.current_epoch();
         let external = signal("externalNullifier");
-        let fresh = [now, now.saturating_sub(1)]
-            .iter()
-            .any(|epoch| self.external_nullifier_for(*epoch) == external);
-        if !fresh {
+        if !self.fresh(now, &external) {
             return Err(Refusal::reason("stale-external-nullifier"));
         }
 
@@ -333,7 +466,7 @@ impl Verifier {
             return Err(Refusal::WrongRoot);
         }
 
-        let (_, key) = self.artifacts.resolve(envelope.get("artifact"))?;
+        let (id, key) = self.artifacts.resolve(envelope.get("artifact"))?;
 
         let threw = |message: String| Refusal::Reason(format!("verify-threw:{message}"));
         let field =
@@ -355,27 +488,21 @@ impl Verifier {
             Some(value) => BigUint::parse_bytes(js_string(Some(value)).as_bytes(), 10)
                 .ok_or_else(|| threw("proof.rlnIdentifier is not an integer".into()))?,
         };
-        if identifier != self.rln_identifier || self.external_nullifier_for(epoch) != external {
+        if identifier != self.rln_identifier || !self.matches_epoch(epoch, &external) {
             return Err(Refusal::reason("invalid-proof"));
         }
 
-        let _slot = self
-            .parallel
-            .acquire()
-            .await
-            .map_err(|_| threw("verifier closed".into()))?;
-        let valid = tokio::task::spawn_blocking(move || verify(&key, &parsed, &inputs))
-            .await
-            .map_err(|e| threw(format!("verifier task: {e}")))?
-            .map_err(|e| threw(e.to_string()))?;
-        if !valid {
-            return Err(Refusal::reason("invalid-proof"));
-        }
-        Ok(Verified {
-            nullifier,
-            external_nullifier: external,
-            share_x: x,
-            share_y: signal("y"),
+        Ok(Pending {
+            id,
+            key,
+            proof: parsed,
+            inputs,
+            verified: Verified {
+                nullifier,
+                external_nullifier: external,
+                share_x: x,
+                share_y: signal("y"),
+            },
         })
     }
 }
@@ -405,10 +532,9 @@ fn js_string(value: Option<&Value>) -> String {
 }
 
 // Keep the string used for admission identical to the scalar used for pairing.
-fn wire_field(value: &Value) -> Option<Fr> {
+pub fn wire_field(value: &Value) -> Option<Fr> {
     let raw = value.as_str().filter(|s| s.len() <= 77)?;
-    let field = parse_fr(raw).ok()?;
-    (fr_to_dec(&field) == raw).then_some(field)
+    canonical_scalar(raw)
 }
 
 pub(crate) fn parse_field(value: &str) -> Result<Fr, String> {

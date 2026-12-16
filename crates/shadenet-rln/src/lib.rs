@@ -9,6 +9,9 @@
 pub mod artifacts;
 pub mod identity;
 #[cfg(feature = "prove")]
+pub mod native_witness;
+mod poseidon;
+#[cfg(feature = "prove")]
 pub mod prover;
 pub mod replay;
 pub mod tree;

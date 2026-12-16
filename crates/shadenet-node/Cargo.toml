@@ -16,6 +16,9 @@ path = "src/lib.rs"
 name = "shadenet-node"
 path = "src/main.rs"
 
+[features]
+bench = []
+
 [dependencies]
 shadenet-proto = { path = "../shadenet-proto", version = "0.7.5" }
 shadenet-service = { path = "../shadenet-service", version = "0.7.5" }

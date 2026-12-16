@@ -26,6 +26,20 @@ const work = mkdtempSync(join(tmpdir(), "shade-tree-slot-state-"));
 const moduleUrl = pathToFileURL(join(dirname(new URL(import.meta.url).pathname), "slot-state.mjs")).href;
 const statePath = (name) => join(work, name, "slots.json");
 
+for (const [nextSlot, epoch, limit, code] of [
+  [65535, 1, 65536, "SHADE_TREE_SLOT_STATE_UNAVAILABLE"],
+  [65536, 2, 8, "SHADE_TREE_SLOT_STATE_CORRUPT"],
+]) {
+  await test(`reject out-of-range limit or cursor without rewriting nextSlot ${nextSlot}`, () => {
+    const path = statePath(`bounds-${nextSlot}`);
+    mkdirSync(dirname(path));
+    const original = JSON.stringify({ version: 1, epoch: 1, nextSlot });
+    writeFileSync(path, original);
+    assert.throws(() => allocatePersistentSlot({ path, epoch, limit }), { code });
+    assert.equal(readFileSync(path, "utf8"), original);
+  });
+}
+
 await test("a process crash after allocation cannot make a restart reuse its slot", () => {
   const path = statePath("crash-restart");
   const script = `import { allocatePersistentSlot } from ${JSON.stringify(moduleUrl)}; allocatePersistentSlot({ path: ${JSON.stringify(path)}, epoch: 50n, limit: 8 }); process.abort();`;

@@ -1,0 +1,1958 @@
+{
+  "arm": "profile",
+  "metadata": {
+    "affinity": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+    ],
+    "binary_bytes": {
+      "node_perf_bench": 15190448,
+      "perf_bench": 18407128,
+      "shadenet-node": 4645736
+    },
+    "build_override_names": [],
+    "cargo": "cargo 1.98.0 (797e8a9bc 2026-08-05)",
+    "commands": [
+      "./perf_bench",
+      "./node_perf_bench"
+    ],
+    "cpu": {
+      "available_cpus": 8,
+      "logical_cpus": 16,
+      "model": "AMD EPYC-Rome Processor",
+      "physical_cores": 16
+    },
+    "git_sha": "36d0032d2cd78951f85d8b133cc4b8d7208df990",
+    "platform": "Linux 6.8.0-100-generic x86_64",
+    "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
+    "sha256": {
+      "Cargo.lock": "c685883ff03a0c6f2151ca7a8c7214efe3c818d6548f27dc2354ed4723a4cdbd",
+      "Cargo.toml": "f39671daba9668b85f9a25929128aff315ea82b2d98067946f7e90ea909de02c",
+      "crates/shadenet-node/examples/node_perf_bench.rs": "215b74aef9cc2962ccea3952a3e058224b1b3dbba5c10aa72e430a141cefd50f",
+      "crates/shadenet-rln/Cargo.toml": "48d9c10826afe3304124e14b41456f0dd72c5bf39e9a4511393f7faf744b83cc",
+      "crates/shadenet-rln/examples/perf_bench.rs": "a15550e995068de310ac0dc55da2bc6357fc16e3a01fcbf0074a5162d99faedd",
+      "node_perf_bench": "c7bd8415db5c2f37e2eac2a8d585e323a3ca2c75fdd4238a95a26cb75980eb22",
+      "perf_bench": "1ae4545ba6525921e4d49d15a58bb0e16fe3eb9061273d83309a9cda73c1294f",
+      "scripts/perf_bench.py": "c2c34c8d9ad4544226ef5c91b6155ef1595e67fe23da379454d4f6bd5c89f36d",
+      "shadenet-node": "603d60e2d805124b2b2dae43199e2151740730695bfe31427152edaeb1aecccc",
+      "testdata/zk-artifacts.lock.json": "84899821f6d807974169799963af19b5bd92c5d572e0b16303cc0ae26db8d8fb"
+    },
+    "temp_filesystem": "ext4",
+    "thread_overrides": {
+      "RAYON_NUM_THREADS": null,
+      "TOKIO_WORKER_THREADS": null
+    },
+    "timestamp_utc": "2026-12-16T00:33:29+00:00",
+    "tracked_changes": true
+  },
+  "runs": [
+    {
+      "metrics": {
+        "build_envelope.cold.1024": {
+          "iterations": 1,
+          "mean_us": 1438505.846,
+          "median_us": 1438505.846,
+          "min_us": 1438505.846,
+          "ops_per_sec": 0.6951657532575645,
+          "p95_us": 1438505.846,
+          "warmup": 0
+        },
+        "build_envelope.cold.64": {
+          "iterations": 1,
+          "mean_us": 1449326.743,
+          "median_us": 1449326.743,
+          "min_us": 1449326.743,
+          "ops_per_sec": 0.6899755385249245,
+          "p95_us": 1449326.743,
+          "warmup": 0
+        },
+        "build_envelope.warm.1024": {
+          "iterations": 5,
+          "mean_us": 1464937.1143999998,
+          "median_us": 1463306.017,
+          "min_us": 1399719.306,
+          "ops_per_sec": 0.6826231584756961,
+          "p95_us": 1523305.289,
+          "warmup": 0
+        },
+        "build_envelope.warm.64": {
+          "iterations": 5,
+          "mean_us": 1452075.2794,
+          "median_us": 1460070.069,
+          "min_us": 1389591.5,
+          "ops_per_sec": 0.68866952986983,
+          "p95_us": 1492566.283,
+          "warmup": 0
+        },
+        "calculate_signal_hash": {
+          "iterations": 10000,
+          "mean_us": 1.6839215000000143,
+          "median_us": 1.474,
+          "min_us": 1.462,
+          "ops_per_sec": 593851.9105552079,
+          "p95_us": 1.944,
+          "warmup": 100
+        },
+        "merkle.create_proof.4096": {
+          "iterations": 10000,
+          "mean_us": 0.11449820000000885,
+          "median_us": 0.11,
+          "min_us": 0.099,
+          "ops_per_sec": 8733761.753459204,
+          "p95_us": 0.131,
+          "warmup": 100
+        },
+        "merkle.new.1024": {
+          "iterations": 10,
+          "mean_us": 47034.0769,
+          "median_us": 46695.7955,
+          "min_us": 46016.875,
+          "ops_per_sec": 21.261180529302575,
+          "p95_us": 50366.807,
+          "warmup": 1
+        },
+        "merkle.new.4096": {
+          "iterations": 10,
+          "mean_us": 185239.8298,
+          "median_us": 185278.6255,
+          "min_us": 178893.538,
+          "ops_per_sec": 5.3984070330861424,
+          "p95_us": 194344.002,
+          "warmup": 1
+        },
+        "merkle.new.64": {
+          "iterations": 10,
+          "mean_us": 4348.845800000001,
+          "median_us": 4292.7045,
+          "min_us": 4119.674,
+          "ops_per_sec": 229.9460698284588,
+          "p95_us": 4641.137,
+          "warmup": 1
+        },
+        "merkle.remove.1024": {
+          "iterations": 10,
+          "mean_us": 45451.927299999996,
+          "median_us": 45250.5265,
+          "min_us": 44206.873,
+          "ops_per_sec": 22.001267259793405,
+          "p95_us": 47672.925,
+          "warmup": 1
+        },
+        "merkle.remove.4096": {
+          "iterations": 10,
+          "mean_us": 182306.2009,
+          "median_us": 180725.4755,
+          "min_us": 178664.011,
+          "ops_per_sec": 5.485276941010513,
+          "p95_us": 188183.313,
+          "warmup": 1
+        },
+        "node.build_ticket_book.6": {
+          "iterations": 10000,
+          "mean_us": 4.339900499999963,
+          "median_us": 3.927,
+          "min_us": 3.876,
+          "ops_per_sec": 230420.02921495747,
+          "p95_us": 5.541,
+          "warmup": 100
+        },
+        "node.config_and_new": {
+          "iterations": 100,
+          "mean_us": 2170.23743,
+          "median_us": 2062.652,
+          "min_us": 1924.98,
+          "ops_per_sec": 460.7790770616282,
+          "p95_us": 2695.176,
+          "warmup": 10
+        },
+        "node.decode_bind_verify": {
+          "iterations": 50,
+          "mean_us": 2256.5118,
+          "median_us": 2202.3235,
+          "min_us": 2083.142,
+          "ops_per_sec": 443.16187489026197,
+          "p95_us": 2632.597,
+          "warmup": 5
+        },
+        "node.parse_proof": {
+          "iterations": 50,
+          "mean_us": 174.32012000000003,
+          "median_us": 160.7855,
+          "min_us": 155.445,
+          "ops_per_sec": 5736.572462203444,
+          "p95_us": 242.692,
+          "warmup": 5
+        },
+        "node.session_signal_hash": {
+          "iterations": 10000,
+          "mean_us": 2.609694299999717,
+          "median_us": 2.505,
+          "min_us": 2.484,
+          "ops_per_sec": 383186.6437383522,
+          "p95_us": 2.896,
+          "warmup": 100
+        },
+        "node.sign_receipt": {
+          "iterations": 1000,
+          "mean_us": 62.134647,
+          "median_us": 57.263999999999996,
+          "min_us": 56.628,
+          "ops_per_sec": 16094.080328484042,
+          "p95_us": 84.28,
+          "warmup": 100
+        },
+        "node.snapshot_flush_sim.1000": {
+          "iterations": 20,
+          "mean_us": 2765.4461499999998,
+          "median_us": 2717.377,
+          "min_us": 2456.562,
+          "ops_per_sec": 361.6053055308996,
+          "p95_us": 3192.532,
+          "warmup": 2
+        },
+        "node.snapshot_flush_sim.10000": {
+          "iterations": 20,
+          "mean_us": 10860.573849999999,
+          "median_us": 10675.341499999999,
+          "min_us": 9031.646,
+          "ops_per_sec": 92.07616593850611,
+          "p95_us": 12151.409,
+          "warmup": 2
+        },
+        "node.ticket_check_digest": {
+          "iterations": 10000,
+          "mean_us": 1.315470400000228,
+          "median_us": 1.252,
+          "min_us": 1.231,
+          "ops_per_sec": 760184.341661984,
+          "p95_us": 1.593,
+          "warmup": 100
+        },
+        "node.verify_receipt": {
+          "iterations": 1000,
+          "mean_us": 3279.4144610000008,
+          "median_us": 3257.0190000000002,
+          "min_us": 3179.576,
+          "ops_per_sec": 304.93248471407526,
+          "p95_us": 3447.698,
+          "warmup": 100
+        },
+        "poseidon1": {
+          "iterations": 10000,
+          "mean_us": 28.773618700000185,
+          "median_us": 26.449,
+          "min_us": 26.301,
+          "ops_per_sec": 34754.0575422998,
+          "p95_us": 36.86,
+          "warmup": 100
+        },
+        "poseidon2": {
+          "iterations": 10000,
+          "mean_us": 44.26158409999986,
+          "median_us": 39.996,
+          "min_us": 39.465,
+          "ops_per_sec": 22592.955501563334,
+          "p95_us": 58.591,
+          "warmup": 100
+        },
+        "replay.reconstruct.1000": {
+          "iterations": 10,
+          "mean_us": 51221.86380000001,
+          "median_us": 50898.1415,
+          "min_us": 49731.649,
+          "ops_per_sec": 19.522913182241524,
+          "p95_us": 53584.716,
+          "warmup": 1
+        },
+        "replay.reconstruct.10000": {
+          "iterations": 10,
+          "mean_us": 514814.7152000001,
+          "median_us": 513098.2125,
+          "min_us": 500014.076,
+          "ops_per_sec": 1.9424464190218622,
+          "p95_us": 543005.474,
+          "warmup": 1
+        },
+        "request_signal": {
+          "iterations": 10000,
+          "mean_us": 0.1294165000000112,
+          "median_us": 0.12,
+          "min_us": 0.109,
+          "ops_per_sec": 7726989.989683799,
+          "p95_us": 0.15,
+          "warmup": 100
+        },
+        "service.atomic_write.4096_bytes": {
+          "iterations": 50,
+          "mean_us": 160.73644000000002,
+          "median_us": 157.059,
+          "min_us": 63.291,
+          "ops_per_sec": 6221.364614022806,
+          "p95_us": 347.17,
+          "warmup": 5
+        },
+        "service.counter": {
+          "iterations": 10000,
+          "mean_us": 0.49509309999998075,
+          "median_us": 0.441,
+          "min_us": 0.41,
+          "ops_per_sec": 2019822.1304236292,
+          "p95_us": 0.671,
+          "warmup": 100
+        },
+        "service.observe": {
+          "iterations": 10000,
+          "mean_us": 0.1690898999999972,
+          "median_us": 0.141,
+          "min_us": 0.13,
+          "ops_per_sec": 5914013.787931843,
+          "p95_us": 0.221,
+          "warmup": 100
+        },
+        "service.render": {
+          "iterations": 1000,
+          "mean_us": 30.662597999999992,
+          "median_us": 25.735,
+          "min_us": 24.487,
+          "ops_per_sec": 32613.02254949174,
+          "p95_us": 47.74,
+          "warmup": 100
+        },
+        "spend_digest": {
+          "iterations": 10000,
+          "mean_us": 0.7242103999999809,
+          "median_us": 0.681,
+          "min_us": 0.651,
+          "ops_per_sec": 1380814.1943280934,
+          "p95_us": 0.871,
+          "warmup": 100
+        },
+        "ticket_book_digest.6": {
+          "iterations": 10000,
+          "mean_us": 2.46033059999998,
+          "median_us": 2.214,
+          "min_us": 2.103,
+          "ops_per_sec": 406449.44220098236,
+          "p95_us": 3.027,
+          "warmup": 100
+        },
+        "verify": {
+          "iterations": 50,
+          "mean_us": 1987.3195799999992,
+          "median_us": 1970.1819999999998,
+          "min_us": 1846.381,
+          "ops_per_sec": 503.1903323772417,
+          "p95_us": 2154.669,
+          "warmup": 3
+        },
+        "verifying_key.parse": {
+          "iterations": 50,
+          "mean_us": 1842.6882,
+          "median_us": 1804.4119999999998,
+          "min_us": 1717.106,
+          "ops_per_sec": 542.68540928411,
+          "p95_us": 2120.101,
+          "warmup": 3
+        }
+      },
+      "order": "BPA",
+      "round": 1,
+      "timestamp_utc": "2026-12-16T00:36:24+00:00",
+      "uptime": [
+        "00:36:24 up 301 days, 19:04, 14 users,  load average: 5.24, 6.80, 7.26",
+        "00:36:54 up 301 days, 19:04, 14 users,  load average: 5.72, 6.77, 7.24"
+      ]
+    },
+    {
+      "metrics": {
+        "build_envelope.cold.1024": {
+          "iterations": 1,
+          "mean_us": 1471536.318,
+          "median_us": 1471536.318,
+          "min_us": 1471536.318,
+          "ops_per_sec": 0.679561889005311,
+          "p95_us": 1471536.318,
+          "warmup": 0
+        },
+        "build_envelope.cold.64": {
+          "iterations": 1,
+          "mean_us": 1475824.422,
+          "median_us": 1475824.422,
+          "min_us": 1475824.422,
+          "ops_per_sec": 0.6775873776670704,
+          "p95_us": 1475824.422,
+          "warmup": 0
+        },
+        "build_envelope.warm.1024": {
+          "iterations": 5,
+          "mean_us": 1469712.0988,
+          "median_us": 1477091.461,
+          "min_us": 1392631.96,
+          "ops_per_sec": 0.6804053670215319,
+          "p95_us": 1589709.233,
+          "warmup": 0
+        },
+        "build_envelope.warm.64": {
+          "iterations": 5,
+          "mean_us": 1456958.5114,
+          "median_us": 1408072.895,
+          "min_us": 1371639.819,
+          "ops_per_sec": 0.6863613426020582,
+          "p95_us": 1599279.218,
+          "warmup": 0
+        },
+        "calculate_signal_hash": {
+          "iterations": 10000,
+          "mean_us": 1.769369299999993,
+          "median_us": 1.733,
+          "min_us": 1.452,
+          "ops_per_sec": 565173.1382476252,
+          "p95_us": 2.064,
+          "warmup": 100
+        },
+        "merkle.create_proof.4096": {
+          "iterations": 10000,
+          "mean_us": 0.11238380000000525,
+          "median_us": 0.11,
+          "min_us": 0.099,
+          "ops_per_sec": 8898079.61645676,
+          "p95_us": 0.13,
+          "warmup": 100
+        },
+        "merkle.new.1024": {
+          "iterations": 10,
+          "mean_us": 46017.9282,
+          "median_us": 45835.0145,
+          "min_us": 44469.106,
+          "ops_per_sec": 21.730661051359544,
+          "p95_us": 48270.055,
+          "warmup": 1
+        },
+        "merkle.new.4096": {
+          "iterations": 10,
+          "mean_us": 184406.00999999998,
+          "median_us": 184114.49800000002,
+          "min_us": 176896.773,
+          "ops_per_sec": 5.422816750929106,
+          "p95_us": 191808.74,
+          "warmup": 1
+        },
+        "merkle.new.64": {
+          "iterations": 10,
+          "mean_us": 4730.4177,
+          "median_us": 4598.856,
+          "min_us": 4088.735,
+          "ops_per_sec": 211.39782222614295,
+          "p95_us": 5839.495,
+          "warmup": 1
+        },
+        "merkle.remove.1024": {
+          "iterations": 10,
+          "mean_us": 45226.10680000001,
+          "median_us": 45257.24,
+          "min_us": 43661.891,
+          "ops_per_sec": 22.111122773008617,
+          "p95_us": 46730.017,
+          "warmup": 1
+        },
+        "merkle.remove.4096": {
+          "iterations": 10,
+          "mean_us": 187104.273,
+          "median_us": 184375.28499999997,
+          "min_us": 179402.939,
+          "ops_per_sec": 5.344613375024311,
+          "p95_us": 199328.45,
+          "warmup": 1
+        },
+        "node.build_ticket_book.6": {
+          "iterations": 10000,
+          "mean_us": 4.469269799999885,
+          "median_us": 3.948,
+          "min_us": 3.897,
+          "ops_per_sec": 223750.19740361744,
+          "p95_us": 5.54,
+          "warmup": 100
+        },
+        "node.config_and_new": {
+          "iterations": 100,
+          "mean_us": 2262.37135,
+          "median_us": 2171.309,
+          "min_us": 1952.904,
+          "ops_per_sec": 442.0140840273636,
+          "p95_us": 2803.662,
+          "warmup": 10
+        },
+        "node.decode_bind_verify": {
+          "iterations": 50,
+          "mean_us": 2244.0818399999994,
+          "median_us": 2231.9305,
+          "min_us": 2092.92,
+          "ops_per_sec": 445.6165466763905,
+          "p95_us": 2423.508,
+          "warmup": 5
+        },
+        "node.parse_proof": {
+          "iterations": 50,
+          "mean_us": 169.18203999999997,
+          "median_us": 165.926,
+          "min_us": 157.099,
+          "ops_per_sec": 5910.7928950377955,
+          "p95_us": 196.996,
+          "warmup": 5
+        },
+        "node.session_signal_hash": {
+          "iterations": 10000,
+          "mean_us": 2.761953399999897,
+          "median_us": 2.525,
+          "min_us": 2.494,
+          "ops_per_sec": 362062.5894702052,
+          "p95_us": 3.437,
+          "warmup": 100
+        },
+        "node.sign_receipt": {
+          "iterations": 1000,
+          "mean_us": 60.62575099999997,
+          "median_us": 57.179,
+          "min_us": 56.598,
+          "ops_per_sec": 16494.641031333376,
+          "p95_us": 75.634,
+          "warmup": 100
+        },
+        "node.snapshot_flush_sim.1000": {
+          "iterations": 20,
+          "mean_us": 2586.2205999999996,
+          "median_us": 2569.501,
+          "min_us": 2247.214,
+          "ops_per_sec": 386.6646178597449,
+          "p95_us": 2946.072,
+          "warmup": 2
+        },
+        "node.snapshot_flush_sim.10000": {
+          "iterations": 20,
+          "mean_us": 11965.470249999998,
+          "median_us": 12093.568,
+          "min_us": 10748.099,
+          "ops_per_sec": 83.57381524558136,
+          "p95_us": 12578.86,
+          "warmup": 2
+        },
+        "node.ticket_check_digest": {
+          "iterations": 10000,
+          "mean_us": 1.3912262000000835,
+          "median_us": 1.253,
+          "min_us": 1.231,
+          "ops_per_sec": 718790.3735567516,
+          "p95_us": 1.733,
+          "warmup": 100
+        },
+        "node.verify_receipt": {
+          "iterations": 1000,
+          "mean_us": 3308.0181750000006,
+          "median_us": 3270.365,
+          "min_us": 3166.872,
+          "ops_per_sec": 302.2957998107129,
+          "p95_us": 3543.037,
+          "warmup": 100
+        },
+        "poseidon1": {
+          "iterations": 10000,
+          "mean_us": 30.121648300000082,
+          "median_us": 26.46,
+          "min_us": 26.231,
+          "ops_per_sec": 33198.714427589846,
+          "p95_us": 42.261,
+          "warmup": 100
+        },
+        "poseidon2": {
+          "iterations": 10000,
+          "mean_us": 42.54312810000067,
+          "median_us": 39.035,
+          "min_us": 38.833,
+          "ops_per_sec": 23505.558821378352,
+          "p95_us": 56.777,
+          "warmup": 100
+        },
+        "replay.reconstruct.1000": {
+          "iterations": 10,
+          "mean_us": 50355.1898,
+          "median_us": 50216.075,
+          "min_us": 49466.15,
+          "ops_per_sec": 19.858926239217553,
+          "p95_us": 51917.722,
+          "warmup": 1
+        },
+        "replay.reconstruct.10000": {
+          "iterations": 10,
+          "mean_us": 517182.1792,
+          "median_us": 512627.54500000004,
+          "min_us": 493995.043,
+          "ops_per_sec": 1.9335546355190423,
+          "p95_us": 558436.718,
+          "warmup": 1
+        },
+        "request_signal": {
+          "iterations": 10000,
+          "mean_us": 0.1489653000000025,
+          "median_us": 0.13,
+          "min_us": 0.109,
+          "ops_per_sec": 6712972.752714782,
+          "p95_us": 0.181,
+          "warmup": 100
+        },
+        "service.atomic_write.4096_bytes": {
+          "iterations": 50,
+          "mean_us": 131.53260000000003,
+          "median_us": 123.82050000000001,
+          "min_us": 62.128,
+          "ops_per_sec": 7602.677967287195,
+          "p95_us": 224.377,
+          "warmup": 5
+        },
+        "service.counter": {
+          "iterations": 10000,
+          "mean_us": 0.47058519999994625,
+          "median_us": 0.452,
+          "min_us": 0.42,
+          "ops_per_sec": 2125013.7063386487,
+          "p95_us": 0.473,
+          "warmup": 100
+        },
+        "service.observe": {
+          "iterations": 10000,
+          "mean_us": 0.15396880000000418,
+          "median_us": 0.141,
+          "min_us": 0.13,
+          "ops_per_sec": 6494822.327640229,
+          "p95_us": 0.2,
+          "warmup": 100
+        },
+        "service.render": {
+          "iterations": 1000,
+          "mean_us": 29.081374999999973,
+          "median_us": 24.7175,
+          "min_us": 24.156,
+          "ops_per_sec": 34386.2695625637,
+          "p95_us": 40.026,
+          "warmup": 100
+        },
+        "spend_digest": {
+          "iterations": 10000,
+          "mean_us": 0.7595433999999698,
+          "median_us": 0.691,
+          "min_us": 0.651,
+          "ops_per_sec": 1316580.4613667103,
+          "p95_us": 0.972,
+          "warmup": 100
+        },
+        "ticket_book_digest.6": {
+          "iterations": 10000,
+          "mean_us": 2.5399436000000053,
+          "median_us": 2.214,
+          "min_us": 2.114,
+          "ops_per_sec": 393709.5296131764,
+          "p95_us": 3.216,
+          "warmup": 100
+        },
+        "verify": {
+          "iterations": 50,
+          "mean_us": 2189.0478799999996,
+          "median_us": 2065.182,
+          "min_us": 1828.638,
+          "ops_per_sec": 456.8196105422784,
+          "p95_us": 2813.843,
+          "warmup": 3
+        },
+        "verifying_key.parse": {
+          "iterations": 50,
+          "mean_us": 1806.79068,
+          "median_us": 1719.71,
+          "min_us": 1684.033,
+          "ops_per_sec": 553.4675438994406,
+          "p95_us": 2477.552,
+          "warmup": 3
+        }
+      },
+      "order": "PAB",
+      "round": 2,
+      "timestamp_utc": "2026-12-16T00:37:31+00:00",
+      "uptime": [
+        "00:37:31 up 301 days, 19:05, 14 users,  load average: 5.55, 6.60, 7.16",
+        "00:38:01 up 301 days, 19:05, 14 users,  load average: 5.19, 6.43, 7.09"
+      ]
+    },
+    {
+      "metrics": {
+        "build_envelope.cold.1024": {
+          "iterations": 1,
+          "mean_us": 1570074.802,
+          "median_us": 1570074.802,
+          "min_us": 1570074.802,
+          "ops_per_sec": 0.6369123297349752,
+          "p95_us": 1570074.802,
+          "warmup": 0
+        },
+        "build_envelope.cold.64": {
+          "iterations": 1,
+          "mean_us": 1416361.479,
+          "median_us": 1416361.479,
+          "min_us": 1416361.479,
+          "ops_per_sec": 0.706034451534247,
+          "p95_us": 1416361.479,
+          "warmup": 0
+        },
+        "build_envelope.warm.1024": {
+          "iterations": 5,
+          "mean_us": 1496496.3056,
+          "median_us": 1473866.542,
+          "min_us": 1433031.189,
+          "ops_per_sec": 0.6682275099897848,
+          "p95_us": 1638707.462,
+          "warmup": 0
+        },
+        "build_envelope.warm.64": {
+          "iterations": 5,
+          "mean_us": 1387640.001,
+          "median_us": 1324858.915,
+          "min_us": 1299793.202,
+          "ops_per_sec": 0.72064800616828,
+          "p95_us": 1556026.712,
+          "warmup": 0
+        },
+        "calculate_signal_hash": {
+          "iterations": 10000,
+          "mean_us": 1.7415235000000109,
+          "median_us": 1.693,
+          "min_us": 1.462,
+          "ops_per_sec": 574209.8800274552,
+          "p95_us": 2.014,
+          "warmup": 100
+        },
+        "merkle.create_proof.4096": {
+          "iterations": 10000,
+          "mean_us": 0.154953000000007,
+          "median_us": 0.15,
+          "min_us": 0.12,
+          "ops_per_sec": 6453569.792130225,
+          "p95_us": 0.17,
+          "warmup": 100
+        },
+        "merkle.new.1024": {
+          "iterations": 10,
+          "mean_us": 46695.4393,
+          "median_us": 45888.0555,
+          "min_us": 44047.996,
+          "ops_per_sec": 21.41536764597908,
+          "p95_us": 53560.844,
+          "warmup": 1
+        },
+        "merkle.new.4096": {
+          "iterations": 10,
+          "mean_us": 186098.34449999998,
+          "median_us": 184612.4455,
+          "min_us": 179162.523,
+          "ops_per_sec": 5.373502933015076,
+          "p95_us": 195066.895,
+          "warmup": 1
+        },
+        "merkle.new.64": {
+          "iterations": 10,
+          "mean_us": 4236.6939999999995,
+          "median_us": 4226.307000000001,
+          "min_us": 4103.002,
+          "ops_per_sec": 236.033095616535,
+          "p95_us": 4411.058,
+          "warmup": 1
+        },
+        "merkle.remove.1024": {
+          "iterations": 10,
+          "mean_us": 51153.45449999999,
+          "median_us": 50873.486,
+          "min_us": 44404.194,
+          "ops_per_sec": 19.549021855405684,
+          "p95_us": 61255.405,
+          "warmup": 1
+        },
+        "merkle.remove.4096": {
+          "iterations": 10,
+          "mean_us": 195529.42280000003,
+          "median_us": 193251.803,
+          "min_us": 189151.666,
+          "ops_per_sec": 5.114319807627437,
+          "p95_us": 208362.144,
+          "warmup": 1
+        },
+        "node.build_ticket_book.6": {
+          "iterations": 10000,
+          "mean_us": 5.520383300000028,
+          "median_us": 5.42,
+          "min_us": 3.897,
+          "ops_per_sec": 181146.84174194842,
+          "p95_us": 5.941,
+          "warmup": 100
+        },
+        "node.config_and_new": {
+          "iterations": 100,
+          "mean_us": 2208.444940000001,
+          "median_us": 2142.3935,
+          "min_us": 1958.464,
+          "ops_per_sec": 452.8073043106972,
+          "p95_us": 2623.959,
+          "warmup": 10
+        },
+        "node.decode_bind_verify": {
+          "iterations": 50,
+          "mean_us": 2368.36044,
+          "median_us": 2173.237,
+          "min_us": 2088.652,
+          "ops_per_sec": 422.23302800987506,
+          "p95_us": 2911.486,
+          "warmup": 5
+        },
+        "node.parse_proof": {
+          "iterations": 50,
+          "mean_us": 164.71020000000001,
+          "median_us": 159.2825,
+          "min_us": 158.251,
+          "ops_per_sec": 6071.269417437414,
+          "p95_us": 182.698,
+          "warmup": 5
+        },
+        "node.session_signal_hash": {
+          "iterations": 10000,
+          "mean_us": 3.4465589000000216,
+          "median_us": 3.278,
+          "min_us": 2.725,
+          "ops_per_sec": 290144.46844358114,
+          "p95_us": 3.748,
+          "warmup": 100
+        },
+        "node.sign_receipt": {
+          "iterations": 1000,
+          "mean_us": 84.963182,
+          "median_us": 84.19550000000001,
+          "min_us": 57.499,
+          "ops_per_sec": 11769.804007575893,
+          "p95_us": 104.87,
+          "warmup": 100
+        },
+        "node.snapshot_flush_sim.1000": {
+          "iterations": 20,
+          "mean_us": 2573.4905499999995,
+          "median_us": 2620.5685000000003,
+          "min_us": 2129.067,
+          "ops_per_sec": 388.5772963106471,
+          "p95_us": 2803.249,
+          "warmup": 2
+        },
+        "node.snapshot_flush_sim.10000": {
+          "iterations": 20,
+          "mean_us": 11142.87885,
+          "median_us": 10544.390500000001,
+          "min_us": 8782.139,
+          "ops_per_sec": 89.74341491651415,
+          "p95_us": 15132.684,
+          "warmup": 2
+        },
+        "node.ticket_check_digest": {
+          "iterations": 10000,
+          "mean_us": 1.7231518999999735,
+          "median_us": 1.674,
+          "min_us": 1.212,
+          "ops_per_sec": 580331.8906476065,
+          "p95_us": 1.894,
+          "warmup": 100
+        },
+        "node.verify_receipt": {
+          "iterations": 1000,
+          "mean_us": 3346.338893999992,
+          "median_us": 3310.8655,
+          "min_us": 3179.986,
+          "ops_per_sec": 298.8340486951297,
+          "p95_us": 3578.184,
+          "warmup": 100
+        },
+        "poseidon1": {
+          "iterations": 10000,
+          "mean_us": 30.02748789999979,
+          "median_us": 26.5,
+          "min_us": 26.34,
+          "ops_per_sec": 33302.81918122118,
+          "p95_us": 45.386,
+          "warmup": 100
+        },
+        "poseidon2": {
+          "iterations": 10000,
+          "mean_us": 44.779142799999555,
+          "median_us": 39.916,
+          "min_us": 39.375,
+          "ops_per_sec": 22331.825431906436,
+          "p95_us": 60.565,
+          "warmup": 100
+        },
+        "replay.reconstruct.1000": {
+          "iterations": 10,
+          "mean_us": 51257.4133,
+          "median_us": 51119.1905,
+          "min_us": 49375.747,
+          "ops_per_sec": 19.50937309589128,
+          "p95_us": 53350.634,
+          "warmup": 1
+        },
+        "replay.reconstruct.10000": {
+          "iterations": 10,
+          "mean_us": 517983.3324,
+          "median_us": 517199.1925,
+          "min_us": 499861.261,
+          "ops_per_sec": 1.930564049940847,
+          "p95_us": 533160.407,
+          "warmup": 1
+        },
+        "request_signal": {
+          "iterations": 10000,
+          "mean_us": 0.132082700000009,
+          "median_us": 0.121,
+          "min_us": 0.11,
+          "ops_per_sec": 7571014.220635495,
+          "p95_us": 0.16,
+          "warmup": 100
+        },
+        "service.atomic_write.4096_bytes": {
+          "iterations": 50,
+          "mean_us": 125.99380000000001,
+          "median_us": 123.9555,
+          "min_us": 63.501,
+          "ops_per_sec": 7936.898482306272,
+          "p95_us": 186.173,
+          "warmup": 5
+        },
+        "service.counter": {
+          "iterations": 10000,
+          "mean_us": 0.4634743999999996,
+          "median_us": 0.451,
+          "min_us": 0.41,
+          "ops_per_sec": 2157616.4724524175,
+          "p95_us": 0.462,
+          "warmup": 100
+        },
+        "service.observe": {
+          "iterations": 10000,
+          "mean_us": 0.14845290000000191,
+          "median_us": 0.141,
+          "min_us": 0.13,
+          "ops_per_sec": 6736143.248127771,
+          "p95_us": 0.151,
+          "warmup": 100
+        },
+        "service.render": {
+          "iterations": 1000,
+          "mean_us": 27.14651600000001,
+          "median_us": 24.436500000000002,
+          "min_us": 24.106,
+          "ops_per_sec": 36837.13961673755,
+          "p95_us": 42.132,
+          "warmup": 100
+        },
+        "spend_digest": {
+          "iterations": 10000,
+          "mean_us": 1.0581609000000418,
+          "median_us": 1.032,
+          "min_us": 0.662,
+          "ops_per_sec": 945035.8636384698,
+          "p95_us": 1.132,
+          "warmup": 100
+        },
+        "ticket_book_digest.6": {
+          "iterations": 10000,
+          "mean_us": 2.93722569999996,
+          "median_us": 2.896,
+          "min_us": 1.863,
+          "ops_per_sec": 340457.32338512957,
+          "p95_us": 3.106,
+          "warmup": 100
+        },
+        "verify": {
+          "iterations": 50,
+          "mean_us": 2024.9976600000002,
+          "median_us": 1905.533,
+          "min_us": 1827.345,
+          "ops_per_sec": 493.8277311392053,
+          "p95_us": 2628.679,
+          "warmup": 3
+        },
+        "verifying_key.parse": {
+          "iterations": 50,
+          "mean_us": 1785.1475800000003,
+          "median_us": 1747.0325,
+          "min_us": 1704.791,
+          "ops_per_sec": 560.1777753299253,
+          "p95_us": 2069.895,
+          "warmup": 3
+        }
+      },
+      "order": "ABP",
+      "round": 3,
+      "timestamp_utc": "2026-12-16T00:40:48+00:00",
+      "uptime": [
+        "00:40:48 up 301 days, 19:08, 14 users,  load average: 5.58, 6.09, 6.85",
+        "00:41:19 up 301 days, 19:09, 14 users,  load average: 7.07, 6.41, 6.93"
+      ]
+    },
+    {
+      "metrics": {
+        "build_envelope.cold.1024": {
+          "iterations": 1,
+          "mean_us": 1505659.085,
+          "median_us": 1505659.085,
+          "min_us": 1505659.085,
+          "ops_per_sec": 0.6641609710740064,
+          "p95_us": 1505659.085,
+          "warmup": 0
+        },
+        "build_envelope.cold.64": {
+          "iterations": 1,
+          "mean_us": 1426323.618,
+          "median_us": 1426323.618,
+          "min_us": 1426323.618,
+          "ops_per_sec": 0.7011031629709717,
+          "p95_us": 1426323.618,
+          "warmup": 0
+        },
+        "build_envelope.warm.1024": {
+          "iterations": 5,
+          "mean_us": 1447341.4208,
+          "median_us": 1453441.767,
+          "min_us": 1382183.455,
+          "ops_per_sec": 0.6909219798651671,
+          "p95_us": 1523272.44,
+          "warmup": 0
+        },
+        "build_envelope.warm.64": {
+          "iterations": 5,
+          "mean_us": 1430534.7038000005,
+          "median_us": 1430828.877,
+          "min_us": 1369176.032,
+          "ops_per_sec": 0.6990393153997945,
+          "p95_us": 1482950.514,
+          "warmup": 0
+        },
+        "calculate_signal_hash": {
+          "iterations": 10000,
+          "mean_us": 1.5397463999999774,
+          "median_us": 1.473,
+          "min_us": 1.462,
+          "ops_per_sec": 649457.5989916357,
+          "p95_us": 1.753,
+          "warmup": 100
+        },
+        "merkle.create_proof.4096": {
+          "iterations": 10000,
+          "mean_us": 0.11577890000000789,
+          "median_us": 0.11,
+          "min_us": 0.099,
+          "ops_per_sec": 8637152.365413144,
+          "p95_us": 0.131,
+          "warmup": 100
+        },
+        "merkle.new.1024": {
+          "iterations": 10,
+          "mean_us": 47029.63730000001,
+          "median_us": 46616.585,
+          "min_us": 44636.771,
+          "ops_per_sec": 21.26318758575669,
+          "p95_us": 50979.733,
+          "warmup": 1
+        },
+        "merkle.new.4096": {
+          "iterations": 10,
+          "mean_us": 185361.0978,
+          "median_us": 184299.10700000002,
+          "min_us": 178176.278,
+          "ops_per_sec": 5.394875256290158,
+          "p95_us": 193867.035,
+          "warmup": 1
+        },
+        "merkle.new.64": {
+          "iterations": 10,
+          "mean_us": 4073.9752,
+          "median_us": 4056.759,
+          "min_us": 4013.322,
+          "ops_per_sec": 245.46050255779662,
+          "p95_us": 4195.597,
+          "warmup": 1
+        },
+        "merkle.remove.1024": {
+          "iterations": 10,
+          "mean_us": 44999.586599999995,
+          "median_us": 44794.837499999994,
+          "min_us": 44195.032,
+          "ops_per_sec": 22.22242637224583,
+          "p95_us": 47036.516,
+          "warmup": 1
+        },
+        "merkle.remove.4096": {
+          "iterations": 10,
+          "mean_us": 184389.22890000002,
+          "median_us": 183729.4985,
+          "min_us": 174171.665,
+          "ops_per_sec": 5.4233102766666,
+          "p95_us": 200850.151,
+          "warmup": 1
+        },
+        "node.build_ticket_book.6": {
+          "iterations": 10000,
+          "mean_us": 4.2634665999998935,
+          "median_us": 3.947,
+          "min_us": 3.897,
+          "ops_per_sec": 234550.91685250332,
+          "p95_us": 5.4,
+          "warmup": 100
+        },
+        "node.config_and_new": {
+          "iterations": 100,
+          "mean_us": 2033.0155,
+          "median_us": 1984.548,
+          "min_us": 1933.507,
+          "ops_per_sec": 491.88016520287226,
+          "p95_us": 2244.498,
+          "warmup": 10
+        },
+        "node.decode_bind_verify": {
+          "iterations": 50,
+          "mean_us": 2232.429400000001,
+          "median_us": 2200.459,
+          "min_us": 2083.202,
+          "ops_per_sec": 447.94249708411814,
+          "p95_us": 2501.346,
+          "warmup": 5
+        },
+        "node.parse_proof": {
+          "iterations": 50,
+          "mean_us": 183.42802,
+          "median_us": 184.9375,
+          "min_us": 156.908,
+          "ops_per_sec": 5451.729784795148,
+          "p95_us": 228.776,
+          "warmup": 5
+        },
+        "node.session_signal_hash": {
+          "iterations": 10000,
+          "mean_us": 2.707251899999863,
+          "median_us": 2.525,
+          "min_us": 2.504,
+          "ops_per_sec": 369378.2614022916,
+          "p95_us": 3.166,
+          "warmup": 100
+        },
+        "node.sign_receipt": {
+          "iterations": 1000,
+          "mean_us": 70.82751799999993,
+          "median_us": 63.305,
+          "min_us": 57.51,
+          "ops_per_sec": 14118.806196201893,
+          "p95_us": 97.947,
+          "warmup": 100
+        },
+        "node.snapshot_flush_sim.1000": {
+          "iterations": 20,
+          "mean_us": 2550.8940000000002,
+          "median_us": 2547.9695,
+          "min_us": 2139.378,
+          "ops_per_sec": 392.01942534656473,
+          "p95_us": 2992.259,
+          "warmup": 2
+        },
+        "node.snapshot_flush_sim.10000": {
+          "iterations": 20,
+          "mean_us": 15748.249949999998,
+          "median_us": 13376.002499999999,
+          "min_us": 10236.453,
+          "ops_per_sec": 63.49911915133149,
+          "p95_us": 26192.952,
+          "warmup": 2
+        },
+        "node.ticket_check_digest": {
+          "iterations": 10000,
+          "mean_us": 1.8639756999999415,
+          "median_us": 1.804,
+          "min_us": 1.444,
+          "ops_per_sec": 536487.6806065827,
+          "p95_us": 1.894,
+          "warmup": 100
+        },
+        "node.verify_receipt": {
+          "iterations": 1000,
+          "mean_us": 3318.633213000001,
+          "median_us": 3286.3644999999997,
+          "min_us": 3173.975,
+          "ops_per_sec": 301.328871199964,
+          "p95_us": 3557.002,
+          "warmup": 100
+        },
+        "poseidon1": {
+          "iterations": 10000,
+          "mean_us": 28.913150199999993,
+          "median_us": 26.47,
+          "min_us": 26.329,
+          "ops_per_sec": 34586.338502817314,
+          "p95_us": 41.049,
+          "warmup": 100
+        },
+        "poseidon2": {
+          "iterations": 10000,
+          "mean_us": 44.39321119999979,
+          "median_us": 39.615,
+          "min_us": 39.354,
+          "ops_per_sec": 22525.966763134376,
+          "p95_us": 62.019,
+          "warmup": 100
+        },
+        "replay.reconstruct.1000": {
+          "iterations": 10,
+          "mean_us": 49887.7602,
+          "median_us": 49976.870500000005,
+          "min_us": 48506.259,
+          "ops_per_sec": 20.044996928926068,
+          "p95_us": 51430.628,
+          "warmup": 1
+        },
+        "replay.reconstruct.10000": {
+          "iterations": 10,
+          "mean_us": 505319.2766,
+          "median_us": 501341.998,
+          "min_us": 487079.448,
+          "ops_per_sec": 1.9789468684599159,
+          "p95_us": 522934.011,
+          "warmup": 1
+        },
+        "request_signal": {
+          "iterations": 10000,
+          "mean_us": 0.12870900000001062,
+          "median_us": 0.12,
+          "min_us": 0.109,
+          "ops_per_sec": 7769464.450814764,
+          "p95_us": 0.16,
+          "warmup": 100
+        },
+        "service.atomic_write.4096_bytes": {
+          "iterations": 50,
+          "mean_us": 122.61236,
+          "median_us": 125.7335,
+          "min_us": 61.988,
+          "ops_per_sec": 8155.78462073481,
+          "p95_us": 192.807,
+          "warmup": 5
+        },
+        "service.counter": {
+          "iterations": 10000,
+          "mean_us": 0.4635126000000018,
+          "median_us": 0.431,
+          "min_us": 0.41,
+          "ops_per_sec": 2157438.6543105757,
+          "p95_us": 0.581,
+          "warmup": 100
+        },
+        "service.observe": {
+          "iterations": 10000,
+          "mean_us": 0.1677144999999962,
+          "median_us": 0.141,
+          "min_us": 0.13,
+          "ops_per_sec": 5962513.67651588,
+          "p95_us": 0.211,
+          "warmup": 100
+        },
+        "service.render": {
+          "iterations": 1000,
+          "mean_us": 26.99437299999999,
+          "median_us": 24.476,
+          "min_us": 24.115,
+          "ops_per_sec": 37044.75743889293,
+          "p95_us": 37.521,
+          "warmup": 100
+        },
+        "spend_digest": {
+          "iterations": 10000,
+          "mean_us": 0.8310501000000033,
+          "median_us": 0.832,
+          "min_us": 0.63,
+          "ops_per_sec": 1203296.889080449,
+          "p95_us": 0.963,
+          "warmup": 100
+        },
+        "ticket_book_digest.6": {
+          "iterations": 10000,
+          "mean_us": 1.9931050999999949,
+          "median_us": 1.884,
+          "min_us": 1.854,
+          "ops_per_sec": 501729.6880129415,
+          "p95_us": 2.425,
+          "warmup": 100
+        },
+        "verify": {
+          "iterations": 50,
+          "mean_us": 1854.25806,
+          "median_us": 1848.8555000000001,
+          "min_us": 1834.098,
+          "ops_per_sec": 539.2992602119255,
+          "p95_us": 1885.055,
+          "warmup": 3
+        },
+        "verifying_key.parse": {
+          "iterations": 50,
+          "mean_us": 1867.1754200000003,
+          "median_us": 1779.9695000000002,
+          "min_us": 1707.567,
+          "ops_per_sec": 535.5683184818274,
+          "p95_us": 2481.459,
+          "warmup": 3
+        }
+      },
+      "order": "BAP",
+      "round": 4,
+      "timestamp_utc": "2026-12-16T00:42:51+00:00",
+      "uptime": [
+        "00:42:51 up 301 days, 19:10, 14 users,  load average: 7.97, 6.86, 7.04",
+        "00:43:21 up 301 days, 19:11, 14 users,  load average: 8.50, 7.11, 7.12"
+      ]
+    },
+    {
+      "metrics": {
+        "build_envelope.cold.1024": {
+          "iterations": 1,
+          "mean_us": 1400951.303,
+          "median_us": 1400951.303,
+          "min_us": 1400951.303,
+          "ops_per_sec": 0.7138006851905544,
+          "p95_us": 1400951.303,
+          "warmup": 0
+        },
+        "build_envelope.cold.64": {
+          "iterations": 1,
+          "mean_us": 1391989.319,
+          "median_us": 1391989.319,
+          "min_us": 1391989.319,
+          "ops_per_sec": 0.7183963169476015,
+          "p95_us": 1391989.319,
+          "warmup": 0
+        },
+        "build_envelope.warm.1024": {
+          "iterations": 5,
+          "mean_us": 1413650.9306,
+          "median_us": 1430337.841,
+          "min_us": 1351273.877,
+          "ops_per_sec": 0.7073882090365597,
+          "p95_us": 1456027.765,
+          "warmup": 0
+        },
+        "build_envelope.warm.64": {
+          "iterations": 5,
+          "mean_us": 1414295.7544000002,
+          "median_us": 1397367.462,
+          "min_us": 1378786.856,
+          "ops_per_sec": 0.7070656875613964,
+          "p95_us": 1478699.513,
+          "warmup": 0
+        },
+        "calculate_signal_hash": {
+          "iterations": 10000,
+          "mean_us": 1.5210187999999238,
+          "median_us": 1.463,
+          "min_us": 1.462,
+          "ops_per_sec": 657454.0696012765,
+          "p95_us": 1.693,
+          "warmup": 100
+        },
+        "merkle.create_proof.4096": {
+          "iterations": 10000,
+          "mean_us": 0.11019270000000456,
+          "median_us": 0.11,
+          "min_us": 0.099,
+          "ops_per_sec": 9075011.321076248,
+          "p95_us": 0.111,
+          "warmup": 100
+        },
+        "merkle.new.1024": {
+          "iterations": 10,
+          "mean_us": 47468.317899999995,
+          "median_us": 46902.015499999994,
+          "min_us": 45582.528,
+          "ops_per_sec": 21.066682879024036,
+          "p95_us": 50719.024,
+          "warmup": 1
+        },
+        "merkle.new.4096": {
+          "iterations": 10,
+          "mean_us": 180109.9406,
+          "median_us": 179942.5655,
+          "min_us": 175555.65,
+          "ops_per_sec": 5.55216439841522,
+          "p95_us": 185448.73,
+          "warmup": 1
+        },
+        "merkle.new.64": {
+          "iterations": 10,
+          "mean_us": 4169.9025,
+          "median_us": 4129.2564999999995,
+          "min_us": 4063.656,
+          "ops_per_sec": 239.81376063349202,
+          "p95_us": 4297.481,
+          "warmup": 1
+        },
+        "merkle.remove.1024": {
+          "iterations": 10,
+          "mean_us": 43927.871499999994,
+          "median_us": 43952.649000000005,
+          "min_us": 43380.12,
+          "ops_per_sec": 22.7645903580828,
+          "p95_us": 44639.004,
+          "warmup": 1
+        },
+        "merkle.remove.4096": {
+          "iterations": 10,
+          "mean_us": 176113.2695,
+          "median_us": 173568.1755,
+          "min_us": 171006.891,
+          "ops_per_sec": 5.67816384784112,
+          "p95_us": 183451.312,
+          "warmup": 1
+        },
+        "node.build_ticket_book.6": {
+          "iterations": 10000,
+          "mean_us": 4.179530899999765,
+          "median_us": 3.947,
+          "min_us": 3.876,
+          "ops_per_sec": 239261.30083164506,
+          "p95_us": 5.19,
+          "warmup": 100
+        },
+        "node.config_and_new": {
+          "iterations": 100,
+          "mean_us": 2200.940509999999,
+          "median_us": 2040.2995,
+          "min_us": 1944.928,
+          "ops_per_sec": 454.35121733481134,
+          "p95_us": 2810.523,
+          "warmup": 10
+        },
+        "node.decode_bind_verify": {
+          "iterations": 50,
+          "mean_us": 2188.03664,
+          "median_us": 2155.3334999999997,
+          "min_us": 2089.373,
+          "ops_per_sec": 457.03073783992943,
+          "p95_us": 2485.256,
+          "warmup": 5
+        },
+        "node.parse_proof": {
+          "iterations": 50,
+          "mean_us": 164.73378,
+          "median_us": 159.513,
+          "min_us": 157.619,
+          "ops_per_sec": 6070.400375684939,
+          "p95_us": 177.347,
+          "warmup": 5
+        },
+        "node.session_signal_hash": {
+          "iterations": 10000,
+          "mean_us": 2.773378699999845,
+          "median_us": 2.515,
+          "min_us": 2.485,
+          "ops_per_sec": 360571.0247937131,
+          "p95_us": 3.386,
+          "warmup": 100
+        },
+        "node.sign_receipt": {
+          "iterations": 1000,
+          "mean_us": 65.60768899999997,
+          "median_us": 57.6045,
+          "min_us": 56.568,
+          "ops_per_sec": 15242.115905042785,
+          "p95_us": 89.53,
+          "warmup": 100
+        },
+        "node.snapshot_flush_sim.1000": {
+          "iterations": 20,
+          "mean_us": 2750.0216,
+          "median_us": 2477.6059999999998,
+          "min_us": 2340.389,
+          "ops_per_sec": 363.63350746045046,
+          "p95_us": 4014.913,
+          "warmup": 2
+        },
+        "node.snapshot_flush_sim.10000": {
+          "iterations": 20,
+          "mean_us": 10951.69555,
+          "median_us": 10790.211,
+          "min_us": 9738.917,
+          "ops_per_sec": 91.31006202961878,
+          "p95_us": 11824.352,
+          "warmup": 2
+        },
+        "node.ticket_check_digest": {
+          "iterations": 10000,
+          "mean_us": 1.4887516999999375,
+          "median_us": 1.294,
+          "min_us": 1.272,
+          "ops_per_sec": 671703.6830252096,
+          "p95_us": 1.814,
+          "warmup": 100
+        },
+        "node.verify_receipt": {
+          "iterations": 1000,
+          "mean_us": 3260.8051880000007,
+          "median_us": 3242.0095,
+          "min_us": 3171.199,
+          "ops_per_sec": 306.67272110583986,
+          "p95_us": 3390.567,
+          "warmup": 100
+        },
+        "poseidon1": {
+          "iterations": 10000,
+          "mean_us": 29.84043319999969,
+          "median_us": 26.05,
+          "min_us": 25.849,
+          "ops_per_sec": 33511.57784130327,
+          "p95_us": 43.383,
+          "warmup": 100
+        },
+        "poseidon2": {
+          "iterations": 10000,
+          "mean_us": 45.46023869999937,
+          "median_us": 39.715,
+          "min_us": 39.465,
+          "ops_per_sec": 21997.24481429117,
+          "p95_us": 62.438,
+          "warmup": 100
+        },
+        "replay.reconstruct.1000": {
+          "iterations": 10,
+          "mean_us": 49908.697799999994,
+          "median_us": 50095.0775,
+          "min_us": 48664.978,
+          "ops_per_sec": 20.03658769073314,
+          "p95_us": 50786.572,
+          "warmup": 1
+        },
+        "replay.reconstruct.10000": {
+          "iterations": 10,
+          "mean_us": 515220.37020000006,
+          "median_us": 511776.4545,
+          "min_us": 499257.523,
+          "ops_per_sec": 1.9409170480037823,
+          "p95_us": 544253.523,
+          "warmup": 1
+        },
+        "request_signal": {
+          "iterations": 10000,
+          "mean_us": 0.1289333000000099,
+          "median_us": 0.12,
+          "min_us": 0.109,
+          "ops_per_sec": 7755948.230596154,
+          "p95_us": 0.151,
+          "warmup": 100
+        },
+        "service.atomic_write.4096_bytes": {
+          "iterations": 50,
+          "mean_us": 133.23458000000002,
+          "median_us": 129.0855,
+          "min_us": 63.189,
+          "ops_per_sec": 7505.558992267622,
+          "p95_us": 361.046,
+          "warmup": 5
+        },
+        "service.counter": {
+          "iterations": 10000,
+          "mean_us": 0.4721387999999816,
+          "median_us": 0.451,
+          "min_us": 0.43,
+          "ops_per_sec": 2118021.2259616004,
+          "p95_us": 0.472,
+          "warmup": 100
+        },
+        "service.observe": {
+          "iterations": 10000,
+          "mean_us": 0.16737349999999732,
+          "median_us": 0.141,
+          "min_us": 0.13,
+          "ops_per_sec": 5974661.460745077,
+          "p95_us": 0.211,
+          "warmup": 100
+        },
+        "service.render": {
+          "iterations": 1000,
+          "mean_us": 26.201418000000015,
+          "median_us": 24.666,
+          "min_us": 24.326,
+          "ops_per_sec": 38165.87331265809,
+          "p95_us": 36.86,
+          "warmup": 100
+        },
+        "spend_digest": {
+          "iterations": 10000,
+          "mean_us": 0.7248894999999856,
+          "median_us": 0.691,
+          "min_us": 0.651,
+          "ops_per_sec": 1379520.60279535,
+          "p95_us": 0.761,
+          "warmup": 100
+        },
+        "ticket_book_digest.6": {
+          "iterations": 10000,
+          "mean_us": 2.382663199999923,
+          "median_us": 2.194,
+          "min_us": 2.094,
+          "ops_per_sec": 419698.428212612,
+          "p95_us": 2.876,
+          "warmup": 100
+        },
+        "verify": {
+          "iterations": 50,
+          "mean_us": 1908.3879199999997,
+          "median_us": 1898.089,
+          "min_us": 1834.209,
+          "ops_per_sec": 524.0024784898031,
+          "p95_us": 2028.006,
+          "warmup": 3
+        },
+        "verifying_key.parse": {
+          "iterations": 50,
+          "mean_us": 1914.9247999999995,
+          "median_us": 1797.853,
+          "min_us": 1689.853,
+          "ops_per_sec": 522.2137182619392,
+          "p95_us": 2495.455,
+          "warmup": 3
+        }
+      },
+      "order": "APB",
+      "round": 5,
+      "timestamp_utc": "2026-12-16T00:43:58+00:00",
+      "uptime": [
+        "00:43:58 up 301 days, 19:11, 14 users,  load average: 6.38, 6.76, 7.00",
+        "00:44:27 up 301 days, 19:12, 14 users,  load average: 5.18, 6.43, 6.88"
+      ]
+    },
+    {
+      "metrics": {
+        "build_envelope.cold.1024": {
+          "iterations": 1,
+          "mean_us": 1521276.913,
+          "median_us": 1521276.913,
+          "min_us": 1521276.913,
+          "ops_per_sec": 0.6573425202568627,
+          "p95_us": 1521276.913,
+          "warmup": 0
+        },
+        "build_envelope.cold.64": {
+          "iterations": 1,
+          "mean_us": 1336350.973,
+          "median_us": 1336350.973,
+          "min_us": 1336350.973,
+          "ops_per_sec": 0.7483064106692576,
+          "p95_us": 1336350.973,
+          "warmup": 0
+        },
+        "build_envelope.warm.1024": {
+          "iterations": 5,
+          "mean_us": 1417950.2533999998,
+          "median_us": 1405594.607,
+          "min_us": 1355278.222,
+          "ops_per_sec": 0.7052433592801812,
+          "p95_us": 1481339.998,
+          "warmup": 0
+        },
+        "build_envelope.warm.64": {
+          "iterations": 5,
+          "mean_us": 1387045.09,
+          "median_us": 1356822.054,
+          "min_us": 1297084.501,
+          "ops_per_sec": 0.720957095922527,
+          "p95_us": 1496966.395,
+          "warmup": 0
+        },
+        "calculate_signal_hash": {
+          "iterations": 10000,
+          "mean_us": 1.548851099999999,
+          "median_us": 1.473,
+          "min_us": 1.462,
+          "ops_per_sec": 645639.8552449624,
+          "p95_us": 1.713,
+          "warmup": 100
+        },
+        "merkle.create_proof.4096": {
+          "iterations": 10000,
+          "mean_us": 0.11541240000000974,
+          "median_us": 0.11,
+          "min_us": 0.099,
+          "ops_per_sec": 8664580.235745167,
+          "p95_us": 0.13,
+          "warmup": 100
+        },
+        "merkle.new.1024": {
+          "iterations": 10,
+          "mean_us": 47936.95700000001,
+          "median_us": 46727.8925,
+          "min_us": 43986.16,
+          "ops_per_sec": 20.860731731469727,
+          "p95_us": 54320.237,
+          "warmup": 1
+        },
+        "merkle.new.4096": {
+          "iterations": 10,
+          "mean_us": 180414.4436,
+          "median_us": 180352.374,
+          "min_us": 177679.637,
+          "ops_per_sec": 5.542793470666448,
+          "p95_us": 183996.508,
+          "warmup": 1
+        },
+        "merkle.new.64": {
+          "iterations": 10,
+          "mean_us": 4183.2177,
+          "median_us": 4178.123,
+          "min_us": 4107.871,
+          "ops_per_sec": 239.05043239800787,
+          "p95_us": 4234.351,
+          "warmup": 1
+        },
+        "merkle.remove.1024": {
+          "iterations": 10,
+          "mean_us": 46544.805499999995,
+          "median_us": 46165.734,
+          "min_us": 44733.24,
+          "ops_per_sec": 21.484674589519987,
+          "p95_us": 51155.47,
+          "warmup": 1
+        },
+        "merkle.remove.4096": {
+          "iterations": 10,
+          "mean_us": 189568.2913,
+          "median_us": 187483.6775,
+          "min_us": 183145.7,
+          "ops_per_sec": 5.275143818316413,
+          "p95_us": 203312.423,
+          "warmup": 1
+        },
+        "node.build_ticket_book.6": {
+          "iterations": 10000,
+          "mean_us": 5.118905300000058,
+          "median_us": 5.551,
+          "min_us": 3.906,
+          "ops_per_sec": 195354.268421412,
+          "p95_us": 5.852,
+          "warmup": 100
+        },
+        "node.config_and_new": {
+          "iterations": 100,
+          "mean_us": 2017.3577900000007,
+          "median_us": 1993.896,
+          "min_us": 1928.527,
+          "ops_per_sec": 495.6978900604437,
+          "p95_us": 2147.984,
+          "warmup": 10
+        },
+        "node.decode_bind_verify": {
+          "iterations": 50,
+          "mean_us": 2146.25924,
+          "median_us": 2093.2650000000003,
+          "min_us": 2076.999,
+          "ops_per_sec": 465.9269399348049,
+          "p95_us": 2456.872,
+          "warmup": 5
+        },
+        "node.parse_proof": {
+          "iterations": 50,
+          "mean_us": 255.46964000000003,
+          "median_us": 257.0185,
+          "min_us": 236.01,
+          "ops_per_sec": 3914.35945187068,
+          "p95_us": 271.787,
+          "warmup": 5
+        },
+        "node.session_signal_hash": {
+          "iterations": 10000,
+          "mean_us": 3.4640051000000516,
+          "median_us": 3.476,
+          "min_us": 2.504,
+          "ops_per_sec": 288683.17774704925,
+          "p95_us": 3.797,
+          "warmup": 100
+        },
+        "node.sign_receipt": {
+          "iterations": 1000,
+          "mean_us": 59.35728199999989,
+          "median_us": 57.809,
+          "min_us": 57.559,
+          "ops_per_sec": 16847.13258939319,
+          "p95_us": 69.011,
+          "warmup": 100
+        },
+        "node.snapshot_flush_sim.1000": {
+          "iterations": 20,
+          "mean_us": 3416.8828500000004,
+          "median_us": 2749.7825000000003,
+          "min_us": 2293.691,
+          "ops_per_sec": 292.664409024149,
+          "p95_us": 5020.265,
+          "warmup": 2
+        },
+        "node.snapshot_flush_sim.10000": {
+          "iterations": 20,
+          "mean_us": 10483.95955,
+          "median_us": 10169.239000000001,
+          "min_us": 9135.447,
+          "ops_per_sec": 95.38380945012327,
+          "p95_us": 12019.743,
+          "warmup": 2
+        },
+        "node.ticket_check_digest": {
+          "iterations": 10000,
+          "mean_us": 1.3050313000001061,
+          "median_us": 1.234,
+          "min_us": 1.212,
+          "ops_per_sec": 766265.1462841686,
+          "p95_us": 1.554,
+          "warmup": 100
+        },
+        "node.verify_receipt": {
+          "iterations": 1000,
+          "mean_us": 3278.7863790000006,
+          "median_us": 3250.1639999999998,
+          "min_us": 3172.461,
+          "ops_per_sec": 304.9908973651985,
+          "p95_us": 3487.7,
+          "warmup": 100
+        },
+        "poseidon1": {
+          "iterations": 10000,
+          "mean_us": 28.660883200000075,
+          "median_us": 26.48,
+          "min_us": 26.311,
+          "ops_per_sec": 34890.760100512096,
+          "p95_us": 37.231,
+          "warmup": 100
+        },
+        "poseidon2": {
+          "iterations": 10000,
+          "mean_us": 43.31180740000008,
+          "median_us": 39.847,
+          "min_us": 39.364,
+          "ops_per_sec": 23088.392289073538,
+          "p95_us": 57.439,
+          "warmup": 100
+        },
+        "replay.reconstruct.1000": {
+          "iterations": 10,
+          "mean_us": 51814.106400000004,
+          "median_us": 51268.154500000004,
+          "min_us": 49794.743,
+          "ops_per_sec": 19.299763509961835,
+          "p95_us": 56015.921,
+          "warmup": 1
+        },
+        "replay.reconstruct.10000": {
+          "iterations": 10,
+          "mean_us": 504329.98339999997,
+          "median_us": 497556.696,
+          "min_us": 490425.171,
+          "ops_per_sec": 1.9828287686930335,
+          "p95_us": 534135.647,
+          "warmup": 1
+        },
+        "request_signal": {
+          "iterations": 10000,
+          "mean_us": 0.12505330000001316,
+          "median_us": 0.12,
+          "min_us": 0.109,
+          "ops_per_sec": 7996590.253914889,
+          "p95_us": 0.131,
+          "warmup": 100
+        },
+        "service.atomic_write.4096_bytes": {
+          "iterations": 50,
+          "mean_us": 117.39592,
+          "median_us": 131.7665,
+          "min_us": 61.627,
+          "ops_per_sec": 8518.183596159048,
+          "p95_us": 188.028,
+          "warmup": 5
+        },
+        "service.counter": {
+          "iterations": 10000,
+          "mean_us": 0.47191719999997733,
+          "median_us": 0.441,
+          "min_us": 0.41,
+          "ops_per_sec": 2119015.7934486135,
+          "p95_us": 0.631,
+          "warmup": 100
+        },
+        "service.observe": {
+          "iterations": 10000,
+          "mean_us": 0.14761430000000578,
+          "median_us": 0.14,
+          "min_us": 0.13,
+          "ops_per_sec": 6774411.422199345,
+          "p95_us": 0.18,
+          "warmup": 100
+        },
+        "service.render": {
+          "iterations": 1000,
+          "mean_us": 27.217328000000037,
+          "median_us": 24.676,
+          "min_us": 24.236,
+          "ops_per_sec": 36741.29951331,
+          "p95_us": 41.138,
+          "warmup": 100
+        },
+        "spend_digest": {
+          "iterations": 10000,
+          "mean_us": 0.720783399999972,
+          "median_us": 0.681,
+          "min_us": 0.651,
+          "ops_per_sec": 1387379.343087034,
+          "p95_us": 0.731,
+          "warmup": 100
+        },
+        "ticket_book_digest.6": {
+          "iterations": 10000,
+          "mean_us": 2.5622988000000344,
+          "median_us": 2.245,
+          "min_us": 2.104,
+          "ops_per_sec": 390274.54565407697,
+          "p95_us": 3.486,
+          "warmup": 100
+        },
+        "verify": {
+          "iterations": 50,
+          "mean_us": 1931.1864600000001,
+          "median_us": 1903.84,
+          "min_us": 1849.637,
+          "ops_per_sec": 517.816389412755,
+          "p95_us": 2098.069,
+          "warmup": 3
+        },
+        "verifying_key.parse": {
+          "iterations": 50,
+          "mean_us": 1831.6491199999996,
+          "median_us": 1810.042,
+          "min_us": 1703.359,
+          "ops_per_sec": 545.9560944729416,
+          "p95_us": 1972.741,
+          "warmup": 3
+        }
+      },
+      "order": "PBA",
+      "round": 6,
+      "timestamp_utc": "2026-12-16T00:45:39+00:00",
+      "uptime": [
+        "00:45:39 up 301 days, 19:13, 14 users,  load average: 6.30, 6.52, 6.88",
+        "00:46:08 up 301 days, 19:14, 14 users,  load average: 5.87, 6.39, 6.83"
+      ]
+    }
+  ]
+}

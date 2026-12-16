@@ -18,7 +18,7 @@ use crate::telemetry::{self, Traffic};
 const CHUNK: usize = 16 * 1024;
 
 struct Allowance {
-    used: u64,
+    left: Arc<AtomicU64>,
     active: usize,
     idle_since: Instant,
 }
@@ -35,6 +35,7 @@ pub(crate) struct Budget {
 pub(crate) struct Hold {
     budget: Arc<Budget>,
     key: String,
+    left: Arc<AtomicU64>,
 }
 
 impl Drop for Hold {
@@ -72,46 +73,47 @@ impl Budget {
         if self.max_bytes == 0 {
             return Some(Hold {
                 budget: Arc::clone(self),
+                left: Arc::default(),
                 key,
             });
         }
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         entries.retain(|_, e| e.active > 0 || now.duration_since(e.idle_since) < self.ttl);
-        let entry = entries.entry(key.clone()).or_insert(Allowance {
-            used: 0,
+        let entry = entries.entry(key.clone()).or_insert_with(|| Allowance {
+            left: Arc::new(AtomicU64::new(self.max_bytes)),
             active: 0,
             idle_since: now,
         });
-        entry.active += 1;
-        if entry.used >= self.max_bytes {
-            drop(entries);
-            drop(Hold {
-                budget: Arc::clone(self),
-                key,
-            });
+        if entry.left.load(Ordering::Relaxed) == 0 {
+            if entry.active == 0 {
+                entry.idle_since = now;
+            }
             return None;
         }
+        entry.active += 1;
         Some(Hold {
             budget: Arc::clone(self),
             key,
+            left: entry.left.clone(),
         })
     }
+}
 
-    /// Admit up to `requested` bytes. Returns how many may be forwarded and whether the slot
-    /// is now exhausted.
-    fn take(&self, key: &str, requested: usize) -> (usize, bool) {
-        if self.max_bytes == 0 {
+impl Hold {
+    fn take(&self, requested: usize) -> (usize, bool) {
+        if self.budget.max_bytes == 0 {
             return (requested, false);
         }
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = entries.get_mut(key) else {
-            return (0, true);
-        };
-        let remaining = self.max_bytes.saturating_sub(entry.used);
-        let allowed = usize::try_from(remaining).map_or(requested, |r| r.min(requested));
-        entry.used += allowed as u64;
-        (allowed, entry.used >= self.max_bytes)
+        // Only this counter participates in the reservation, no data is published.
+        let n = requested as u64;
+        let before = self
+            .left
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                Some(left.saturating_sub(n))
+            })
+            .expect("update always returns Some");
+        (before.min(n) as usize, before <= n)
     }
 }
 
@@ -174,15 +176,24 @@ impl Cap {
 pub(crate) struct Shaping {
     up: Mutex<TokenBucket>,
     down: Mutex<TokenBucket>,
-    last_payload: Mutex<Instant>,
+    // Payload time on the book's clock, so idle time is measured on one timeline.
+    clock: Arc<dyn shadenet_service::clock::Clock>,
+    last_payload: AtomicU64,
 }
 
 impl Shaping {
-    pub(crate) fn new(up_rate: u64, up_burst: u64, down_rate: u64, down_burst: u64) -> Self {
+    pub(crate) fn new(
+        up_rate: u64,
+        up_burst: u64,
+        down_rate: u64,
+        down_burst: u64,
+        clock: Arc<dyn shadenet_service::clock::Clock>,
+    ) -> Self {
         Self {
             up: Mutex::new(TokenBucket::new(up_rate, up_burst)),
             down: Mutex::new(TokenBucket::new(down_rate, down_burst)),
-            last_payload: Mutex::new(Instant::now()),
+            last_payload: AtomicU64::new(clock.monotonic_ms()),
+            clock,
         }
     }
 
@@ -194,12 +205,14 @@ impl Shaping {
         bucket.lock().unwrap_or_else(|e| e.into_inner()).take(bytes)
     }
 
-    fn touch(&self) {
-        *self.last_payload.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    pub(crate) fn touch(&self) {
+        let now = self.clock.monotonic_ms();
+        self.last_payload.fetch_max(now, Ordering::Relaxed);
     }
 
-    pub(crate) fn last_payload(&self) -> Instant {
-        *self.last_payload.lock().unwrap_or_else(|e| e.into_inner())
+    /// The last payload, in milliseconds on the book's monotonic clock.
+    pub(crate) fn last_payload(&self) -> u64 {
+        self.last_payload.load(Ordering::Relaxed)
     }
 }
 
@@ -307,8 +320,7 @@ pub(crate) async fn relay(
     traffic: Arc<Traffic>,
     pre_response: Duration,
 ) -> Close {
-    let budget = Arc::clone(&hold.budget);
-    let key = Arc::new(hold.key.clone());
+    let hold = Arc::new(hold);
     let activity = Arc::new(Activity(AtomicU64::new(0), Instant::now()));
     let (client_read, client_write) = client.into_split();
     let (upstream_read, upstream_write) = upstream.into_split();
@@ -318,8 +330,7 @@ pub(crate) async fn relay(
         client_read,
         upstream_write,
         early,
-        Arc::clone(&budget),
-        Arc::clone(&key),
+        hold.clone(),
         Arc::clone(&activity),
         shaping.clone(),
         cap.clone(),
@@ -331,8 +342,7 @@ pub(crate) async fn relay(
         upstream_read,
         client_write,
         Vec::new(),
-        budget,
-        key,
+        hold.clone(),
         Arc::clone(&activity),
         shaping,
         cap,
@@ -368,7 +378,9 @@ pub(crate) async fn relay(
         () = idle => Close::IdleTimeout,
         () = cancelled => Close::Session,
     };
-    pumps.abort_all();
+    // The caller may immediately re-admit or sweep this slot. Wait for both
+    // pumps to drop their hold clones before reporting the close.
+    pumps.shutdown().await;
     drop(hold);
     close
 }
@@ -379,8 +391,7 @@ async fn pump(
     mut reader: OwnedReadHalf,
     mut writer: OwnedWriteHalf,
     early: Vec<u8>,
-    budget: Arc<Budget>,
-    key: Arc<String>,
+    hold: Arc<Hold>,
     activity: Arc<Activity>,
     shaping: Option<Arc<Shaping>>,
     cap: Option<Arc<Cap>>,
@@ -395,7 +406,7 @@ async fn pump(
     let mut pending = early;
     loop {
         if !pending.is_empty() {
-            let (allowed, exhausted) = budget.take(&key, pending.len());
+            let (allowed, exhausted) = hold.take(pending.len());
             if allowed > 0 {
                 let mut delay = Duration::ZERO;
                 if let Some(shaping) = &shaping {
@@ -449,9 +460,9 @@ mod tests {
         let budget = Arc::new(Budget::new(10, 1));
         let key = Budget::key("e", "n");
         let hold = budget.acquire(key.clone()).unwrap();
-        assert_eq!(budget.take(&key, 6), (6, false));
-        assert_eq!(budget.take(&key, 6), (4, true));
-        assert_eq!(budget.take(&key, 1), (0, true));
+        assert_eq!(hold.take(6), (6, false));
+        assert_eq!(hold.take(6), (4, true));
+        assert_eq!(hold.take(1), (0, true));
         drop(hold);
         assert!(
             budget.acquire(key.clone()).is_none(),
@@ -462,6 +473,45 @@ mod tests {
             budget.acquire(key).is_some(),
             "the slot is forgotten after two epochs"
         );
+    }
+
+    #[test]
+    fn concurrent_holds_share_one_ceiling() {
+        let budget = Arc::new(Budget::new(1_000_003, 60));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let workers: Vec<_> = (1..=8)
+            .map(|size| {
+                let hold = budget.acquire("slot".into()).unwrap();
+                let start = barrier.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    let mut total = 0;
+                    loop {
+                        let (n, done) = hold.take(size);
+                        total += n;
+                        if done {
+                            return total;
+                        }
+                    }
+                })
+            })
+            .collect();
+        assert_eq!(
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .sum::<usize>(),
+            1_000_003
+        );
+        assert!(budget.acquire("slot".into()).is_none());
+    }
+
+    #[test]
+    fn exact_limit_signals_close_without_an_extra_read() {
+        let budget = Arc::new(Budget::new(10, 60));
+        let hold = budget.acquire("slot".into()).unwrap();
+        assert_eq!(hold.take(10), (10, true));
+        assert_eq!(hold.take(1), (0, true));
     }
 
     #[test]
@@ -479,8 +529,8 @@ mod tests {
     fn an_unlimited_budget_never_exhausts() {
         let budget = Arc::new(Budget::new(0, 1));
         let key = Budget::key("e", "n");
-        let _hold = budget.acquire(key.clone()).unwrap();
-        assert_eq!(budget.take(&key, usize::MAX), (usize::MAX, false));
+        let hold = budget.acquire(key.clone()).unwrap();
+        assert_eq!(hold.take(usize::MAX), (usize::MAX, false));
     }
 
     #[test]
@@ -542,6 +592,82 @@ mod tests {
         );
         // The largest value a variable can carry does not overflow the draw.
         let _ = draw_response_jitter(Some(Duration::from_millis(u64::MAX)), None);
+    }
+
+    async fn pair() -> (TcpStream, TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (accepted, connected) = tokio::join!(
+            listener.accept(),
+            TcpStream::connect(listener.local_addr().unwrap())
+        );
+        (accepted.unwrap().0, connected.unwrap())
+    }
+
+    #[tokio::test]
+    async fn idle_delayed_reply_and_reset_release_every_hold_before_return() {
+        let budget = Arc::new(Budget::new(1024, 0));
+        let traffic = Arc::new(Traffic::new(
+            Arc::new(shadenet_service::metrics::Registry::new(
+                "node",
+                "0",
+                "0",
+                crate::metrics::DEFINITIONS,
+            )),
+            None,
+        ));
+        for fault in ["idle", "delayed", "reset"] {
+            let (client, mut agent) = pair().await;
+            let (upstream, mut peer) = pair().await;
+            let hold = budget.acquire(fault.into()).unwrap();
+            assert_eq!(budget.entries.lock().unwrap().len(), 1);
+            let reset = fault == "reset";
+            let idle = if reset {
+                None
+            } else {
+                Some(Duration::from_millis(50))
+            };
+            let task = tokio::spawn(relay(
+                client,
+                upstream,
+                vec![],
+                hold,
+                idle,
+                None,
+                None,
+                None,
+                traffic.clone(),
+                Duration::from_secs(10),
+            ));
+            if reset {
+                agent.write_all(b"a").await.unwrap();
+                let mut byte = [0];
+                tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut byte))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                peer.set_zero_linger().unwrap();
+                drop(peer);
+            } else if fault == "delayed" {
+                peer.write_all(b"b").await.unwrap();
+            }
+            let close = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                close,
+                if reset {
+                    Close::UpstreamError
+                } else {
+                    Close::IdleTimeout
+                }
+            );
+            let entries = budget.entries.lock().unwrap();
+            assert_eq!(entries[fault].active, 0);
+            if fault == "delayed" {
+                assert_eq!(entries[fault].left.load(Ordering::Relaxed), 1023);
+            }
+        }
     }
 
     #[tokio::test]
@@ -732,7 +858,8 @@ mod tests {
     #[tokio::test]
     async fn a_response_jitter_holds_on_a_session_book_tunnel_too() {
         // A book's shaping with room to spare asks for no delay of its own; the wait still applies.
-        let shaping = Arc::new(Shaping::new(1 << 20, 1 << 20, 1 << 20, 1 << 20));
+        let clock = Arc::new(shadenet_service::clock::SystemClock);
+        let shaping = Arc::new(Shaping::new(1 << 20, 1 << 20, 1 << 20, 1 << 20, clock));
         let wait = Duration::from_millis(150);
         let elapsed = first_reply_through_a_tunnel(Duration::ZERO, None, Some(shaping), wait).await;
         assert!(

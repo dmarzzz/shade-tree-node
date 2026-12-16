@@ -11,6 +11,8 @@
 use data_encoding::BASE64URL_NOPAD;
 use sha2::{Digest, Sha256};
 
+use crate::{decode_hex_array, hex_lower};
+
 pub const SESSION_VERSION: u64 = 1;
 pub const SESSION_SIGNAL_PREFIX: &str = "shade-tree:session:v1\n";
 pub const TICKET_DOMAIN: &str = "Shade Tree session ticket v1\n";
@@ -83,16 +85,25 @@ pub fn is_class_id(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
-pub fn is_hex64(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+/// One lowercase hex digit (`[0-9a-f]`); uppercase is deliberately NOT accepted.
+#[inline]
+fn is_lower_hex_digit(c: u8) -> bool {
+    c.is_ascii_digit() || (b'a'..=b'f').contains(&c)
 }
 
+/// Exactly 64 lowercase hex characters.
+pub fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(is_lower_hex_digit)
+}
+
+/// Exactly 32 lowercase hex characters.
 pub fn is_nonce32(s: &str) -> bool {
-    s.len() == 32
-        && s.bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    s.len() == 32 && s.bytes().all(is_lower_hex_digit)
+}
+
+/// Decode `N` bytes from a string ALREADY checked to be `2 * N` lowercase hex digits.
+fn decode_checked_hex<const N: usize>(s: &str) -> Result<[u8; N], String> {
+    decode_hex_array(s).ok_or_else(|| "invalid hex".to_string())
 }
 
 /// `<56 base32>.onion`, lowercase.
@@ -107,12 +118,14 @@ pub fn is_session_onion(s: &str) -> bool {
 }
 
 pub fn normalize_onion(onion: &str) -> String {
-    let s = onion.trim().to_ascii_lowercase();
-    if s.ends_with(".onion") {
-        s
-    } else {
-        format!("{s}.onion")
+    let trimmed = onion.trim();
+    let mut s = String::with_capacity(trimmed.len() + ".onion".len());
+    s.push_str(trimmed);
+    s.make_ascii_lowercase();
+    if !s.ends_with(".onion") {
+        s.push_str(".onion");
     }
+    s
 }
 
 /// `ticketCommitment_i = SHA256(TICKET_DOMAIN || u16be(i) || secret_i)`, lowercase hex.
@@ -121,7 +134,7 @@ pub fn ticket_commitment(index: u16, secret: &[u8; 32]) -> String {
     h.update(TICKET_DOMAIN.as_bytes());
     h.update(index.to_be_bytes());
     h.update(secret);
-    hex::encode(h.finalize())
+    hex_lower(&h.finalize())
 }
 
 /// `ticketBookDigest = SHA256(TICKET_BOOK_DOMAIN || u16be(N) || c_0 || ... || c_(N-1))` over
@@ -137,9 +150,9 @@ pub fn ticket_book_digest(commitments: &[String]) -> Result<String, String> {
         if !is_hex64(c) {
             return Err("commitments are 64 lowercase hex characters".into());
         }
-        h.update(hex::decode(c).map_err(|e| e.to_string())?);
+        h.update(decode_checked_hex::<32>(c)?);
     }
-    Ok(hex::encode(h.finalize()))
+    Ok(hex_lower(&h.finalize()))
 }
 
 /// `spendDigest = SHA256(TICKET_SPEND_DOMAIN || digest || u16be(i) || u16be(len(target))
@@ -162,12 +175,12 @@ pub fn spend_digest(
     }
     let mut h = Sha256::new();
     h.update(TICKET_SPEND_DOMAIN.as_bytes());
-    h.update(hex::decode(ticket_book_digest).map_err(|e| e.to_string())?);
+    h.update(decode_checked_hex::<32>(ticket_book_digest)?);
     h.update(index.to_be_bytes());
     h.update((t.len() as u16).to_be_bytes());
     h.update(t);
-    h.update(hex::decode(request_nonce).map_err(|e| e.to_string())?);
-    Ok(hex::encode(h.finalize()))
+    h.update(decode_checked_hex::<16>(request_nonce)?);
+    Ok(hex_lower(&h.finalize()))
 }
 
 /// The RLN signal of a session initialization:
@@ -191,9 +204,18 @@ pub fn session_signal(
     if !is_hex64(ticket_book_digest) {
         return Err("ticketBookDigest must be 64 hex characters".into());
     }
-    Ok(format!(
-        "{SESSION_SIGNAL_PREFIX}{onion}\n{class_id}\n{nonce}\n{ticket_book_digest}"
-    ))
+    let mut s = String::with_capacity(
+        SESSION_SIGNAL_PREFIX.len() + onion.len() + class_id.len() + nonce.len() + 64 + 3,
+    );
+    s.push_str(SESSION_SIGNAL_PREFIX);
+    s.push_str(&onion);
+    s.push('\n');
+    s.push_str(class_id);
+    s.push('\n');
+    s.push_str(nonce);
+    s.push('\n');
+    s.push_str(ticket_book_digest);
+    Ok(s)
 }
 
 /// A client-side ticket book built from caller-supplied 32-byte secrets.
@@ -209,7 +231,7 @@ pub fn build_ticket_book(secrets: &[[u8; 32]]) -> Result<TicketBook, String> {
         .enumerate()
         .map(|(i, s)| ticket_commitment(i as u16, s))
         .collect();
-    let mut dedup = commitments.clone();
+    let mut dedup: Vec<&str> = commitments.iter().map(String::as_str).collect();
     dedup.sort_unstable();
     dedup.dedup();
     if dedup.len() != commitments.len() {
@@ -232,8 +254,14 @@ pub fn decode_ticket_secret(s: &str) -> Option<[u8; 32]> {
     if s.len() != 43 {
         return None;
     }
-    let bytes = BASE64URL_NOPAD.decode(s.as_bytes()).ok()?;
-    bytes.try_into().ok()
+    // 43 symbols decode to exactly 32 bytes (decode_len == 32), straight into the stack array;
+    // `decode_mut` applies the same canonical-trailing-bits / alphabet checks as `decode`.
+    let mut out = [0u8; TICKET_SECRET_BYTES];
+    if BASE64URL_NOPAD.decode_len(s.len()).ok()? != out.len() {
+        return None;
+    }
+    let n = BASE64URL_NOPAD.decode_mut(s.as_bytes(), &mut out).ok()?;
+    (n == out.len()).then_some(out)
 }
 
 #[cfg(test)]

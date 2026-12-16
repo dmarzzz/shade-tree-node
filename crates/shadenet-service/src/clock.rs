@@ -1,7 +1,104 @@
 //! Wall-clock helpers: unix milliseconds and the ISO 8601 form the JavaScript services write
 //! (`new Date().toISOString()`), without a calendar dependency.
+//!
+//! [`Clock`] is the injectable time source for state machines that must be deterministic under
+//! test: [`SystemClock`] reads the operating system, [`ManualClock`] only moves when told to, and
+//! its wall clock can jump (forwards or backwards) independently of its monotonic clock.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// A source of time. `now_ms` is wall-clock unix milliseconds (it may jump); `monotonic_ms` never
+/// goes backwards and is only meaningful as a difference between two readings of one clock.
+pub trait Clock: Send + Sync {
+    /// Wall-clock unix milliseconds.
+    fn now_ms(&self) -> u64;
+
+    /// Wall-clock unix seconds.
+    fn now_secs(&self) -> u64 {
+        self.now_ms() / 1000
+    }
+
+    /// Milliseconds on a clock that never goes backwards.
+    fn monotonic_ms(&self) -> u64;
+}
+
+/// The operating system's clocks. The monotonic reading counts from the first monotonic read
+/// in the process, so every `SystemClock` shares one origin.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+fn monotonic_origin() -> Instant {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    *ORIGIN.get_or_init(Instant::now)
+}
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> u64 {
+        now_ms()
+    }
+
+    fn monotonic_ms(&self) -> u64 {
+        u64::try_from(monotonic_origin().elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+/// A clock that moves only when told to. The wall clock and the monotonic clock are separate,
+/// so a test can jump the wall clock without moving monotonic time; the monotonic clock never
+/// moves backwards.
+#[derive(Debug, Default)]
+pub struct ManualClock {
+    wall_ms: AtomicU64,
+    monotonic_ms: AtomicU64,
+}
+
+impl ManualClock {
+    /// A clock whose wall clock reads `wall_ms` and whose monotonic clock reads zero.
+    pub fn new(wall_ms: u64) -> Self {
+        Self {
+            wall_ms: AtomicU64::new(wall_ms),
+            monotonic_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// Move both clocks forward.
+    pub fn advance(&self, by: Duration) {
+        self.advance_ms(u64::try_from(by.as_millis()).unwrap_or(u64::MAX));
+    }
+
+    /// Move both clocks forward by `ms` milliseconds (saturating).
+    pub fn advance_ms(&self, ms: u64) {
+        let bump = |v: u64| Some(v.saturating_add(ms));
+        let _ = self
+            .wall_ms
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, bump);
+        let _ = self
+            .monotonic_ms
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, bump);
+    }
+
+    /// Set the wall clock only, forwards or backwards (an NTP step, a bad RTC).
+    pub fn set_wall_ms(&self, wall_ms: u64) {
+        self.wall_ms.store(wall_ms, Ordering::SeqCst);
+    }
+
+    /// Set the monotonic clock only. A value below the current reading is ignored: the
+    /// monotonic clock never goes backwards.
+    pub fn set_monotonic_ms(&self, monotonic_ms: u64) {
+        self.monotonic_ms.fetch_max(monotonic_ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> u64 {
+        self.wall_ms.load(Ordering::SeqCst)
+    }
+
+    fn monotonic_ms(&self) -> u64 {
+        self.monotonic_ms.load(Ordering::SeqCst)
+    }
+}
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -224,5 +321,78 @@ mod tests {
         assert_eq!(parse_iso("2026-02-30T09:15:00.779Z"), None);
         let now = now_ms();
         assert_eq!(parse_iso(&iso(now)), Some(now));
+    }
+
+    #[test]
+    fn manual_clock_moves_only_when_told() {
+        let clock = ManualClock::new(1_000_000);
+        assert_eq!(clock.now_ms(), 1_000_000);
+        assert_eq!(clock.now_secs(), 1_000);
+        assert_eq!(clock.monotonic_ms(), 0);
+        assert_eq!(clock.now_ms(), 1_000_000, "reading does not move it");
+
+        clock.advance(Duration::from_millis(1_500));
+        assert_eq!(clock.now_ms(), 1_001_500);
+        assert_eq!(clock.monotonic_ms(), 1_500);
+        clock.advance_ms(500);
+        assert_eq!(clock.now_ms(), 1_002_000);
+        assert_eq!(clock.monotonic_ms(), 2_000);
+
+        clock.advance_ms(u64::MAX);
+        assert_eq!(clock.now_ms(), u64::MAX, "advance saturates");
+        assert_eq!(clock.monotonic_ms(), u64::MAX);
+        assert_eq!(ManualClock::default().now_ms(), 0);
+    }
+
+    #[test]
+    fn manual_wall_clock_jumps_without_moving_monotonic_time() {
+        let clock = ManualClock::new(10_000);
+        clock.advance_ms(100);
+        clock.set_wall_ms(5_000);
+        assert_eq!(clock.now_ms(), 5_000, "the wall clock steps back");
+        assert_eq!(clock.monotonic_ms(), 100, "monotonic time is untouched");
+        clock.set_wall_ms(90_000);
+        assert_eq!(clock.now_ms(), 90_000);
+        assert_eq!(clock.monotonic_ms(), 100);
+
+        clock.set_monotonic_ms(400);
+        assert_eq!(clock.monotonic_ms(), 400);
+        clock.set_monotonic_ms(50);
+        assert_eq!(
+            clock.monotonic_ms(),
+            400,
+            "monotonic time never goes backwards"
+        );
+        assert_eq!(
+            clock.now_ms(),
+            90_000,
+            "and setting it leaves the wall clock"
+        );
+    }
+
+    #[test]
+    fn manual_clock_is_shareable_as_a_trait_object() {
+        let clock = std::sync::Arc::new(ManualClock::new(7_000));
+        let dynamic: std::sync::Arc<dyn Clock> = clock.clone();
+        clock.advance_ms(3_000);
+        assert_eq!(dynamic.now_ms(), 10_000);
+        assert_eq!(dynamic.now_secs(), 10);
+        assert_eq!(dynamic.monotonic_ms(), 3_000);
+    }
+
+    #[test]
+    fn system_clock_tracks_the_os() {
+        let clock = SystemClock;
+        let before = now_ms();
+        let read = clock.now_ms();
+        let after = now_ms();
+        assert!(before <= read && read <= after);
+        assert!(clock.now_secs() >= before / 1000);
+
+        let a = clock.monotonic_ms();
+        std::thread::sleep(Duration::from_millis(5));
+        let b = SystemClock.monotonic_ms();
+        assert!(b >= a + 5, "monotonic time advances: {a} -> {b}");
+        assert!(b - a < 60_000, "every SystemClock shares one origin");
     }
 }

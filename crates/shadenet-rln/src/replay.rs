@@ -26,10 +26,15 @@ pub const REMOVED: &[&str] = &[
 // counters. A reconstruction that disagrees with them was built from an incomplete log
 // scan (M7 rehearsal 2026-09-30: a public RPC pool answered a 10 000-block eth_getLogs with an
 // EMPTY array from a pruned backend, so the client built a 3-slot tree, presented a root no
-// node knew, and every tunnel was refused `gate:wrong-group-root`). PaidAccessSet has no such
-// views; the check is skipped when the calls do not return a word.
+// node knew, and every tunnel was refused `gate:wrong-group-root`). PaidAccessSet has no
+// `activeCount()`; see `CURRENT_ROOT_SELECTOR`.
 pub const NEXT_INDEX_SELECTOR: &str = "0xfc7e9c6f";
 pub const ACTIVE_COUNT_SELECTOR: &str = "0x4331ed1f";
+// `currentRoot()` of both sets: the depth-20 Poseidon2 root the contract keeps in storage slot 3,
+// updated on every append and zero-in-place removal with the same zero value and hash as the
+// off-chain tree. PaidAccessSet has no `activeCount()`, so a reader checks its replayed root
+// against this word instead (a dropped slash leaves `nextIndex` unchanged but moves the root).
+pub const CURRENT_ROOT_SELECTOR: &str = "0xfdab463d";
 
 /// Every membership event topic a reader filters on.
 pub const ALL_TOPICS: &[&str] = &[
@@ -86,13 +91,107 @@ pub fn is_incomplete(error: &str) -> bool {
 }
 
 pub fn reconstruct(logs: &[Value], rln_identifier: u64) -> Result<DiscoveredMembers, String> {
+    replay(logs, rln_identifier, None)
+}
+
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub struct MembersCheckpoint {
+    pub version: u64,
+    pub chain_id: Option<u64>,
+    pub contract: String,
+    pub rln_identifier: u64,
+    pub from_block: u64,
+    pub last_block: u64,
+    pub block_hash: String,
+    pub members: Vec<String>,
+    pub live_count: usize,
+    pub root: String,
+}
+impl MembersCheckpoint {
+    pub fn next_index(&self) -> u64 {
+        self.members.len() as u64
+    }
+    pub fn active_count(&self) -> u64 {
+        self.live_count as u64
+    }
+    pub fn to_discovered(&self) -> DiscoveredMembers {
+        DiscoveredMembers {
+            document: MembersDocument {
+                version: 2,
+                members: self.members.clone(),
+            },
+            live_count: self.live_count,
+            root: self.root.clone(),
+        }
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        replay(&[], self.rln_identifier, Some(self)).map(|_| ())
+    }
+}
+
+/// Replay a disjoint suffix. The caller verifies chain ancestry before advancing.
+pub fn apply_logs_incremental(
+    base: &MembersCheckpoint,
+    logs: &[Value],
+    new_last_block: u64,
+    new_block_hash: String,
+) -> Result<MembersCheckpoint, String> {
+    if new_last_block <= base.last_block {
+        return Err("checkpoint did not advance".into());
+    }
+    for log in logs {
+        let (height, _) = log_order(log);
+        if height <= BigUint::from(base.last_block) || height > BigUint::from(new_last_block) {
+            return Err(format!("membership log outside delta at block {height}"));
+        }
+    }
+    let set = replay(logs, base.rln_identifier, Some(base))?;
+    Ok(MembersCheckpoint {
+        last_block: new_last_block,
+        block_hash: new_block_hash,
+        members: set.document.members,
+        live_count: set.live_count,
+        root: set.root,
+        ..base.clone()
+    })
+}
+
+fn build_tree(id: &BigUint, members: &[String]) -> Result<MerkleTree, String> {
+    let fields = members
+        .iter()
+        .map(|m| parse_fr(m).map_err(|e| format!("member set from RPC: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    MerkleTree::try_new(id, TREE_DEPTH, &fields)
+}
+
+fn replay(
+    logs: &[Value],
+    rln_identifier: u64,
+    base: Option<&MembersCheckpoint>,
+) -> Result<DiscoveredMembers, String> {
     let id = BigUint::from(rln_identifier);
-    let empty = MerkleTree::new(&id, TREE_DEPTH, &[]);
-    let zero = fr_to_dec(&empty.zero_value());
+    let mut members = base.map(|b| b.members.clone()).unwrap_or_default();
+    let mut tree = build_tree(&id, &members)?;
+    let zero = fr_to_dec(&tree.zero_value());
+    let mut live = HashMap::new();
+    if let Some(b) = base {
+        for (i, m) in members.iter().enumerate() {
+            if *m != fr_to_dec(&tree.leaf(i)) || (*m != zero && live.insert(m.clone(), i).is_some())
+            {
+                return Err("invalid checkpoint leaf".into());
+            }
+        }
+        if b.version != 1
+            || b.last_block < b.from_block
+            || b.live_count != live.len()
+            || b.root != fr_to_dec(&tree.root())
+        {
+            return Err("invalid member checkpoint".into());
+        }
+    }
     let mut ordered = logs.to_vec();
     ordered.sort_by_key(log_order);
-    let mut members: Vec<String> = Vec::new();
-    let mut live: HashMap<String, usize> = HashMap::new();
+
     for log in &ordered {
         let topics = log
             .get("topics")
@@ -118,29 +217,40 @@ pub fn reconstruct(logs: &[Value], rln_identifier: u64) -> Result<DiscoveredMemb
             // the contract's slot for this leaf. A register that lands past the next free slot
             // means the scan skipped earlier registrations; appending it would build a tree no
             // node shares.
-            if let Some(index) = topics.get(2).and_then(Value::as_str).and_then(hex_number) {
+            if let Some(topic) = topics.get(2) {
+                let index = topic
+                    .as_str()
+                    .and_then(hex_number)
+                    .ok_or("invalid registration index")?;
                 let expected = BigUint::from(members.len());
-                if index > expected {
+                if index != expected {
                     return Err(format!(
-                        "incomplete member log: registration of slot {index} arrived with only {expected} slots replayed (the RPC dropped earlier logs)"
+                        "incomplete member log: registration of slot {index} arrived with {expected} slots replayed"
                     ));
                 }
+            }
+            if members.len() >= 1usize << TREE_DEPTH || commitment == zero {
+                return Err("invalid member slot".into());
+            }
+            let field = parse_fr(&commitment).map_err(|e| format!("member set from RPC: {e}"))?;
+            if base.is_some() {
+                tree.insert(field);
             }
             live.insert(commitment.clone(), members.len());
             members.push(commitment);
         } else if REMOVED.contains(&topic0.as_str()) {
             if let Some(index) = live.remove(&commitment) {
+                if base.is_some() {
+                    tree.remove(index);
+                }
                 members[index] = zero.clone();
             }
         }
     }
-    // Commitments come from an RPC we do not trust: a malformed or out-of-field value is an error
-    // for this fetch, never a panic that would take the proxy down.
-    let fields = members
-        .iter()
-        .map(|m| parse_fr(m).map_err(|e| format!("member set from RPC: {e}")))
-        .collect::<Result<Vec<_>, _>>()?;
-    let tree = MerkleTree::new(&id, TREE_DEPTH, &fields);
+    // Bulk construction avoids walking a full path per historical event.
+    if base.is_none() {
+        tree = build_tree(&id, &members)?;
+    }
     Ok(DiscoveredMembers {
         document: MembersDocument {
             version: 2,
