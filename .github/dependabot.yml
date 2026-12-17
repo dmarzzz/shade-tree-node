@@ -25,6 +25,14 @@ updates:
         patterns:
           - "ark-*"
           - "num-bigint"
+      # The arti crates release together and cannot be mixed: with arti-client on one release
+      # and tor-rtcompat on another the lock carries two copies of tor-rtcompat and the runtime
+      # traits do not line up, and a lone fs-mistrust bump adds a second copy (#410). One PR.
+      arti:
+        patterns:
+          - "arti-*"
+          - "tor-*"
+          - "fs-mistrust"
     ignore:
       - dependency-name: "ark-*"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
