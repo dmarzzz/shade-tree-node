@@ -28,3 +28,35 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# Optimize BN254/Groth16/Poseidon for speed (~165 ms per proof vs >1 s at "z"),
+# keeping the rest of the binary size-optimized.
+[profile.release.package.ark-ff]
+opt-level = 3
+
+[profile.release.package.ark-ec]
+opt-level = 3
+
+[profile.release.package.ark-bn254]
+opt-level = 3
+
+[profile.release.package.ark-groth16]
+opt-level = 3
+
+[profile.release.package.ark-poly]
+opt-level = 3
+
+[profile.release.package.ark-relations]
+opt-level = 3
+
+[profile.release.package.ark-serialize]
+opt-level = 3
+
+[profile.release.package.ark-std]
+opt-level = 3
+
+[profile.release.package.light-poseidon]
+opt-level = 3
+
+[profile.release.package.shadenet-rln]
+opt-level = 3
