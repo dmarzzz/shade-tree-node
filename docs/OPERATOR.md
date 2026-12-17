@@ -577,6 +577,20 @@ At `debug`, the rejected tunnel has the bounded reason
 `over-spend-slashed`. Subsequent attempts use `rate-slashed`. The node does not
 log the nullifier or destination.
 
+On a Rust node with `SHADE_TREE_SPENT_STATE_FILE` enabled, `spent-unavailable`
+means a spent commit failed or the pending queue is full. Check `spent set commit failed` in the log, disk
+space, mount and permissions. The node refuses the request without opening a
+new tunnel or session book. Only the spent marker is durable, not books or
+open tunnels. A refusal can still consume the in-memory budget, leave a partial
+or complete write, or trigger over-spend evidence submission. Keep the snapshot
+and `.wal` together. A WAL-backed snapshot without its `.wal` stops startup.
+Downgrading after the WAL marker is written is unsupported.
+The `spent-capacity` refusal metric label indicates a live
+set or admission size limit. Only one writer may hold `<path>.lock`; never
+remove it while running. Startup truncates an incomplete final frame without
+a newline as an interrupted write, but refuses complete frames with bad
+checksums and any interior corruption. The JavaScript gateway uses periodic JSON snapshots only.
+
 If slashing is not configured you instead see a dry-run and **no on-chain tx**:
 
 ```

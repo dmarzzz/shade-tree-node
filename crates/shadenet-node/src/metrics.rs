@@ -63,6 +63,8 @@ const DROP_LABELS: &[&str] = &[
     "rate-slashed",
     "over-spend-slashed",
     "nullifier-conn-limit",
+    crate::spent::REASON_SPENT_UNAVAILABLE,
+    "spent-capacity",
     "payload-limit",
     "upstream-timeout",
     "upstream-refused",
