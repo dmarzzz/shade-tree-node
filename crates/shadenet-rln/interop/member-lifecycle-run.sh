@@ -129,6 +129,7 @@ if [ -z "$RECORD" ]; then
   rm -f "$OUT"
   echo "set: $SET"
 
+  export XDG_CONFIG_HOME="$WORK/xdg/config" XDG_STATE_HOME="$WORK/xdg/state" XDG_CACHE_HOME="$WORK/xdg/cache"
   export SHADENET_SLOT_STATE_DIR="$WORK/slots"
   CLIENT=("$SHADENET")
   COMMON=(--contract "$SET" --rpc-url "$URL")
@@ -344,13 +345,15 @@ if [ -z "$RECORD" ]; then
     grep -q -- "$text" "$WORK/chain.out" || { cat "$WORK/chain.out"; echo "FAIL: chain $chain: output lacks '$text'"; exit 1; }
     if grep -qi "$ANVIL_0_ADDRESS" "$WORK/chain.out"; then cat "$WORK/chain.out"; echo "FAIL: chain $chain: Anvil's account 0 was selected"; exit 1; fi
   }
-  STAKE=("$SHADENET" register-member --identity "$WORK/identity.json" --funding-key "$WORK/funding.key" --wait-timeout 0 "${COMMON[@]}")
+  "${CLIENT[@]}" enroll --limit "$LIMIT" --out "$WORK/identity-11155111.json" > "$WORK/leaf-11155111.txt"
+  "${CLIENT[@]}" enroll --limit "$LIMIT" --out "$WORK/identity-1.json" > "$WORK/leaf-1.txt"
+  STAKE=("$SHADENET" register-member --funding-key "$WORK/funding.key" --wait-timeout 0 "${COMMON[@]}")
   # 11155111 is the bundled record's chain, so --contract needs nothing more.
-  on_chain 11155111 4 "funding wallet pays" "${STAKE[@]}"
+  on_chain 11155111 4 "funding wallet pays" "${STAKE[@]}" --identity "$WORK/identity-11155111.json"
   [ -f "$WORK/funding.key" ] || { echo "FAIL: no funding wallet was created on chain 11155111"; exit 1; }
   # Chain 1 is not the record's: refused at the chain check until it is named.
-  on_chain 1 1 "chainId 1 does not match configured chainId 11155111" "${STAKE[@]}"
-  on_chain 1 4 "funding wallet pays" env SHADENET_CHAIN_ID=1 "${STAKE[@]}"
+  on_chain 1 1 "chainId 1 does not match configured chainId 11155111" "${STAKE[@]}" --identity "$WORK/identity-1.json"
+  on_chain 1 4 "funding wallet pays" env SHADENET_CHAIN_ID=1 "${STAKE[@]}" --identity "$WORK/identity-1.json"
   # member-status with --contract is held to the record's chain the same way.
   on_chain 1 1 "chainId 1 does not match configured chainId 11155111" "$SHADENET" member-status --identity "$WORK/identity.json" --json "${COMMON[@]}"
   on_chain 31337 0 '"status":"absent"' "$SHADENET" member-status --identity "$WORK/identity.json" --json "${COMMON[@]}"

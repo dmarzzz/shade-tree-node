@@ -42,7 +42,9 @@ usage: shadenet register-member --identity identity.json
 
 Without --key-file or SHADENET_REGISTER_KEY, register-member pays from a
 funding wallet of its own: it creates an owner-only key at --funding-key
-(default: funding.key next to the identity file, else in the config directory)
+(default: funding.key in the network config directory, beside an explicit
+identity only on Sepolia; a different pair requires an explicit key except
+for the automatic signer on a loopback development chain, id 31337)
 the first time, prints the wallet's address and the amount to send (the tier's
 bond plus a gas reserve), waits for the balance to cover it, then stakes. The
 same command resumes after Ctrl-C; an existing funding.key is reused, never
@@ -439,11 +441,28 @@ fn dev_wallet<R: member::Rpc>(
     Wallet::from_hex(ANVIL_KEY_0).map(Some)
 }
 
-/// Where the funding wallet's key lives: `--funding-key`, else next to the identity file, else
-/// the config directory.
+/// Where the funding wallet's key lives: `--funding-key`, else next to the identity file (when
+/// that directory does not belong to a different network's managed state), else the network's
+/// config directory.
 fn funding_key_path(cli: &CliOptions) -> Result<PathBuf, String> {
+    funding_key_path_with(
+        cli,
+        &crate::selected_network_name()?,
+        crate::config_file::default_dir().as_deref(),
+    )
+}
+
+fn funding_key_path_with(
+    cli: &CliOptions,
+    network: &str,
+    base: Option<&Path>,
+) -> Result<PathBuf, String> {
     if let Some(path) = &cli.funding_key {
         return Ok(path.clone());
+    }
+    if network != shadenet::profile::DEFAULT_NETWORK {
+        let base = base.ok_or("no config directory; pass --funding-key")?;
+        return Ok(shadenet::state_paths::resolve_config_dir(base, network)?.join(FUNDING_KEY_FILE));
     }
     if let Some(identity) = &cli.identity {
         let dir = identity
@@ -451,11 +470,11 @@ fn funding_key_path(cli: &CliOptions) -> Result<PathBuf, String> {
             .filter(|parent| !parent.as_os_str().is_empty())
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
-        return Ok(dir.join(FUNDING_KEY_FILE));
+        if !crate::network_state::is_other_network_config_dir(base, &dir, network)? {
+            return Ok(dir.join(FUNDING_KEY_FILE));
+        }
     }
-    crate::config_file::default_dir()
-        .map(|dir| dir.join(FUNDING_KEY_FILE))
-        .ok_or_else(|| "no config directory for the funding wallet; pass --funding-key".into())
+    crate::network_state::default_funding_key_path_for_network(network)
 }
 
 /// Load the funding wallet at `path`, or create it owner-only. The second value says whether it
@@ -709,6 +728,11 @@ pub(crate) fn http_rpc(url: &str) -> Result<HttpRpc, String> {
     HttpRpc::new(url, Duration::from_millis(rpc_timeout_ms()))
 }
 
+fn matches_profile(set: &member::StakingSet, profile: &shadenet::PublicProfile) -> bool {
+    Some(profile.chain_id) == set.expected_chain_id
+        && Address::from_str(first_contract(&profile.contract)).ok() == Some(set.contract)
+}
+
 pub fn cmd_register_member(args: &[String]) -> ExitCode {
     let cli = match parse_args(args) {
         Ok(Some(options)) => options,
@@ -728,15 +752,68 @@ pub fn cmd_register_member(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // Resolve and validate the key before the first network request. This keeps a
-    // missing/malformed key from leaking any membership intent to a public RPC.
-    let explicit = match wallet_for(&cli) {
-        Ok(wallet) => wallet,
+    let target_network = match crate::selected_network_name() {
+        Ok(name) => name,
         Err(error) => {
             eprintln!("register-member: {error}");
             return ExitCode::from(2);
         }
     };
+    let mut rpc = match http_rpc(&registration.set.rpc_url) {
+        Ok(rpc) => rpc,
+        Err(error) => {
+            eprintln!("register-member: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let set = &mut registration.set;
+    let reg = &registration.registration;
+    let mut explicit = None;
+    let mut failure = 2;
+    let reservation = crate::network_state::reserve_commitment_for_network(
+        &target_network,
+        &reg.identity_commitment.to_string(),
+        &reg.leaf.to_string(),
+        &set.contract.to_string(),
+        |recovery| {
+            if recovery {
+                let profile = shadenet::Network::bundled(shadenet::profile::DEFAULT_NETWORK)
+                    .and_then(|n| n.public_profile())
+                    .map_err(|e| e.to_string())?;
+                if !matches_profile(set, &profile) {
+                    return Err(
+                        "shared cursor recovery requires the bundled Sepolia chain and contract"
+                            .into(),
+                    );
+                }
+                if !member::leaf_is_active(&mut rpc, set, &reg.leaf)? {
+                    return Err("shared cursor without a reservation: member is not active on Sepolia; check shadenet member-status".into());
+                }
+            } else {
+                // An invalid signer must not disclose registration intent to a public RPC.
+                explicit = wallet_for(&cli)?;
+                if cli.contract.is_some()
+                    || std::env::var_os("SHADE_TREE_GROUP_CONTRACT").is_some()
+                    || std::env::var_os("SHADE_TREE_CHAIN_ID").is_some()
+                {
+                    set.expected_chain_id =
+                        Some(member::check_chain(&mut rpc, set).inspect_err(|_| failure = 1)?);
+                }
+            }
+            Ok(set.expected_chain_id)
+        },
+    );
+    match reservation {
+        Ok(true) => {
+            println!("member is already staked; nothing to do.");
+            return ExitCode::SUCCESS;
+        }
+        Ok(false) => (),
+        Err(error) => {
+            eprintln!("register-member: {error}");
+            return ExitCode::from(failure);
+        }
+    }
     // No key: a loopback RPC is asked for its chain id, and only chain 31337 gets the Anvil key.
     let explicit = match explicit {
         Some(wallet) => Some(wallet),
@@ -759,11 +836,17 @@ pub fn cmd_register_member(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // No explicit key: the funding wallet is loaded or created before any request to a public
-    // RPC, for the same reason.
+    // Never select the profile's wallet implicitly for an unrelated deployment.
     let funding = match &explicit {
         Some(_) => None,
         None => {
+            if cli.funding_key.is_none()
+                && !crate::default_public_profile()
+                    .is_ok_and(|profile| matches_profile(&registration.set, &profile))
+            {
+                eprintln!("register-member: overridden chain or contract requires an explicit --funding-key or signing key");
+                return ExitCode::from(2);
+            }
             let path = match funding_key_path(&cli) {
                 Ok(path) => path,
                 Err(error) => {
@@ -778,13 +861,6 @@ pub fn cmd_register_member(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             }
-        }
-    };
-    let mut rpc = match http_rpc(&registration.set.rpc_url) {
-        Ok(rpc) => rpc,
-        Err(error) => {
-            eprintln!("register-member: {error}");
-            return ExitCode::from(1);
         }
     };
     let mut funded_from: Option<(PathBuf, u64)> = None;
@@ -910,23 +986,44 @@ mod tests {
 
     #[test]
     fn funding_key_sits_next_to_the_identity_unless_told_otherwise() {
-        let beside = funding_key_path(&CliOptions {
-            identity: Some(PathBuf::from("/srv/agent/identity.json")),
-            ..CliOptions::default()
-        })
+        let base = std::env::temp_dir().join("managed");
+        let external = CliOptions {
+            identity: Some(std::env::temp_dir().join("outside/identity.json")),
+            ..Default::default()
+        };
+        assert_eq!(
+            funding_key_path_with(&external, "staging", Some(&base)).unwrap(),
+            base.join("networks/staging/funding.key")
+        );
+        let beside = funding_key_path_with(
+            &CliOptions {
+                identity: Some(std::env::temp_dir().join("identity.json")),
+                ..CliOptions::default()
+            },
+            "sepolia",
+            None,
+        )
         .unwrap();
-        assert_eq!(beside, PathBuf::from("/srv/agent/funding.key"));
-        let explicit = funding_key_path(&CliOptions {
-            identity: Some(PathBuf::from("/srv/agent/identity.json")),
-            funding_key: Some(PathBuf::from("/elsewhere/gas.key")),
-            ..CliOptions::default()
-        })
+        assert_eq!(beside, std::env::temp_dir().join("funding.key"));
+        let explicit = funding_key_path_with(
+            &CliOptions {
+                identity: Some(std::env::temp_dir().join("identity.json")),
+                funding_key: Some(PathBuf::from("/elsewhere/gas.key")),
+                ..CliOptions::default()
+            },
+            "sepolia",
+            None,
+        )
         .unwrap();
         assert_eq!(explicit, PathBuf::from("/elsewhere/gas.key"));
-        let bare = funding_key_path(&CliOptions {
-            identity: Some(PathBuf::from("identity.json")),
-            ..CliOptions::default()
-        })
+        let bare = funding_key_path_with(
+            &CliOptions {
+                identity: Some(PathBuf::from("identity.json")),
+                ..CliOptions::default()
+            },
+            "sepolia",
+            None,
+        )
         .unwrap();
         assert_eq!(bare, PathBuf::from("./funding.key"));
     }

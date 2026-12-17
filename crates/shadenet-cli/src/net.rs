@@ -167,12 +167,16 @@ fn split_list(raw: &str) -> Vec<String> {
 }
 
 impl Context {
+    pub(crate) fn network_spec(&self) -> Result<Option<String>, String> {
+        match &self.network {
+            Some(spec) => Ok(Some(spec.clone())),
+            None => Ok(env("NETWORK")?.or_else(|| self.file.network.clone())),
+        }
+    }
+
     /// The selected network record.
     pub fn network(&self) -> Result<shadenet::Network, String> {
-        let spec = match &self.network {
-            Some(spec) => Some(spec.clone()),
-            None => env("NETWORK")?.or_else(|| self.file.network.clone()),
-        };
+        let spec = self.network_spec()?;
         shadenet::Network::resolve(
             spec.as_deref()
                 .unwrap_or(shadenet::profile::DEFAULT_NETWORK),

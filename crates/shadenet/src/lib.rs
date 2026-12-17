@@ -48,6 +48,7 @@ pub mod profile;
 pub mod scheduler;
 pub mod session;
 pub mod slot;
+pub mod state_paths;
 
 #[cfg(feature = "live")]
 pub mod client;
