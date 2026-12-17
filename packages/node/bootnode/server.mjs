@@ -328,9 +328,38 @@ export function makeProber({ probe = defaultProbe, health = makeProbeHealth(),
 //                   (a legacy entry, WIRE-SPEC 4.5): its signed nonce and caps.ports are unbounded,
 //                   so a few padded announces could otherwise push /directory past every client's
 //                   2 MiB response cap.
+//   MAX_LISTED_ANNOUNCES_TOTAL_BYTES  the announces one directory lists stay within this many bytes
+//                   together, smallest first, and within the room the entries leave under the
+//                   client's response cap less DIRECTORY_FRAMING_RESERVE for the status line and
+//                   headers (WIRE-SPEC 4.5). The per-announce cap alone lets about 500 padded
+//                   announces pass 2 MiB. Same rule as the Rust Elder (crates/shadenet-elder).
 const MAX_WEIGHT = 1000;
 const MAX_LISTED_ANNOUNCE_BYTES = 4096;
+export const MAX_LISTED_ANNOUNCES_TOTAL_BYTES = 1024 * 1024;
+export const MAX_DIRECTORY_RESPONSE_BYTES = 2 * 1024 * 1024;
+export const DIRECTORY_FRAMING_RESERVE = 1024;
+const ANNOUNCE_FIELD_OVERHEAD = Buffer.byteLength(',"announce":', "utf8");
 const listedAnnounce = (rec) => (Buffer.byteLength(JSON.stringify(rec), "utf8") <= MAX_LISTED_ANNOUNCE_BYTES ? rec : null);
+
+// The onions whose announce one directory carries: smallest first (ties keep onion order) until
+// `budget` bytes, field overhead included, are spent. Exported for the selftest.
+export function listedWithin(entries, budget) {
+  const out = new Set();
+  if (!(budget > 0)) return out;
+  const sized = [];
+  for (const [onion, e] of entries) {
+    if (!e.listed) continue;
+    sized.push([Buffer.byteLength(JSON.stringify(e.listed), "utf8") + ANNOUNCE_FIELD_OVERHEAD, onion]);
+  }
+  sized.sort((a, b) => a[0] - b[0] || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+  let spent = 0;
+  for (const [cost, onion] of sized) {
+    spent += cost;
+    if (spent > budget) break;
+    out.add(onion);
+  }
+  return out;
+}
 export function makeRegistry({ signer, stake, admission = "open", ttlSec = 900, now = () => Math.floor(Date.now() / 1000),
     maxEntries = Number(process.env.SHADE_TREE_BOOTNODE_MAX_ENTRIES || 10000),
     minReannounceSec = Number(process.env.SHADE_TREE_BOOTNODE_MIN_REANNOUNCE || 5),
@@ -441,6 +470,9 @@ export function makeRegistry({ signer, stake, admission = "open", ttlSec = 900, 
       seenNonce: nonces,
     });
     if (!v.ok) return { ok: false, reason: v.reason };
+    // verify() awaits (the stake read), so other announces may have filled the registry since the
+    // early check: check again right before the insert so maxEntries is a hard cap.
+    if (!live.has(v.onion) && live.size >= maxEntries) { sweep(); if (live.size >= maxEntries) return { ok: false, reason: "registry-full" }; }
     const rawWeight = Number.isFinite(rec.weight) ? rec.weight : 100;
     live.set(v.onion, {
       pubkey: v.pubkey,
@@ -499,6 +531,7 @@ export function makeRegistry({ signer, stake, admission = "open", ttlSec = 900, 
       seenNonce: null, // idempotent re-pull; onion-control sig is still fully verified
     });
     if (!v.ok) return { ok: false, reason: v.reason, merged: false };
+    if (!live.has(v.onion) && live.size >= maxEntries) { sweep(); if (live.size >= maxEntries) return { ok: false, reason: "registry-full", merged: false }; }
     const rawWeight = Number.isFinite(rec.weight) ? rec.weight : 100;
     live.set(v.onion, {
       pubkey: v.pubkey,
@@ -530,7 +563,27 @@ export function makeRegistry({ signer, stake, admission = "open", ttlSec = 900, 
   // packages/node/lib/directory.mjs verifyDirectory() consumes, plus operator/staked labels.
   function directory() {
     sweep();
-    const gateways = [...live.entries()].map(([onion, e]) => ({
+    const entries = [...live.entries()];
+    const base = entries.map(([onion, e]) => entryOf(onion, e, null));
+    const issued = now();
+    // The size of the signed directory with no announce copies: the entries, the envelope and a
+    // 128-hex signature. Whatever is left under the response cap (less the framing reserve) and
+    // the total budget goes to the copies.
+    const baseBytes = Buffer.byteLength(JSON.stringify({ version: 1, issued, gateways: base, signer: signer.pub, signature: "0".repeat(128) }), "utf8");
+    const bodyCap = MAX_DIRECTORY_RESPONSE_BYTES - DIRECTORY_FRAMING_RESERVE;
+    const budget = Math.min(MAX_LISTED_ANNOUNCES_TOTAL_BYTES, Math.max(0, bodyCap - baseBytes));
+    // When the entries alone pass the reserved body budget, the directory goes out without copies
+    // and clients may refuse it once its real framing takes it past their 2 MiB response cap;
+    // only maxEntries bounds that, sized from the bytes the entries take (WIRE-SPEC 4.5).
+    if (baseBytes > bodyCap) log.warn("directory body past the reserved body budget even without announces; clients may refuse it", { bytes: baseBytes, bodyBudget: bodyCap, entries: entries.length });
+    const listed = listedWithin(entries, budget);
+    const gateways = entries.map(([onion, e]) => entryOf(onion, e, listed.has(onion) ? e.listed : null));
+    const dir = { version: 1, issued, gateways, signer: signer.pub };
+    return signDirectory(dir, signer.priv);
+  }
+
+  function entryOf(onion, e, announce) {
+    return {
       onion,
       pubkey: e.pubkey,
       weight: e.weight,
@@ -547,10 +600,8 @@ export function makeRegistry({ signer, stake, admission = "open", ttlSec = 900, 
       ...(e.caps && e.capsSig ? { caps: e.caps, capsSig: e.capsSig } : {}),
       // WIRE-SPEC 4.5: the verbatim signed announce, outside the signed bytes, so a client can
       // check the entry without trusting this Elder.
-      ...(e.listed ? { announce: e.listed } : {}),
-    }));
-    const dir = { version: 1, issued: now(), gateways, signer: signer.pub };
-    return signDirectory(dir, signer.priv);
+      ...(announce ? { announce } : {}),
+    };
   }
 
   // ---- directory delta protocol (T-FEAT-6) ----------------------------------
