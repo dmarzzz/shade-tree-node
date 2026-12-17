@@ -48,7 +48,8 @@ pub struct ArtifactCheck {
     pub previous_artifact_id: Option<String>,
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+/// Lowercase hexadecimal SHA-256 digest of the supplied bytes.
+pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 

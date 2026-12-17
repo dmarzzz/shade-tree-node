@@ -30,7 +30,7 @@ fn parse_id(args: &mut Vec<String>) -> BigUint {
     }
 }
 
-fn main() {
+fn main() -> Result<(), String> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!("usage: shadenet-rln-tree <root|proof> [--id ID] ...");
@@ -46,7 +46,7 @@ fn main() {
                 std::process::exit(2);
             }
             let leaves: Vec<_> = args.iter().map(|s| dec_to_fr(s)).collect();
-            let tree = MerkleTree::new(&id, TREE_DEPTH, &leaves);
+            let tree = MerkleTree::try_new(&id, TREE_DEPTH, &leaves)?;
             println!("{}", fr_to_dec(&tree.root()));
         }
         "proof" => {
@@ -56,7 +56,7 @@ fn main() {
             }
             let index: usize = args.remove(0).parse().expect("index must be an integer");
             let leaves: Vec<_> = args.iter().map(|s| dec_to_fr(s)).collect();
-            let tree = MerkleTree::new(&id, TREE_DEPTH, &leaves);
+            let tree = MerkleTree::try_new(&id, TREE_DEPTH, &leaves)?;
             let (siblings, path_indices) = tree.create_proof(index);
             let path_elements: Vec<String> = siblings.iter().map(fr_to_dec).collect();
             let identity_path_index: Vec<u8> = path_indices;
@@ -72,4 +72,5 @@ fn main() {
             std::process::exit(2);
         }
     }
+    Ok(())
 }
