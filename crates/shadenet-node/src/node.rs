@@ -38,7 +38,7 @@ use crate::record;
 use crate::roots::Roots;
 use crate::session;
 use crate::slash::{self, SlashConfig, Slasher};
-use crate::spent::{Admission, Share, SpentSet};
+use crate::spent::{Admission, Share, SpentSet, REASON_SPENT_UNAVAILABLE};
 use crate::status::{self, Status};
 use crate::tally::Tally;
 use crate::telemetry::{self, Traffic};
@@ -329,13 +329,14 @@ impl ShadeNode {
             }
             _ => None,
         };
+        let epoch = config.epoch_seconds();
+        let window = config.replay_window();
+        let path = config.spent_state_file().cloned();
         let spent = Arc::new(
-            SpentSet::new(
-                config.epoch_seconds(),
-                config.replay_window(),
-                config.spent_state_file().cloned(),
-            )
-            .map_err(Error::Operator)?,
+            tokio::task::spawn_blocking(move || SpentSet::new(epoch, window, path))
+                .await
+                .map_err(|e| Error::Operator(format!("spent recovery failed: {e}")))?
+                .map_err(Error::Operator)?,
         );
         let budget = Arc::new(Budget::new(
             config.max_payload_bytes(),
@@ -1089,7 +1090,7 @@ async fn serve(
     };
 
     let nonce = envelope.get("nonce").and_then(|v| v.as_str());
-    if let Err(reason) = admit(&shared, &verified, nonce) {
+    if let Err(reason) = admit(&shared, &verified, nonce).await {
         drop_with(
             &shared,
             &mut stream,
@@ -1244,7 +1245,18 @@ async fn refuse_verification(
 
 /// The spent set's verdict on a verified proof; an over-spend is slashed here. A nullifier
 /// this node has not seen is first checked against the fleet tally (fail-open).
-fn admit(shared: &Shared, verified: &Verified, nonce: Option<&str>) -> Result<(), &'static str> {
+///
+/// Write before ack: an admission that queued a journal change (a first share or an
+/// over-spend), and a replay while any change is still undurable, waits for the spent set's
+/// group commit before this returns. The caller acknowledges, opens a tunnel or book and
+/// records the tally only after `Ok`. When the barrier fails the request is refused with
+/// `spent-unavailable` (fail closed); the change stays queued for a later flush. A refusal
+/// that changed nothing never waits. Without a state file the barrier is a no-op.
+async fn admit(
+    shared: &Shared,
+    verified: &Verified,
+    nonce: Option<&str>,
+) -> Result<(), &'static str> {
     if let Some(tally) = &shared.tally {
         if !shared.spent.is_known(&verified.nullifier)
             && tally.has(&verified.nullifier, &verified.external_nullifier)
@@ -1257,27 +1269,54 @@ fn admit(shared: &Shared, verified: &Verified, nonce: Option<&str>) -> Result<()
         x: verified.share_x.clone(),
         y: verified.share_y.clone(),
     };
-    match shared.spent.admit(&verified.nullifier, share, nonce) {
-        Admission::First | Admission::Replay => Ok(()),
-        Admission::Refused(reason) => Err(reason),
-        Admission::OverSpend { first, second } => {
-            shared
-                .registry
-                .counter("shade_tree_gateway_slashes_total", &[]);
-            match slash::reconstruct_secret(&first, &second) {
-                Ok(secret) => {
-                    let tier = slash::resolve_tier(
-                        secret,
-                        shared.config.tiers(),
-                        shared.config.slots(),
-                        |leaf| shared.roots.has_leaf(leaf),
-                    );
-                    shared.slasher.submit(secret, tier);
-                }
-                Err(e) => tracing::error!(reason = "slash-submit-failed", "slash failed: {e}"),
+    let admission = shared.spent.admit(&verified.nullifier, share, nonce);
+    finish_admission(&shared.spent, admission, |first, second| {
+        shared
+            .registry
+            .counter("shade_tree_gateway_slashes_total", &[]);
+        match slash::reconstruct_secret(first, second) {
+            Ok(secret) => {
+                let tier = slash::resolve_tier(
+                    secret,
+                    shared.config.tiers(),
+                    shared.config.slots(),
+                    |leaf| shared.roots.has_leaf(leaf),
+                );
+                shared.slasher.submit(secret, tier);
             }
-            Err(REASON_OVER_SPEND_SLASHED)
+            Err(e) => tracing::error!(reason = "slash-submit-failed", "slash failed: {e}"),
         }
+    })
+    .await
+}
+
+pub(crate) async fn finish_admission(
+    spent: &Arc<SpentSet>,
+    admission: Admission,
+    submit: impl FnOnce(&Share, &Share),
+) -> Result<(), &'static str> {
+    // Hand off the only evidence pair before cancellation can interrupt the barrier.
+    let overspend = match admission {
+        Admission::Refused(reason) => return Err(reason),
+        Admission::OverSpend { first, second } => {
+            submit(&first, &second);
+            true
+        }
+        Admission::First | Admission::Replay => false,
+    };
+    // First and OverSpend queued a change; a Replay only waits if one is still pending.
+    let durable = spent.commit().await;
+    if let Err(e) = &durable {
+        tracing::error!(
+            reason = REASON_SPENT_UNAVAILABLE,
+            "spent set commit failed: {e}"
+        );
+    }
+    durable.map_err(|_| REASON_SPENT_UNAVAILABLE)?;
+    if overspend {
+        Err(REASON_OVER_SPEND_SLASHED)
+    } else {
+        Ok(())
     }
 }
 
@@ -1350,7 +1389,7 @@ async fn session_init(
             return;
         }
     };
-    if let Err(reason) = admit(shared, &verified, Some(&init.nonce)) {
+    if let Err(reason) = admit(shared, &verified, Some(&init.nonce)).await {
         drop_with(
             shared,
             &mut stream,

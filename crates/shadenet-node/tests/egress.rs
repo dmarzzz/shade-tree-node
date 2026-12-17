@@ -405,6 +405,43 @@ fn the_spent_set_survives_a_restart() {
 }
 
 #[test]
+fn an_admission_that_cannot_be_made_durable_is_refused_not_acked() {
+    let dir = std::env::temp_dir().join(format!(
+        "shadenet-node-spent-unavailable-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = dir.join("spent-set.json");
+    let journal = dir.join("spent-set.json.wal");
+    let env = [("SHADE_TREE_SPENT_STATE_FILE", state.to_str().unwrap())];
+    let node = Node::spawn(sink(), &env);
+    // A directory where the journal belongs: every append fails after the node started.
+    std::fs::create_dir(&journal).unwrap();
+    let (ack, stream) = node.open(&envelope(first()), b"x");
+    assert_eq!(
+        ack, "{\"ok\":false,\"err\":\"spent-unavailable\"}\n",
+        "no ack and no tunnel before the admission is durable"
+    );
+    assert!(read_all(stream).is_empty(), "nothing relayed");
+    // Once the journal is writable, the honest retry commits the pending change and passes.
+    std::fs::remove_dir(&journal).unwrap();
+    let (ack, stream) = node.open(&envelope(first()), b"y");
+    assert_eq!(ack, "{\"ok\":true}\n");
+    assert_eq!(read_all(stream), b"ok:y");
+    // Crash, not a clean shutdown: only what the barrier synced survives.
+    drop(node);
+    let node = Node::spawn(sink(), &env);
+    assert_eq!(
+        node.refusal(&envelope(second_share())),
+        "{\"ok\":false,\"err\":\"over-spend-slashed\"}\n",
+        "the acknowledged first share survived a kill without a shutdown flush"
+    );
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_payload_allowance_is_shared_by_retries_on_one_slot() {
     let node = Node::spawn(sink(), &[("SHADE_TREE_TUNNEL_MAX_PAYLOAD_BYTES", "8")]);
     let (ack, stream) = node.open(&envelope(other_slot()), b"ping");
