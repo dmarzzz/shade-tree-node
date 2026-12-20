@@ -204,6 +204,7 @@ if staked:
     out.update({
         "SHADE_TREE_GROUP_CONTRACT": staked["contract"],
         "SHADE_TREE_RPC_URL": ",".join(rpc),
+        "SHADE_TREE_CHAIN_ID": staked["chainId"],
         "SHADE_TREE_FROM_BLOCK": staked["deployBlock"],
         "SHADE_TREE_TIERS": ",".join(str(t["limit"]) for t in staked["tiers"]),
     })
@@ -290,6 +291,7 @@ SHADE_TREE_BOOTNODE_SIGNER="${SHADE_TREE_BOOTNODE_SIGNER:-}"
 SHADE_TREE_ELDER_ONLY="${SHADE_TREE_ELDER_ONLY:-0}"
 SHADE_TREE_BOOTNODE_PEERS="${SHADE_TREE_BOOTNODE_PEERS:-}"
 SHADE_TREE_GATEWAY_REGISTRY="${SHADE_TREE_GATEWAY_REGISTRY:-}"
+SHADE_TREE_CHAIN_ID="${SHADE_TREE_CHAIN_ID:-${SHADENET_CHAIN_ID:-}}"
 SHADE_TREE_GATEWAY_REGION="${SHADE_TREE_GATEWAY_REGION:-}"
 SHADE_TREE_RENDER_ONLY="${SHADE_TREE_RENDER_ONLY:-}"
 RUN_USER="${SHADE_TREE_USER:-shade-tree}"
@@ -633,6 +635,9 @@ done
 if [ -n "$SHADE_TREE_GATEWAY_REGISTRY" ]; then
   [[ "$SHADE_TREE_GATEWAY_REGISTRY" =~ ^0x[0-9a-fA-F]{40}$ ]] || die "SHADE_TREE_GATEWAY_REGISTRY must be 0x<40 hex>"
   [ -n "$SHADE_TREE_RPC_URL" ] || die "SHADE_TREE_GATEWAY_REGISTRY needs SHADE_TREE_RPC_URL"
+  if [ "$SHADE_TREE_ADMISSION" = "stake" ]; then
+    [[ "$SHADE_TREE_CHAIN_ID" =~ ^[1-9][0-9]*$ ]] || die "onchain Elder needs a positive SHADE_TREE_CHAIN_ID"
+  fi
 fi
 
 # --- renderers: the ONLY places torrc / unit text is produced (live + render mode share them) ---
@@ -759,6 +764,7 @@ EOF
       # Stake admission: the Elder checks each announcing operator in GatewayRegistry.
       echo "Environment=SHADE_TREE_STAKE_MODE=onchain"
       echo "Environment=SHADE_TREE_GATEWAY_REGISTRY=${SHADE_TREE_GATEWAY_REGISTRY}"
+      echo "Environment=SHADE_TREE_CHAIN_ID=${SHADE_TREE_CHAIN_ID}"
       echo "Environment=SHADE_TREE_RPC_URL=${SHADE_TREE_RPC_URL}"
     fi
     # Federation (T-FEAT-1, OPS-9): pull and re-verify peers' announces.

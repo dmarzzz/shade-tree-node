@@ -24,13 +24,16 @@ impl Operator {
             "Settings are the SHADE_TREE_BOOTNODE_* variables (docs/CONFIG.md, docs/BOOTNODE.md),",
             "read under the SHADENET_ prefix too.",
             "",
+            "  --rpc-url <url>[,<url>...]         the stake check's Ethereum RPC list, tried in order (repeatable;",
+            "                                     else SHADENET_RPC_URL, else the record SHADENET_NETWORK names)",
+            "",
         ]
         .join("\n")
     }
 
     /// Print the plan; `Ok(true)` when everything checks out.
-    pub fn check() -> Result<bool, Error> {
-        let config = Config::from_env()?;
+    pub fn check(rpc_urls: &[String]) -> Result<bool, Error> {
+        let config = Config::from_env_with_rpc(rpc_urls)?;
         let mut ready = true;
         for (name, value) in config.display_rows() {
             println!("{name:<18} {value}");

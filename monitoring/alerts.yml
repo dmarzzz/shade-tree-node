@@ -145,8 +145,10 @@ groups:
         annotations:
           summary: "RPC endpoint {{ $labels.endpoint }} keeps failing on {{ $labels.instance }}"
           description: >-
-            Requests are moving past endpoint index {{ $labels.endpoint }} of SHADE_TREE_RPC_URL.
-            Roots stay fresh while another endpoint answers; replace or remove the failing one.
+            Requests are moving past endpoint index {{ $labels.endpoint }} of SHADE_TREE_RPC_URL
+            (on an Elder Tree, stake reads dropped there: down, another chain, stale header).
+            Roots and stake checks stay fresh while another endpoint answers; the Elder log names
+            the endpoint's origin and reason. Replace or remove the failing one.
       # Versions, not commits: the published node image is built at the release tag's commit while
       # systemd hosts run the record's commit; both report the record's release version. A real
       # drift (a role left on another release) still fires. Off-pin commits on one host are the

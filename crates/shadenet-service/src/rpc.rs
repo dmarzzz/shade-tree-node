@@ -23,6 +23,15 @@ const RETRY_BUDGET_MS: u64 = 30_000;
 /// A reply larger than this is refused before it is buffered: a member-event page of the
 /// largest chunk is a few MiB, a proof a few KiB, so a bigger body is an RPC gone wrong.
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// How much of a provider's JSON-RPC error message an error keeps. Enough for "insufficient
+/// funds for gas * price + value: address 0x.. have .. want ..", a nonce or a pruning refusal;
+/// a provider that echoes a whole request back is cut here. Callers that show an error to
+/// someone else redact it themselves (the Elder's announce reply carries a fixed reason).
+const MAX_PROVIDER_MESSAGE_CHARS: usize = 240;
+/// A hex run longer than one 32-byte word is calldata or a raw transaction, not an address,
+/// hash or amount. A slash transaction carries the reconstructed member secret, and the
+/// failover debug line and every caller's log would otherwise print it.
+const MAX_KEPT_HEX_DIGITS: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -32,6 +41,7 @@ pub enum Error {
     Answer {
         method: String,
         code: i64,
+        retryable: bool,
         message: String,
     },
     #[error("{method}: {message}")]
@@ -69,6 +79,90 @@ pub fn origin(url: &str) -> String {
         .ok()
         .map(|u| u.origin().ascii_serialization())
         .unwrap_or_else(|| "[configured RPC]".into())
+}
+
+/// Parse the list before dialing anything. Keep the first spelling of each endpoint.
+pub fn parse_urls<'a>(
+    raw: impl Iterator<Item = &'a str>,
+    source: &str,
+) -> Result<Vec<String>, String> {
+    let mut urls = Vec::new();
+    let mut seen = Vec::new();
+    for (index, text) in raw.flat_map(|s| s.split(',')).map(str::trim).enumerate() {
+        let parsed = reqwest::Url::parse(text)
+            .ok()
+            .filter(|u| {
+                matches!(u.scheme(), "http" | "https")
+                    && u.has_host()
+                    && u.fragment().is_none()
+                    && text
+                        .split_once("://")
+                        .is_some_and(|(_, rest)| !rest.starts_with('/'))
+                    && !text.contains(['\\', '\r', '\n', '\t', ' '])
+            })
+            .ok_or_else(|| format!("{source}: entry {} is not an http(s) URL", index + 1))?;
+        if !seen.contains(&parsed) {
+            seen.push(parsed);
+            urls.push(text.to_string());
+        }
+    }
+    if urls.is_empty() {
+        return Err(format!("{source}: empty RPC list"));
+    }
+    if urls.len() > MAX_URLS {
+        return Err(format!(
+            "{source}: {} endpoints listed; at most {MAX_URLS} are tried",
+            urls.len()
+        ));
+    }
+    Ok(urls)
+}
+
+/// A provider's error message as an error keeps it: hex runs longer than one word replaced by
+/// their length, control characters folded to spaces so it stays one log line, and at most
+/// `MAX_PROVIDER_MESSAGE_CHARS` characters in total. A cut message ends in a truncation marker,
+/// which counts toward that limit.
+fn provider_message(raw: &str) -> String {
+    let mut redacted = String::with_capacity(raw.len().min(4 * MAX_PROVIDER_MESSAGE_CHARS));
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let digits = rest.bytes().take_while(u8::is_ascii_hexdigit).count();
+        if digits > MAX_KEPT_HEX_DIGITS {
+            redacted.push_str(&format!("[{digits} hex digits]"));
+            rest = &rest[digits..];
+        } else if digits > 0 {
+            redacted.push_str(&rest[..digits]);
+            rest = &rest[digits..];
+        } else {
+            let c = rest.chars().next().unwrap_or(' ');
+            redacted.push(if c.is_control() { ' ' } else { c });
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    const MARKER: &str = "... [truncated]";
+    let out: String = if redacted.chars().nth(MAX_PROVIDER_MESSAGE_CHARS).is_some() {
+        let kept: String = redacted
+            .chars()
+            .take(MAX_PROVIDER_MESSAGE_CHARS - MARKER.len())
+            .collect();
+        kept + MARKER
+    } else {
+        redacted
+    };
+    let out = out.trim().to_string();
+    if out.is_empty() {
+        "JSON-RPC error".into()
+    } else {
+        out
+    }
+}
+
+pub fn quantity(value: &Value) -> Option<u64> {
+    let digits = value.as_str()?.strip_prefix("0x")?;
+    if digits != "0" && digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(digits, 16).ok()
 }
 
 fn retryable(code: i64, message: &str) -> bool {
@@ -124,7 +218,7 @@ impl Rpc {
         let client = reqwest::Client::builder()
             .timeout(timeout)
             .build()
-            .map_err(|e| format!("build RPC client: {e}"))?;
+            .map_err(|_| "RPC client unavailable".to_string())?;
         Ok(Self {
             urls,
             client,
@@ -164,17 +258,11 @@ impl Rpc {
                     self.sticky.store(index, Ordering::Relaxed);
                     return Ok(result);
                 }
-                Err(Error::Answer {
-                    code,
-                    message,
-                    method,
-                }) if !retryable(code, &message) => {
-                    return Err(Error::Answer {
-                        code,
-                        message,
-                        method,
-                    })
-                }
+                Err(
+                    e @ Error::Answer {
+                        retryable: false, ..
+                    },
+                ) => return Err(e),
                 Err(e) => {
                     if count > 1 {
                         tracing::debug!(endpoint = index, "RPC failover: {e}");
@@ -219,10 +307,12 @@ impl Rpc {
                 .send()
                 .await
                 .map_err(|e| {
+                    // the origin has no userinfo, path or query, and `without_url` drops the
+                    // full URL reqwest would otherwise print
                     transport(if e.is_timeout() {
                         format!("RPC request timed out at {}", origin(url))
                     } else {
-                        format!("RPC request failed at {}: {e}", origin(url))
+                        format!("RPC request failed at {}: {}", origin(url), e.without_url())
                     })
                 })?;
             let status = response.status();
@@ -254,9 +344,12 @@ impl Rpc {
                 }
             }
             return Err(transport(if throttled && attempt > 0 {
-                format!("HTTP {status} (still throttled after {attempt} retries)")
+                format!(
+                    "HTTP {status} at {} (still throttled after {attempt} retries)",
+                    origin(url)
+                )
             } else {
-                format!("HTTP {status}")
+                format!("HTTP {status} at {}", origin(url))
             }));
         };
         let too_large = || {
@@ -273,26 +366,31 @@ impl Rpc {
             return Err(too_large());
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| transport(format!("RPC response failed at {}: {e}", origin(url))))?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|e| {
+            transport(format!(
+                "RPC response failed at {}: {}",
+                origin(url),
+                e.without_url()
+            ))
+        })? {
             if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
                 return Err(too_large());
             }
             body.extend_from_slice(&chunk);
         }
         let json: Value = serde_json::from_slice(&body)
-            .map_err(|e| transport(format!("invalid RPC JSON: {e}")))?;
+            .map_err(|e| transport(format!("invalid RPC JSON at {}: {e}", origin(url))))?;
         if let Some(error) = json.get("error") {
+            let code = error["code"].as_i64().unwrap_or(0);
+            let raw = error["message"].as_str().unwrap_or("");
+            // The provider's own words are what tell an operator why a slash was refused
+            // (funds, nonce) or why a pruned node will not serve a range; they are kept,
+            // bounded, and classified from the full text.
             return Err(Error::Answer {
                 method: method.to_string(),
-                code: error["code"].as_i64().unwrap_or(0),
-                message: error["message"]
-                    .as_str()
-                    .unwrap_or("JSON-RPC error")
-                    .to_string(),
+                code,
+                retryable: retryable(code, raw),
+                message: provider_message(raw),
             });
         }
         json.get("result")
@@ -335,6 +433,74 @@ mod tests {
             "https://rpc.example"
         );
         assert_eq!(origin("not a url"), "[configured RPC]");
+    }
+
+    #[test]
+    fn a_provider_message_is_kept_on_one_line_and_bounded() {
+        assert_eq!(
+            provider_message("insufficient funds for gas * price + value"),
+            "insufficient funds for gas * price + value"
+        );
+        assert_eq!(
+            provider_message("nonce too low\nnext"),
+            "nonce too low next"
+        );
+        assert_eq!(provider_message(""), "JSON-RPC error");
+        // an address and a 32-byte word are kept, so the funds message still says whose
+        let funds = format!(
+            "insufficient funds for gas * price + value: address 0x{} have 1 want 2",
+            "ab".repeat(20)
+        );
+        assert_eq!(provider_message(&funds), funds);
+        let hash = format!("known transaction: 0x{}", "cd".repeat(32));
+        assert_eq!(provider_message(&hash), hash);
+        // an echoed transaction or calldata is cut down to its length
+        let echoed = format!("rlp: bad input 0x{}SECRETWORD", "ab".repeat(4096));
+        assert_eq!(
+            provider_message(&echoed),
+            "rlp: bad input 0x[8192 hex digits]SECRETWORD"
+        );
+        // the limit is the whole message, the truncation marker included
+        let long = "x".repeat(4 * MAX_PROVIDER_MESSAGE_CHARS);
+        let kept = provider_message(&long);
+        assert!(kept.ends_with("... [truncated]"), "{kept}");
+        assert_eq!(kept.chars().count(), MAX_PROVIDER_MESSAGE_CHARS);
+        let exact = "y".repeat(MAX_PROVIDER_MESSAGE_CHARS);
+        assert_eq!(provider_message(&exact), exact);
+        let over = "z".repeat(MAX_PROVIDER_MESSAGE_CHARS + 1);
+        let cut = provider_message(&over);
+        assert!(cut.ends_with("... [truncated]"), "{cut}");
+        assert_eq!(cut.chars().count(), MAX_PROVIDER_MESSAGE_CHARS);
+        // multi-byte characters count as characters, not bytes
+        let wide = "\u{e9}".repeat(2 * MAX_PROVIDER_MESSAGE_CHARS);
+        assert_eq!(
+            provider_message(&wide).chars().count(),
+            MAX_PROVIDER_MESSAGE_CHARS
+        );
+    }
+
+    #[tokio::test]
+    async fn transport_errors_name_only_the_origin() {
+        // nothing listens here: the error says where, by origin only
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        let rpc = Rpc::new(
+            vec![format!(
+                "http://user:SENTINEL_PASS@{dead_addr}/SENTINEL_PATH?q=SENTINEL_QUERY"
+            )],
+            Duration::from_secs(5),
+            0,
+            None,
+        )
+        .unwrap();
+        let failed = rpc.call("eth_chainId", json!([])).await.unwrap_err();
+        let shown = format!("{failed} {failed:?}");
+        assert!(
+            shown.contains(&format!("RPC request failed at http://{dead_addr}")),
+            "{shown}"
+        );
+        assert!(!shown.contains("SENTINEL"), "{shown}");
     }
 
     #[tokio::test]
@@ -411,6 +577,27 @@ mod tests {
             1,
             "the working endpoint is remembered"
         );
+
+        let outage = serve(
+            r#"{"error":{"code":-32005,"message":"SENTINEL_PROVIDER"}}"#,
+            "200 OK",
+        )
+        .await;
+        let url = format!(
+            "{}/SENTINEL_PATH?q=SENTINEL_QUERY",
+            outage.replace("http://", "http://test:SENTINEL_PASS@")
+        );
+        let failed = Rpc::new(vec![down.clone(), url], Duration::from_secs(5), 0, None)
+            .unwrap()
+            .call("eth_call", json!([]))
+            .await
+            .unwrap_err();
+        let shown = format!("{failed:?} {failed}");
+        // the provider's message is kept; the URL's userinfo, path and query are not
+        assert!(shown.contains("SENTINEL_PROVIDER"), "{shown}");
+        for secret in ["SENTINEL_PASS", "SENTINEL_PATH", "SENTINEL_QUERY"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
 
         let rpc = Rpc::new(vec![revert, ok], Duration::from_secs(5), 0, None).unwrap();
         let error = rpc.call("eth_call", json!([])).await.unwrap_err();

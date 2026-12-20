@@ -32,6 +32,10 @@ struct Cli {
     /// Log format [env: SHADENET_LOG_FORMAT]
     #[arg(long, global = true, value_enum)]
     log_format: Option<Format>,
+    /// Ethereum RPC for the stake check: repeatable or comma-separated, tried in order
+    /// [env: SHADENET_RPC_URL]
+    #[arg(long, global = true, value_name = "URL")]
+    rpc_url: Vec<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -94,8 +98,8 @@ fn main() -> ExitCode {
         target: "shadenet_elder",
     });
     match command {
-        Command::Run => run(),
-        Command::Check => report(Operator::check().map(|ready| !ready)),
+        Command::Run => run(&cli.rpc_url),
+        Command::Check => report(Operator::check(&cli.rpc_url).map(|ready| !ready)),
         Command::Identity {
             hs_dir,
             label,
@@ -117,8 +121,8 @@ fn report(outcome: Result<bool, shadenet_elder::Error>) -> ExitCode {
     }
 }
 
-fn run() -> ExitCode {
-    let config = match Config::from_env() {
+fn run(rpc_urls: &[String]) -> ExitCode {
+    let config = match Config::from_env_with_rpc(rpc_urls) {
         Ok(config) => config,
         Err(e) => {
             eprintln!("[shadenet-elder] {e}");
