@@ -1,0 +1,347 @@
+{
+  "metadata": {
+    "build_override_names": [],
+    "cargo": "cargo 1.98.0 (797e8a9bc 2026-08-05)",
+    "commands": [
+      "cargo run --locked --release -p shadenet-rln --features prove,embedded-artifacts --example perf_bench",
+      "cargo run --locked --release -p shadenet-node --example node_perf_bench"
+    ],
+    "cpu": {
+      "available_cpus": 16,
+      "logical_cpus": 16,
+      "model": "AMD EPYC-Rome Processor",
+      "physical_cores": 16
+    },
+    "git_sha": "36d0032d2cd78951f85d8b133cc4b8d7208df990",
+    "load_1m": [
+      8.47,
+      8.06,
+      5.0
+    ],
+    "platform": "Linux 6.8.0-100-generic x86_64",
+    "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
+    "sha256": {
+      "Cargo.lock": "c685883ff03a0c6f2151ca7a8c7214efe3c818d6548f27dc2354ed4723a4cdbd",
+      "crates/shadenet-node/examples/node_perf_bench.rs": "215b74aef9cc2962ccea3952a3e058224b1b3dbba5c10aa72e430a141cefd50f",
+      "crates/shadenet-rln/examples/perf_bench.rs": "a15550e995068de310ac0dc55da2bc6357fc16e3a01fcbf0074a5162d99faedd",
+      "scripts/perf_bench.py": "c2c34c8d9ad4544226ef5c91b6155ef1595e67fe23da379454d4f6bd5c89f36d",
+      "testdata/zk-artifacts.lock.json": "84899821f6d807974169799963af19b5bd92c5d572e0b16303cc0ae26db8d8fb"
+    },
+    "temp_filesystem": "ext4",
+    "thread_overrides": {
+      "RAYON_NUM_THREADS": null,
+      "TOKIO_WORKER_THREADS": null
+    },
+    "timestamp_utc": "2026-12-15T06:49:37+00:00",
+    "tracked_changes": false
+  },
+  "metrics": {
+    "build_envelope.cold.1024": {
+      "iterations": 1,
+      "mean_us": 1878031.238,
+      "median_us": 1878031.238,
+      "min_us": 1878031.238,
+      "ops_per_sec": 0.5324725061894844,
+      "p95_us": 1878031.238,
+      "warmup": 0
+    },
+    "build_envelope.cold.64": {
+      "iterations": 1,
+      "mean_us": 1830587.105,
+      "median_us": 1830587.105,
+      "min_us": 1830587.105,
+      "ops_per_sec": 0.5462728308686519,
+      "p95_us": 1830587.105,
+      "warmup": 0
+    },
+    "build_envelope.warm.1024": {
+      "iterations": 5,
+      "mean_us": 1807075.1697999998,
+      "median_us": 1805029.37,
+      "min_us": 1742164.371,
+      "ops_per_sec": 0.553380410904919,
+      "p95_us": 1879458.643,
+      "warmup": 0
+    },
+    "build_envelope.warm.64": {
+      "iterations": 5,
+      "mean_us": 1797761.5624000002,
+      "median_us": 1815747.422,
+      "min_us": 1673341.631,
+      "ops_per_sec": 0.5562472915846562,
+      "p95_us": 1886118.276,
+      "warmup": 0
+    },
+    "calculate_signal_hash": {
+      "iterations": 10000,
+      "mean_us": 2.175639099999749,
+      "median_us": 2.114,
+      "min_us": 2.093,
+      "ops_per_sec": 459635.05620032083,
+      "p95_us": 2.144,
+      "warmup": 100
+    },
+    "merkle.create_proof.4096": {
+      "iterations": 10000,
+      "mean_us": 0.2122971000000165,
+      "median_us": 0.201,
+      "min_us": 0.199,
+      "ops_per_sec": 4710379.934534773,
+      "p95_us": 0.22,
+      "warmup": 100
+    },
+    "merkle.new.1024": {
+      "iterations": 10,
+      "mean_us": 59999.74120000001,
+      "median_us": 59708.4455,
+      "min_us": 58504.523,
+      "ops_per_sec": 16.666738555865635,
+      "p95_us": 62743.408,
+      "warmup": 1
+    },
+    "merkle.new.4096": {
+      "iterations": 10,
+      "mean_us": 238923.32619999995,
+      "median_us": 235707.158,
+      "min_us": 226099.394,
+      "ops_per_sec": 4.185443154105897,
+      "p95_us": 256890.756,
+      "warmup": 1
+    },
+    "merkle.new.64": {
+      "iterations": 10,
+      "mean_us": 6029.9673999999995,
+      "median_us": 5670.7895,
+      "min_us": 5533.278,
+      "ops_per_sec": 165.83837584262895,
+      "p95_us": 7291.982,
+      "warmup": 1
+    },
+    "merkle.remove.1024": {
+      "iterations": 10,
+      "mean_us": 61200.645,
+      "median_us": 59347.519,
+      "min_us": 57610.222,
+      "ops_per_sec": 16.339697073454047,
+      "p95_us": 68916.313,
+      "warmup": 1
+    },
+    "merkle.remove.4096": {
+      "iterations": 10,
+      "mean_us": 231976.00870000003,
+      "median_us": 231327.383,
+      "min_us": 227333.39,
+      "ops_per_sec": 4.310790609787744,
+      "p95_us": 236130.593,
+      "warmup": 1
+    },
+    "node.build_ticket_book.6": {
+      "iterations": 10000,
+      "mean_us": 12.22891549999993,
+      "median_us": 12.624,
+      "min_us": 9.849,
+      "ops_per_sec": 81773.4001024053,
+      "p95_us": 14.217,
+      "warmup": 100
+    },
+    "node.config_and_new": {
+      "iterations": 100,
+      "mean_us": 2829.527329999999,
+      "median_us": 2785.891,
+      "min_us": 2703.5,
+      "ops_per_sec": 353.4159184106556,
+      "p95_us": 3051.271,
+      "warmup": 10
+    },
+    "node.decode_bind_verify": {
+      "iterations": 50,
+      "mean_us": 3164.1255,
+      "median_us": 3019.459,
+      "min_us": 2887.419,
+      "ops_per_sec": 316.04308994696953,
+      "p95_us": 3958.075,
+      "warmup": 5
+    },
+    "node.parse_proof": {
+      "iterations": 50,
+      "mean_us": 243.77056000000005,
+      "median_us": 243.238,
+      "min_us": 235.067,
+      "ops_per_sec": 4102.2180857278245,
+      "p95_us": 260.504,
+      "warmup": 5
+    },
+    "node.session_signal_hash": {
+      "iterations": 10000,
+      "mean_us": 4.253527399999917,
+      "median_us": 3.607,
+      "min_us": 3.536,
+      "ops_per_sec": 235098.9910162609,
+      "p95_us": 5.33,
+      "warmup": 100
+    },
+    "node.sign_receipt": {
+      "iterations": 1000,
+      "mean_us": 63.75491299999998,
+      "median_us": 59.984,
+      "min_us": 59.573,
+      "ops_per_sec": 15685.065714072894,
+      "p95_us": 78.179,
+      "warmup": 100
+    },
+    "node.snapshot_flush_sim.1000": {
+      "iterations": 20,
+      "mean_us": 2626.5033999999996,
+      "median_us": 2620.2715,
+      "min_us": 2408.748,
+      "ops_per_sec": 380.73432533915627,
+      "p95_us": 2906.215,
+      "warmup": 2
+    },
+    "node.snapshot_flush_sim.10000": {
+      "iterations": 20,
+      "mean_us": 11656.054699999997,
+      "median_us": 11343.864,
+      "min_us": 10277.376,
+      "ops_per_sec": 85.79232216540647,
+      "p95_us": 13175.936,
+      "warmup": 2
+    },
+    "node.ticket_check_digest": {
+      "iterations": 10000,
+      "mean_us": 2.767391099999785,
+      "median_us": 2.595,
+      "min_us": 2.554,
+      "ops_per_sec": 361351.165724309,
+      "p95_us": 3.507,
+      "warmup": 100
+    },
+    "node.verify_receipt": {
+      "iterations": 1000,
+      "mean_us": 3246.5812550000005,
+      "median_us": 3224.8154999999997,
+      "min_us": 3166.54,
+      "ops_per_sec": 308.0163166900315,
+      "p95_us": 3402.578,
+      "warmup": 100
+    },
+    "poseidon1": {
+      "iterations": 10000,
+      "mean_us": 38.59464159999987,
+      "median_us": 34.726,
+      "min_us": 34.076,
+      "ops_per_sec": 25910.332588760288,
+      "p95_us": 51.087,
+      "warmup": 100
+    },
+    "poseidon2": {
+      "iterations": 10000,
+      "mean_us": 57.06334369999964,
+      "median_us": 52.981,
+      "min_us": 52.259,
+      "ops_per_sec": 17524.384923135975,
+      "p95_us": 71.444,
+      "warmup": 100
+    },
+    "replay.reconstruct.1000": {
+      "iterations": 10,
+      "mean_us": 67235.9297,
+      "median_us": 67146.1035,
+      "min_us": 64864.693,
+      "ops_per_sec": 14.873000261346874,
+      "p95_us": 71123.22,
+      "warmup": 1
+    },
+    "replay.reconstruct.10000": {
+      "iterations": 10,
+      "mean_us": 647119.1835,
+      "median_us": 643679.262,
+      "min_us": 629681.416,
+      "ops_per_sec": 1.5453103933519843,
+      "p95_us": 670822.993,
+      "warmup": 1
+    },
+    "request_signal": {
+      "iterations": 10000,
+      "mean_us": 0.13015750000001383,
+      "median_us": 0.13,
+      "min_us": 0.12,
+      "ops_per_sec": 7682999.442981724,
+      "p95_us": 0.131,
+      "warmup": 100
+    },
+    "service.atomic_write.4096_bytes": {
+      "iterations": 50,
+      "mean_us": 138.15291999999997,
+      "median_us": 119.918,
+      "min_us": 58.592,
+      "ops_per_sec": 7238.355874056084,
+      "p95_us": 325.539,
+      "warmup": 5
+    },
+    "service.counter": {
+      "iterations": 10000,
+      "mean_us": 0.46444999999997755,
+      "median_us": 0.431,
+      "min_us": 0.42,
+      "ops_per_sec": 2153084.293250185,
+      "p95_us": 0.441,
+      "warmup": 100
+    },
+    "service.observe": {
+      "iterations": 10000,
+      "mean_us": 0.15141470000001303,
+      "median_us": 0.15,
+      "min_us": 0.139,
+      "ops_per_sec": 6604378.57090437,
+      "p95_us": 0.151,
+      "warmup": 100
+    },
+    "service.render": {
+      "iterations": 1000,
+      "mean_us": 26.90509099999999,
+      "median_us": 25.458,
+      "min_us": 24.988,
+      "ops_per_sec": 37167.68696303612,
+      "p95_us": 36.49,
+      "warmup": 100
+    },
+    "spend_digest": {
+      "iterations": 10000,
+      "mean_us": 2.30783820000003,
+      "median_us": 2.314,
+      "min_us": 1.813,
+      "ops_per_sec": 433305.9397318178,
+      "p95_us": 2.626,
+      "warmup": 100
+    },
+    "ticket_book_digest.6": {
+      "iterations": 10000,
+      "mean_us": 6.515960799999998,
+      "median_us": 5.621,
+      "min_us": 5.42,
+      "ops_per_sec": 153469.30877791657,
+      "p95_us": 7.954,
+      "warmup": 100
+    },
+    "verify": {
+      "iterations": 50,
+      "mean_us": 2990.24198,
+      "median_us": 2761.0585,
+      "min_us": 2634.077,
+      "ops_per_sec": 334.4210959141173,
+      "p95_us": 4037.164,
+      "warmup": 3
+    },
+    "verifying_key.parse": {
+      "iterations": 50,
+      "mean_us": 2538.7604600000013,
+      "median_us": 2523.2709999999997,
+      "min_us": 2491.186,
+      "ops_per_sec": 393.8930102921169,
+      "p95_us": 2624.459,
+      "warmup": 3
+    }
+  },
+  "schema_version": 1
+}

@@ -134,7 +134,11 @@ Read by the Rust Elder (`shadenet-elder`, ADR 0015; the JavaScript `packages/nod
 
 ## Gateway
 
-Read by `packages/node/gateway/gateway.mjs` (egress proxy). See also On-chain and Common groups.
+Read by `packages/node/gateway/gateway.mjs` (egress proxy) unless marked Rust.
+
+For persistent Rust nodes, stop the writer and preserve the snapshot and `.wal` together for backup or migration. The WAL alone can contain live admissions before the first compaction; a missing snapshot does not imply first start. Startup opens the journal read-write so it can sync the accepted WAL and parent directory before serving replays, so a read-only mount or read-only backup fails startup. Recovery can truncate a torn or checksum-invalid final frame, but interior corruption, unsupported snapshots and recovery sync errors stop startup. Preserve the files for repair rather than deleting live budgets.
+
+See also On-chain and Common groups.
 
 | Env var | Default | Controls | Component | Flag |
 |---|---|---|---|---|
@@ -150,7 +154,8 @@ Read by `packages/node/gateway/gateway.mjs` (egress proxy). See also On-chain an
 | `SHADE_TREE_SESSION_MAX` | `256` | Maximum live session-ticket books on this node; more initializations are refused `session-capacity`. | gateway | (none) |
 | `SHADE_TREE_SESSION_STREAM_MAX_MS` | `900000` | Hard cap on one session-ticket stream from its establishment. A book's lifetime only stops new spends; established streams drain until they go idle, hit the byte ceiling or reach this cap. `0` = no cap (idle and byte limits still apply). | gateway | (none) |
 | `SHADE_TREE_RECEIPTS` | `0` | `1` = sign an egress success receipt into the reply (clients use them for reputation). Off, the reply is exactly `{ ok: true }`. | gateway | (none) |
-| `SHADE_TREE_SPENT_STATE_FILE` | `deploy-state/spent-set.json` when that directory exists | Where the spent-nullifier snapshot is kept across restarts (0600, rewritten every 2 s when it changes); `off` disables it, and a restart then reopens budgets for up to two epochs. A missing file is a first start; any other unreadable, corrupt or unsupported file stops startup, and the operator should keep that file rather than delete it, because deleting it can reopen live budgets for up to two epochs. | gateway | (none) |
+| `SHADE_TREE_SPENT_STATE_FILE` | `deploy-state/spent-set.json` when that directory exists | Loads and periodically rewrites a JSON snapshot (every two seconds). The JavaScript gateway neither replays `.wal` nor emits `spent-unavailable`. | JS gateway | (none) |
+| `SHADE_TREE_SPENT_STATE_FILE` | unset in the Rust binary | Set a path to opt into a snapshot and adjacent `.wal` journal. The Rust node batches and syncs spent changes before acknowledgement or refuses with `spent-unavailable`. Unset, empty or `off` means memory only; restart can reopen budgets for up to two epochs. | Rust (`crates/shadenet-node`) | (none) |
 | `SHADE_TREE_FLEET_TALLY` | (unset) | Legacy switch. Setting it without `SHADE_TREE_FLEET_TALLY_PEERS` only logs a warning; the tally turns on from the peers and token. | gateway | (none) |
 | `SHADE_TREE_ZK_ARTIFACTS` | built-in `circuits/rln/verification_key.json` | Accepted proof artifacts as `<id>=<verification-key-path>[,...]`; an envelope names the id it was proved with. A missing or mismatched key refuses startup. | gateway | (none) |
 | `SHADE_TREE_ZK_ARTIFACT_LEGACY` | (unset) | Which accepted id an envelope without an `artifact` field means; requires `SHADE_TREE_ZK_ARTIFACTS`. | gateway | (none) |

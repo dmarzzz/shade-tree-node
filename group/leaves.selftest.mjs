@@ -46,7 +46,13 @@ function rpcStub(logs) {
     req.on("end", () => {
       const j = JSON.parse(body);
       seen.push(j);
-      const result = j.method === "eth_getLogs" ? logs.filter((l) => l.address.toLowerCase() === String(j.params[0].address).toLowerCase()) : j.method === "eth_chainId" ? "0x7a69" : null;
+      const result = j.method === "eth_getLogs"
+        ? logs.filter((l) => l.address.toLowerCase() === String(j.params[0].address).toLowerCase())
+        : j.method === "eth_chainId"
+          ? "0x7a69"
+          : j.method === "eth_call"
+            ? "0x"
+            : null;
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify({ jsonrpc: "2.0", id: j.id, result }));
     });

@@ -1,0 +1,10 @@
+{
+  "name": "shadenet-formal-tools",
+  "private": true,
+  "dependencies": {
+    "@informalsystems/quint": "0.33.1"
+  },
+  "overrides": {
+    "tar": "8.1.9"
+  }
+}

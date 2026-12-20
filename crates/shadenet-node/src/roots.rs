@@ -7,12 +7,23 @@ use std::sync::Arc;
 use crate::chain::{Advert, ChainSource};
 use crate::members::MemberSet;
 
-pub(crate) struct Roots {
+pub struct Roots {
     members: Option<Arc<MemberSet>>,
     chain: Option<Arc<ChainSource>>,
 }
 
 impl Roots {
+    pub fn from_members(members: Arc<MemberSet>) -> Self {
+        Self::new(Some(members), None)
+    }
+    pub fn contains(&self, root: &str) -> bool {
+        self.members.as_ref().is_some_and(|m| m.has_root(root))
+            || self
+                .chain
+                .as_ref()
+                .is_some_and(|c| c.roots().contains(root))
+    }
+
     pub(crate) fn new(members: Option<Arc<MemberSet>>, chain: Option<Arc<ChainSource>>) -> Self {
         Self { members, chain }
     }

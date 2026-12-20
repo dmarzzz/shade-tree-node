@@ -195,7 +195,7 @@ function withCache(fetchFresh, { maxStaleMs = ROOT_FRESHNESS_SECONDS() * 1000, n
   let lkg = null; // { snapshot: { roots, observedAtBlock, finalized }, fetchedAt }
   return async function currentRoots() {
     try {
-      const fresh = await fetchFresh();
+      const fresh = await fetchFresh(() => { lkg = null; });
       if (fresh) lkg = { snapshot: fresh, fetchedAt: now() };
       return fresh;
     } catch (e) {
@@ -263,50 +263,76 @@ export function NodeRootProvider({
   const newRootRing = () => makeFreshRootRing({ maxRoots: freshnessRoots, freshnessMs, now });
   let pushRoot = newRootRing();
 
-  // Incremental scan state (finalized reads only): the logs already replayed up to `scannedTo`.
-  // Finalized blocks do not reorg, so the next refresh only fetches (scannedTo, newHead] and
-  // appends -- one small call per poll instead of re-paging the whole history from the deploy
-  // block every 12 s against a public RPC. Any error or a head that moved BACKWARDS (RPC behind /
-  // switched) drops the cache and the next refresh rescans from the start block. head-N reads
-  // (SHADE_TREE_CONFIRMATIONS>0) always rescan (a reorg deeper than N would otherwise stick).
-  let scanned = null; // { to: number, logs: [] }
+  // A single writer owns the mutable group. Detach it before any RPC so
+  // failed polls leave only the immutable last-good snapshot and force cold recovery.
+  let scanned = null;
   let lastSuccessfulAt = null;
-
-  const currentRoots = withCache(async () => {
+  let pending;
+  const currentRoots = () => pending ??= refresh().finally(() => { pending = null; });
+  const refresh = withCache(async (invalidate) => {
+    const previous = scanned;
+    scanned = null;
     const refreshStartedAt = now();
     const tag = await confirmedBlockTag(rpcUrl);
-    const blk = await rpc("eth_getBlockByNumber", [tag, false], rpcUrl);
-    const observedAtBlock = blk ? Number(BigInt(blk.number)) : null;
-    const toBlock = blk ? blk.number : tag;
-
-    // eth_getLogs the Member*/Deposit/Slashed events up to the confirmation-depth block (chunked
-    // + paged, fetchMemberLogs; the start block is this contract's own, fromBlockFor).
-    let logs;
-    let replay;
-    const incremental = tag === "finalized" && observedAtBlock != null && scanned && observedAtBlock >= scanned.to;
-    const previousLogCount = incremental ? scanned.logs.length : Number.POSITIVE_INFINITY;
-    try {
-      // The replay is checked against the contract's own counters (replayVerified): a public RPC
-      // pool can answer a wide eth_getLogs with an EMPTY page from a pruned backend, and a root
-      // built from that would admit nobody the other nodes admit.
-      ({ logs, replay } = await replayVerified({
-        contract: addr,
-        rpcUrl,
-        toBlock,
-        trackFrom: previousLogCount,
-        fetchAll: async (chunk) => {
-          if (incremental && chunk === LOGS_CHUNK()) {
-            const fresh = observedAtBlock > scanned.to ? await fetchMemberLogs({ contract: addr, rpcUrl, fromBlock: hexBlock(scanned.to + 1), toBlock, chunk }) : [];
-            return scanned.logs.concat(fresh);
-          }
-          return fetchMemberLogs({ contract: addr, rpcUrl, fromBlock: fromBlockFor(addr), toBlock, chunk });
-        },
-      }));
-    } catch (e) {
-      scanned = null;
-      throw e;
+    if (tag === "latest") throw new Error("Missing confirmation head");
+    const finalized = tag === "finalized";
+    const header = async (height) => {
+      const block = await rpc("eth_getBlockByNumber", [height, false], rpcUrl);
+      if (!/^0x[0-9a-f]{64}$/i.test(block?.hash) || !/^0x[0-9a-f]+$/i.test(block.number) ||
+          !Number.isSafeInteger(Number(block.number)) ||
+          (height.startsWith("0x") && Number(height) !== Number(block.number))) {
+        throw new Error("Invalid membership block header");
+      }
+      return block;
+    };
+    const blk = await header(tag);
+    const observedAtBlock = Number(blk.number);
+    const toBlock = blk.number;
+    const start = fromBlockFor(addr);
+    let incremental = previous != null && previous.start === start && previous.finalized === finalized &&
+      previous.to >= Number(start) && observedAtBlock >= previous.to;
+    if (incremental) {
+      const anchor = observedAtBlock === previous.to ? blk : await header(hexBlock(previous.to));
+      incremental = anchor.hash === previous.hash;
+      if (observedAtBlock === previous.to + 1 && blk.parentHash !== anchor.hash) {
+        if (!incremental) invalidate();
+        throw new Error("Inconsistent membership block parent");
+      }
     }
-    scanned = tag === "finalized" && observedAtBlock != null ? { to: observedAtBlock, logs } : null;
+    if (previous && !incremental) invalidate();
+    const counters = observedAtBlock < Number(start) ? null : await contractCounters(addr, toBlock, rpcUrl);
+    // A slot count alone cannot confirm removals. Only verified scans can extend a prefix.
+    const verified = counters?.activeCount != null || counters?.currentRoot != null;
+    incremental &&= verified;
+    const fetchRange = async (fromBlock, chunk) => {
+      if (Number(fromBlock) > observedAtBlock) return [];
+      const logs = await fetchMemberLogs({ contract: addr, rpcUrl, fromBlock, toBlock, chunk });
+      const hashes = new Map([[observedAtBlock, blk.hash]]);
+      for (const log of logs) {
+        const n = Number(log.blockNumber);
+        if (log.removed || !Number.isSafeInteger(n) || n < Number(fromBlock) || n > observedAtBlock ||
+            !Number.isSafeInteger(Number(log.logIndex)) || Number(log.logIndex) < 0 ||
+            (log.address && log.address.toLowerCase() !== addr.toLowerCase())) {
+          throw new Error("Inconsistent membership log");
+        }
+        if (log.blockHash != null) {
+          if (!hashes.has(n)) hashes.set(n, (await header(hexBlock(n))).hash);
+          if (hashes.get(n) !== log.blockHash) throw new Error("Orphaned membership log");
+        }
+      }
+      return logs;
+    };
+    let replay;
+    if (incremental) {
+      const suffix = await fetchRange(hexBlock(previous.to + 1), LOGS_CHUNK());
+      replay = applyMemberLogs(suffix, finalized ? 0 : Infinity, previous);
+      incremental = replayMatchesCounters(replay, counters);
+    }
+    if (!incremental) {
+      ({ replay } = await replayVerified({ contract: addr, rpcUrl, toBlock, counters,
+        fetchAll: (chunk) => fetchRange(start, chunk) }));
+    }
+    if ((await header(toBlock)).hash !== blk.hash) throw new Error("Membership head changed during replay");
 
     const { root, active, transitions } = replay;
     // Never timestamp historical transitions as if they happened at recovery time. After the
@@ -315,8 +341,8 @@ export function NodeRootProvider({
     // logs alone. Reset the ring and publish only the current finalized root. This prevents a
     // day-long RPC outage from briefly reviving roots whose members have already withdrawn.
     const staleObservationGap = lastSuccessfulAt != null && refreshStartedAt - lastSuccessfulAt > freshnessMs;
-    const finalizedScanWasInvalidated = lastSuccessfulAt != null && tag === "finalized" && observedAtBlock != null && !incremental;
-    const resetToCurrent = staleObservationGap || finalizedScanWasInvalidated;
+    const scanInvalidated = lastSuccessfulAt != null && !incremental;
+    const resetToCurrent = staleObservationGap || scanInvalidated;
     if (resetToCurrent) pushRoot = newRootRing();
     let roots = null;
     // A finalized head can advance across several membership mutations between polls.
@@ -326,6 +352,8 @@ export function NodeRootProvider({
     if (!resetToCurrent) for (const transition of transitions) roots = pushRoot(transition);
     if (roots == null) roots = pushRoot(root);
     lastSuccessfulAt = now();
+    if (verified) scanned = { to: observedAtBlock, hash: blk.hash, start, finalized,
+      group: replay.group, liveIndex: replay.liveIndex };
     return { roots, observedAtBlock, finalized: tag === "finalized", leafCount: active };
   }, { maxStaleMs: freshnessMs, now });
 
@@ -404,6 +432,7 @@ async function fetchLogsChunked({ rpcUrl, filter, from, to, chunk = LOGS_CHUNK()
     const end = Math.min(to, cursor + size - 1);
     try {
       const part = await rpc("eth_getLogs", [{ ...filter, fromBlock: hexBlock(cursor), toBlock: hexBlock(end) }], rpcUrl);
+      if (!Array.isArray(part)) throw new Error("Invalid membership log page");
       if (onChunk) onChunk({ from: cursor, to: end, count: (part || []).length, size });
       for (const l of part || []) out.push(l);
       cursor = end + 1;
@@ -437,6 +466,7 @@ export async function fetchMemberLogs({ contract, rpcUrl = RPC_URL(), fromBlock,
   if (to == null || to - from + 1 <= chunk) {
     try {
       const single = await rpc("eth_getLogs", [{ ...filter, fromBlock: hexBlock(from), toBlock: to == null ? toBlock : hexBlock(to) }], rpcUrl);
+      if (!Array.isArray(single)) throw new Error("Invalid membership log page");
       if (onChunk) onChunk({ from, to, count: (single || []).length, size: to == null ? null : to - from + 1 });
       return single;
     } catch (e) {
@@ -474,13 +504,14 @@ export async function loadGroupFromContract({ contract, rpcUrl = RPC_URL(), from
 // incomplete. Seen live (M7 rehearsal, 2026-09-30): a public Sepolia RPC pool answered a 10 000-
 // block eth_getLogs with an empty array (a pruned backend), so the Rust client built a 3-slot
 // tree and every tunnel was refused `gate:wrong-group-root`. Smaller pages reached a backend with
-// the history. PaidAccessSet has no counters: the check is skipped when the calls return no word.
+// the history. Paid sets can expose currentRoot and nextIndex without activeCount.
 const NEXT_INDEX_SELECTOR = "0xfc7e9c6f";   // nextIndex()
 const ACTIVE_COUNT_SELECTOR = "0x4331ed1f"; // activeCount()
 
+const CURRENT_ROOT_SELECTOR = "0xfdab463d";
+
 export async function contractCounters(contract, block, rpcUrl = RPC_URL()) {
-  const values = [];
-  for (const data of [NEXT_INDEX_SELECTOR, ACTIVE_COUNT_SELECTOR]) {
+  async function view(data) {
     let word;
     try {
       word = await rpc("eth_call", [{ to: contract, data }, block], rpcUrl);
@@ -488,15 +519,27 @@ export async function contractCounters(contract, block, rpcUrl = RPC_URL()) {
       if (/revert/i.test(String((e && e.message) || e))) return null;
       throw e;
     }
-    if (typeof word !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(word)) return null;
-    values.push(Number(BigInt(word)));
+    if (word === "0x") return null;
+    if (typeof word !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(word)) throw new Error("Invalid membership view");
+    const value = BigInt(word);
+    if (data === CURRENT_ROOT_SELECTOR) return value.toString();
+    if (value > Number.MAX_SAFE_INTEGER) throw new Error("Membership counter out of range");
+    return Number(value);
   }
-  return { nextIndex: values[0], activeCount: values[1] };
+  const nextIndex = await view(NEXT_INDEX_SELECTOR);
+  if (nextIndex != null) {
+    const activeCount = await view(ACTIVE_COUNT_SELECTOR);
+    if (activeCount != null) return { nextIndex, activeCount };
+  }
+  const currentRoot = await view(CURRENT_ROOT_SELECTOR);
+  return currentRoot == null && nextIndex == null ? null : { nextIndex, currentRoot };
 }
 
 export function replayMatchesCounters(replay, counters) {
   if (!counters) return true;
-  return replay.group.members.length === counters.nextIndex && replay.active === counters.activeCount;
+  return (counters.nextIndex == null || replay.group.members.length === counters.nextIndex) &&
+    (counters.activeCount == null || replay.active === counters.activeCount) &&
+    (counters.currentRoot == null || replay.group.root.toString() === counters.currentRoot);
 }
 
 // replayVerified({ contract, rpcUrl, toBlock, fetchAll, chunk, trackFrom }) -> { logs, replay, counters }:
@@ -510,9 +553,12 @@ export async function replayVerified({ contract, rpcUrl = RPC_URL(), toBlock, fe
   let replay = reconstructGroup(logs, { trackFrom });
   while (!replayMatchesCounters(replay, counters)) {
     if (size <= LOGS_CHUNK_FLOOR) {
+      const reported = counters.activeCount != null
+        ? `nextIndex ${counters.nextIndex} / activeCount ${counters.activeCount}`
+        : `nextIndex ${counters.nextIndex ?? "n/a"} / currentRoot ${counters.currentRoot ?? "n/a"}`;
       throw new Error(
         `member log incomplete from ${rpcUrl}: ${replay.group.members.length} slots / ${replay.active} live replayed from logs, ` +
-        `the contract reports nextIndex ${counters.nextIndex} / activeCount ${counters.activeCount} at ${toBlock} ` +
+        `the contract reports ${reported} at ${toBlock} ` +
         `(the RPC dropped logs even in ${size}-block pages; use another RPC)`
       );
     }
@@ -553,14 +599,16 @@ export function reconstructRoot(logs) {
 // finalized suffix it learned since its previous poll; an initial history scan never admits
 // historical intermediate roots.
 export function reconstructGroup(logs, { trackFrom = Number.POSITIVE_INFINITY } = {}) {
+  return applyMemberLogs(logs, trackFrom);
+}
+
+function applyMemberLogs(logs, trackFrom, { group: g = newGroup(), liveIndex = new Map() } = {}) {
   const ordered = [...logs].sort(
     (a, b) =>
       Number(BigInt(a.blockNumber) - BigInt(b.blockNumber)) ||
       Number(BigInt(a.logIndex) - BigInt(b.logIndex))
   );
-  const g = newGroup();                 // empty depth-20 RLN tree
-  const liveIndex = new Map();          // commitment(string) -> its current live leaf index
-  let active = 0;                       // members currently in the admission set
+  let active = liveIndex.size;
   const transitions = [];
   for (let position = 0; position < ordered.length; position++) {
     const log = ordered[position];

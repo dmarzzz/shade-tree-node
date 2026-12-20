@@ -44,12 +44,13 @@ impl Budget {
 
     /// Tunnels one whole epoch can open at most.
     pub fn capacity_per_epoch(&self) -> u64 {
-        self.tier.max(1).saturating_mul(self.per_proof())
+        self.tier.saturating_mul(self.per_proof())
     }
 
     /// Tunnels openable now without waiting for an epoch boundary.
     pub fn available_now(&self) -> u64 {
         self.slots_left
+            .min(self.tier)
             .saturating_mul(self.per_proof())
             .saturating_add(if self.session_tickets {
                 self.tickets_open
@@ -92,17 +93,23 @@ pub fn plan(budget: &Budget, requests: u64, queue_depth: u64) -> Plan {
     let per_proof = budget.per_proof();
     let capacity = budget.capacity_per_epoch();
     let available = budget.available_now();
-    let total = queue_depth.saturating_add(requests);
-    let (waits, completes_in) = if requests == 0 || total <= available {
+    // Keep the extra carry bit until *after* subtracting available capacity.
+    // Otherwise a full u64 queue plus one request can falsely fit now.
+    let total = u128::from(queue_depth) + u128::from(requests);
+    let remaining = total.saturating_sub(u128::from(available));
+    let (waits, completes_in) = if requests == 0 || remaining == 0 {
         (0, 0)
+    } else if capacity == 0 {
+        // No future epoch can serve the batch.
+        (u64::MAX, u64::MAX)
     } else {
-        let remaining = total - available;
-        let waits = remaining.div_ceil(capacity);
+        let boundaries = remaining.div_ceil(u128::from(capacity));
+        let seconds = (boundaries - 1)
+            .saturating_mul(u128::from(budget.epoch_seconds))
+            .saturating_add(u128::from(budget.resets_in_seconds));
         (
-            waits,
-            budget
-                .resets_in_seconds
-                .saturating_add(waits.saturating_sub(1).saturating_mul(budget.epoch_seconds)),
+            u64::try_from(boundaries).unwrap_or(u64::MAX),
+            u64::try_from(seconds).unwrap_or(u64::MAX),
         )
     };
     let one_epoch_tier = if requests == 0 {
@@ -133,7 +140,11 @@ pub fn plan(budget: &Budget, requests: u64, queue_depth: u64) -> Plan {
         available_now: available,
         fits_now,
         waits,
-        epochs_needed: if requests == 0 { 0 } else { waits + 1 },
+        epochs_needed: if requests == 0 {
+            0
+        } else {
+            waits.saturating_add(1)
+        },
         completes_in_seconds: completes_in,
         one_epoch_tier,
         advice,
