@@ -152,7 +152,7 @@ pub fn reconstruct(logs: &[Value], rln_identifier: u64) -> Result<DiscoveredMemb
 }
 
 /// Texts that on their own mean "this `eth_getLogs` window is too wide or returns too much".
-const RANGE_NEEDLES: [&str; 12] = [
+const RANGE_NEEDLES: [&str; 13] = [
     "block range",
     "range is too",
     "range too",
@@ -169,6 +169,8 @@ const RANGE_NEEDLES: [&str; 12] = [
     "returned more than",
     // geth and Erigon "query exceeds max results 10000".
     "max results",
+    // ethPandaOps "getLogs request exceeded max allowed range".
+    "max allowed range",
 ];
 
 /// Texts that name a limit without saying what is limited. They count only when the message also

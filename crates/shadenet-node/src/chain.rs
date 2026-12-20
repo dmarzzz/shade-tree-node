@@ -780,6 +780,51 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_window_refused_with_the_cap_in_the_errors_data_is_paged_smaller() {
+        // Tenderly's public gateway, measured 2026-12-20: a wide eth_getLogs is answered
+        // `invalid params`, and the block-range cap is named only in the error's data.
+        let capped = |method: &str, params: &Value| match method {
+            "eth_getBlockByNumber" => json!({ "result": { "number": "0x1000" } }),
+            "eth_call" => json!({ "result": format!("0x{:064x}", 1) }),
+            "eth_getLogs" => {
+                let from = parse_hex(&params[0]["fromBlock"]).unwrap_or(0);
+                let to = parse_hex(&params[0]["toBlock"]).unwrap_or(0);
+                if to - from + 1 > 140 {
+                    json!({ "error": {
+                        "code": -32602,
+                        "message": "invalid params",
+                        "data": "Block range too large: maximum 140 blocks without an access key. Try [0x0, 0x8b], or use an access key for larger ranges.",
+                    } })
+                } else if from <= 1 {
+                    json!({ "result": [{
+                        "blockNumber": "0x1",
+                        "logIndex": "0x0",
+                        "topics": [REGISTERED[0], format!("0x{:064x}", 111)],
+                    }] })
+                } else {
+                    json!({ "result": [] })
+                }
+            }
+            _ => json!({ "error": { "code": -32601, "message": "method not found" } }),
+        };
+        let (url, log) = stub_rpc(capped).await;
+        let source = reader(vec![url], None);
+        assert_eq!(
+            source.refresh().await,
+            1,
+            "the read completes in smaller pages"
+        );
+        assert_eq!(source.roots().len(), 1);
+        assert_eq!(source.advert().leaves, Some(1));
+        let pages = asked(&log)
+            .iter()
+            .filter(|method| method.as_str() == "eth_getLogs")
+            .count();
+        // 1,000 -> 500 -> 250 -> 125 blocks: three refusals, then 4,097 blocks in 125-block pages
+        assert_eq!(pages, 3 + 33, "{:?}", asked(&log));
+    }
+
+    #[tokio::test]
     async fn the_root_reader_checks_every_endpoint_before_its_first_read() {
         let (sepolia, sepolia_log) = stub_rpc(one_member_set("0xaa36a7")).await;
         let (mainnet, mainnet_log) = stub_rpc(one_member_set("0x1")).await;
