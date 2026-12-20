@@ -108,9 +108,19 @@ const GWEI = 1_000_000_000n;
     writeFileSync(join(taken, "deeper"), "a file where a directory is needed");
     assert.throws(() => loadOrCreateFundingWallet(underTaken, { generate: () => `0x${"cd".repeat(32)}` }), /ENOTDIR|write|mkdir/);
     assert.equal(statSync(join(taken, "deeper")).isFile(), true);
-    // default location follows XDG, then HOME
+    // default location follows XDG, then HOME, and namespaces by network when given
     assert.equal(defaultFundingKeyPath({ XDG_CONFIG_HOME: "/x" }), join("/x", "shade-tree", "funding.key"));
-    assert.equal(defaultFundingKeyPath({ HOME: "/home/h" }), join("/home/h", ".config", "shade-tree", "funding.key"));
+    assert.equal(defaultFundingKeyPath({ HOME: "/h" }), join("/h", ".config", "shade-tree", "funding.key"));
+    assert.equal(
+      defaultFundingKeyPath({ XDG_CONFIG_HOME: "/x" }, "sepolia"),
+      join("/x", "shade-tree", "networks", "sepolia", "funding.key"),
+    );
+    assert.equal(
+      defaultFundingKeyPath({ XDG_CONFIG_HOME: "/x" }, "mainnet"),
+      join("/x", "shade-tree", "networks", "mainnet", "funding.key"),
+    );
+    assert.throws(() => defaultFundingKeyPath({ XDG_CONFIG_HOME: "/x" }, "../bad"), /invalid network name/);
+    assert.throws(() => defaultFundingKeyPath({ XDG_CONFIG_HOME: "/x" }, "sepolia."), /invalid network name/);
     assert.throws(() => loadOrCreateFundingWallet(join(dir, "short.key"), { generate: () => "0x1234" }), /wrong shape/);
   } finally {
     rmSync(dir, { recursive: true, force: true });

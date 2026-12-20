@@ -259,6 +259,13 @@ fn eth_call<R: Rpc>(rpc: &mut R, to: Address, data: &[u8]) -> Result<Vec<u8>, St
     hex::decode(raw).map_err(|_| "eth_call: returned invalid hex data".to_string())
 }
 
+/// Read-only recovery check. Never quote, sign or send for an ambiguous local cursor.
+pub fn leaf_is_active<R: Rpc>(rpc: &mut R, set: &StakingSet, leaf: &U256) -> Result<bool, String> {
+    check_chain(rpc, set)?;
+    let data = eth::calldata("isActive(uint256)", &[Token::Uint(leaf.clone())]);
+    Ok(call_uint(rpc, set.contract, &data)? == U256::from(1u64))
+}
+
 fn call_uint<R: Rpc>(rpc: &mut R, to: Address, data: &[u8]) -> Result<U256, String> {
     let raw = eth_call(rpc, to, data)?;
     Ok(eth::decode_uints(&raw, 1)?.remove(0))

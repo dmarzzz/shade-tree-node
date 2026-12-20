@@ -113,7 +113,7 @@ shadenet member-status …       # read bond and exit state
 shadenet exit-member …         # local ZK exit authorization
 shadenet withdraw-member …     # private refund to a recipient
 shadenet egress …              # one tunnel, for scripts and debugging
-shadenet enroll | identity | proxy-token | leaves
+shadenet enroll | identity | proxy-token | leaves | migrate-state
 shadenet verify-directory | fetch-directory | select | verify-receipt
 ```
 
@@ -122,10 +122,57 @@ shadenet verify-directory | fetch-directory | select | verify-receipt
 new binary), `--config`, `--log-level`, `--log-format json`.
 
 Configuration is read in this order: flags, then `SHADENET_*` environment
-variables, then `~/.config/shadenet/config.toml`, then the network record.
+variables, then the selected network's `config.toml`, then the network record.
 `SHADE_TREE_*` names still work for one minor release; setting both names of one
 variable to different values is an error. `shadenet run` removes every
 variable under either prefix from the child's environment.
+
+### Local state and upgrades
+
+Sepolia always keeps `config.toml`, `identity.json`, `proxy-token`, `funding.key` and
+`registrations.json` in `$XDG_CONFIG_HOME/shadenet` (default `~/.config/shadenet`). Its
+canopy and health caches use `$XDG_CACHE_HOME/shadenet` (default `~/.cache/shadenet`).
+Only non-default networks add `networks/<key>/` to each root. A manual `networks/sepolia/`
+directory does not change these paths. If the flat config selects a non-default network,
+managed commands refuse its default paths for both Sepolia and that network. `version`
+and offline verification still work. To upgrade a flat non-default `init` installation:
+
+1. Stop clients, back up the flat files privately and verify they all belong to the
+   selected deployment. Unset network and config overrides.
+2. Run `shadenet migrate-state` (live build). Under the registration lock it moves the
+   identity, proxy token, funding key and matching ledger when present, then `config.toml`.
+   It expects the absolute deployment path and relative filenames written by `init` and
+   refuses an existing destination. If interrupted, keep the partial destination and the
+   remaining flat files. Compare both with your backup and verify the destination pin.
+   Finish the move by hand without overwriting files, keeping `config.toml` until last.
+   Restoring the flat files alone will not let you retry with an existing destination.
+3. Run `shadenet --network network/sepolia-staging/deployment.json doctor --offline`
+   with your original record. Continue passing that record, or set `SHADENET_NETWORK`
+   to it, to select the network.
+
+`staking-target.json` pins the chain and contract in each managed non-default config
+and cache directory. Use a new network name for another deployment. A record named
+`sepolia` must match the bundled pair. Non-default funding keys stay in the network
+config directory even with an external identity. Overrides still allow the default wallet
+when the resolved chain id and contract match the selected profile. If either differs,
+pass `--key-file`, `SHADENET_REGISTER_KEY` or `--funding-key` explicitly. The automatic
+development signer remains available on a loopback RPC reporting chain id 31337.
+
+Do not move or reset the shared slot cursor. If you tested an unreleased build with namespaced cursors, stop all
+clients and wait for a new protocol epoch before switching back to the shared cursor.
+
+`shadenet register-member` takes a config-root `.registration.lock` and records the
+commitment in `registrations.json` before broadcasting. A failed or abandoned attempt
+can therefore block other networks. To clear a stale reservation, stop all registration
+processes, verify on the recorded chain and contract that the commitment was never
+registered and no pending transaction can still register it, back up the ledger privately,
+and remove only the matching entry from its `registrations` array. If uncertain, keep the reservation and identity. Never delete slot cursors to clear a reservation.
+A shared cursor without a matching target reservation is accepted only for Sepolia with no
+other managed network state. With other network directories but no Sepolia ledger, registration
+can only recover an already active leaf on the bundled contract. Otherwise check each
+relevant chain with `shadenet member-status` before considering a fresh identity. Keep the identity for any live bond. There is no force
+flag: restore a verified target ledger from backup, not a fabricated reservation. The guard scans managed local state, not arbitrary external
+`--identity` or `--config` locations, and does not cover JS `group/register-onchain.mjs`.
 
 ## Safety notes
 

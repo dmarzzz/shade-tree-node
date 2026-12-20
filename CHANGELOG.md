@@ -4,6 +4,35 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### Network-scoped Rust client state (#478)
+
+- New installs isolate config, identity, funding wallet, proxy token and cache by network.
+  Sepolia always uses the flat roots; only non-default networks add `networks/<key>/`. RLN cursors stay flat and shared with JS
+  across networks, preserving the current epoch's budget on upgrade.
+- SDK callers using `Network::from_json` must supply a path-safe network name for config
+  building and slot-path resolution.
+- `shadenet register-member` reserves commitments locally before broadcast to prevent
+  cross-network reuse. See [migration and reservation recovery](crates/README.md#local-state-and-upgrades)
+  for legacy non-default configs, external paths and the limits of the Rust-only guard.
+- Reservations compare chain id and contract, not only the network name. An overridden
+  `--contract`, `SHADENET_GROUP_CONTRACT` or `SHADENET_CHAIN_ID` reads `eth_chainId` before
+  the reservation. Only a resolved pair different from the selected profile rules out the
+  default funding wallet. For that pair use `--key-file`, `SHADENET_REGISTER_KEY` or
+  `--funding-key`, except for the automatic signer on a loopback development chain (31337).
+- Each managed non-default config and cache directory records the chain id and contract it
+  was first used with in `staking-target.json` and refuses another pair. A file record named
+  `sepolia` must carry the bundled chain id and contract.
+- On a non-default network the default funding wallet is `networks/<key>/funding.key`, also
+  with an `--identity` outside the managed directories. Sepolia keeps `funding.key` beside
+  the identity.
+- A Sepolia member with a shared slot cursor and no ledger, after another network directory
+  appeared, is no longer refused before the chain is asked: if the leaf is active on the
+  bundled contract the reservation is recorded and the command exits 0, otherwise it refuses.
+- `shadenet migrate-state` moves a flat `init` installation for a non-default record into
+  its network directory under the registration lock. `version`, `verify-directory`,
+  `fetch-directory`, `select`, `verify-receipt` and `proxy-token` skip implicit config.
+  They still load a file named by `--config` or `SHADENET_CONFIG`.
+
 ### The member lifecycle on a fork of mainnet, in CI (#478 MN1, the last exit criterion)
 
 No contract source and no deployed bytecode changes. Nothing is sent to mainnet by anything here.

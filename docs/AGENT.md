@@ -63,9 +63,11 @@ turns session tickets on. The bond in force comes from the record;
 shadenet register-member --identity ~/.config/shadenet/identity.json
 ```
 
-With no `--key-file` and no `SHADENET_REGISTER_KEY`, the command pays from a **funding wallet**
+For the selected public profile, with no `--key-file` or `SHADENET_REGISTER_KEY`,
+the command pays from a **funding wallet**
 it keeps for this purpose, the way zkAPI's client does: the first run writes an owner-only key
-to `funding.key` next to the identity file (`--funding-key <path>` moves it), then it prints
+to `funding.key` next to the identity file on Sepolia, or in `networks/<key>/` of the config
+directory on another network (`--funding-key <path>` moves it), then it prints
 the wallet's address and one amount to send, the tier's bond plus a gas reserve
 (the smallest of 0.002, 0.004, 0.008 … ETH that covers 1 800 000 gas at the current fee, so
 0.012 ETH in all on Sepolia at quiet fees; what the registration does not spend stays in the
@@ -108,8 +110,10 @@ record's, also when `--contract` or `--rpc-url` names a set or an endpoint of yo
 address can exist on two chains. `SHADENET_CHAIN_ID=<id>` names another chain. The one exception
 is a local development chain, a loopback RPC that reports chain id 31337: a `--contract` of your
 own needs no chain id there, and only there the public Anvil key pays when no key is given. A
-loopback RPC on any other chain (a node of your own for Sepolia or mainnet) gets the funding
-wallet like a remote one. The client's member-set read asks the same question of each RPC it
+loopback RPC on any other chain follows the same rule as a remote one. For registration,
+setting an override still permits the default funding wallet if the resolved chain id and
+contract match the selected profile. If either differs, use `--key-file`, `SHADENET_REGISTER_KEY`
+or an explicit `--funding-key`, except for the automatic development signer above. The client's member-set read asks the same question of each RPC it
 tries and skips one that answers for another chain; `shadenet doctor --rpc` reports it as
 `wrong_chain`.
 
