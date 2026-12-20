@@ -988,6 +988,7 @@ impl Client {
         self.counters.member_fetches.fetch_add(1, Ordering::Relaxed);
         let rln_identifier = self.config.rln_identifier.parse::<u64>().unwrap_or(1);
         let request = key.clone();
+        let fetch_started = std::time::Instant::now();
         let result = tokio::task::spawn_blocking(move || {
             // ADR 0012: try every RPC endpoint in the record's order; the first complete member set
             // wins. A pool that drops history fails closed in `leaves` and the next endpoint is tried.
@@ -1022,6 +1023,7 @@ impl Client {
                     tag = %key.block_tag,
                     live = set.live_count,
                     root = %set.root,
+                    ms = fetch_started.elapsed().as_millis() as u64,
                     "member set fetched"
                 );
                 Ok(Arc::new(set))

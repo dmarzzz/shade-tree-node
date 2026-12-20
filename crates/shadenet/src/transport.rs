@@ -557,6 +557,7 @@ impl Client {
         if request.gateways.is_empty() {
             return Err(Error::NoGateways);
         }
+        let slot_started = Instant::now();
         let message_id = match request.slots {
             SlotPolicy::CrashSafe { cursor } => {
                 let epoch = request.proof.epoch;
@@ -600,7 +601,10 @@ impl Client {
             message_id,
             circuits_dir: request.proof.circuits_dir,
         };
+        let slot_ms = millis(slot_started.elapsed());
+        let prove_started = Instant::now();
         let built = self.prover.prove(proof_input).await?;
+        let prove_ms = millis(prove_started.elapsed());
         let proof = ProofMetadata {
             target: built.target.clone(),
             nullifier: built.nullifier.clone(),
@@ -658,6 +662,7 @@ impl Client {
                 }
                 Err(error) => Err(error),
             };
+            let dial_ms = millis(started.elapsed());
             match dialed {
                 Ok(mut stream) => match tokio::time::timeout(
                     self.ack_timeout,
@@ -680,6 +685,16 @@ impl Client {
                             latency_ms: Some(started.elapsed().as_secs_f64() * 1000.0),
                         });
                         if ack.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+                            tracing::debug!(
+                                kind = if plain_tunnel { "tunnel" } else { "session" },
+                                gateway = %gateway.label(),
+                                slot_ms,
+                                prove_ms,
+                                dial_ms,
+                                ack_ms = millis(started.elapsed()) - dial_ms,
+                                node = %node_timing(&ack),
+                                "admission timing"
+                            );
                             return Ok(Connected {
                                 stream,
                                 gateway,
@@ -777,7 +792,9 @@ impl Client {
         };
         let mut attempts = Vec::with_capacity(1);
         let started = Instant::now();
-        match dialer.dial(gateway).await {
+        let dialed = dialer.dial(gateway).await;
+        let dial_ms = millis(started.elapsed());
+        match dialed {
             Ok(mut stream) => match tokio::time::timeout(
                 self.ack_timeout,
                 exchange_ack(&mut stream, wire.as_bytes()),
@@ -799,6 +816,14 @@ impl Client {
                         latency_ms: Some(started.elapsed().as_secs_f64() * 1000.0),
                     });
                     if ack.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+                        tracing::debug!(
+                            kind = "ticket",
+                            gateway = %gateway.label(),
+                            dial_ms,
+                            ack_ms = millis(started.elapsed()) - dial_ms,
+                            node = %node_timing(&ack),
+                            "admission timing"
+                        );
                         return Ok(Connected {
                             stream,
                             gateway: gateway.clone(),
@@ -837,6 +862,19 @@ impl Client {
                 Err(Error::AllCandidatesFailed { attempts })
             }
         }
+    }
+}
+
+fn millis(span: Duration) -> f64 {
+    (span.as_secs_f64() * 10_000.0).round() / 10.0
+}
+
+/// The node's own phase timings for this request, when its operator echoes them in the ack
+/// (`SHADE_TREE_TIMING_ECHO`); `-` otherwise. Logged beside the client's timings, never acted on.
+fn node_timing(ack: &serde_json::Value) -> String {
+    match ack.get("timing") {
+        Some(timing) if timing.is_object() => timing.to_string().chars().take(512).collect(),
+        _ => "-".into(),
     }
 }
 

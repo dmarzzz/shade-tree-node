@@ -326,7 +326,30 @@ impl ChainSource {
                 let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
                 sources[index].scanned.take()
             };
-            match self.read(contract, scanned).await {
+            let read = self.read(contract, scanned).await;
+            let scan = match &read {
+                Ok(_) if matches!(self.provider, Provider::Light(_)) => "proof",
+                Ok(read) if read.incremental => "incremental",
+                Ok(_) => "full",
+                Err(_) => "unknown",
+            };
+            let result = if read.is_ok() { "ok" } else { "failed" };
+            let took = started.elapsed();
+            if let Some(registry) = &self.registry {
+                registry.observe_with(
+                    "shade_tree_gateway_root_refresh_seconds",
+                    &[("result", result), ("scan", scan)],
+                    took.as_secs_f64(),
+                );
+            }
+            tracing::debug!(
+                source = contract.kind.label(),
+                result,
+                scan,
+                ms = took.as_millis() as u64,
+                "admission root read"
+            );
+            match read {
                 Ok(read) => {
                     healthy += 1;
                     self.record(index, read, started);
@@ -623,7 +646,15 @@ impl ChainSource {
                 "fromBlock": hex_block(cursor),
                 "toBlock": hex_block(end),
             });
-            match self.rpc.call("eth_getLogs", json!([filter])).await {
+            let page = self.rpc.call("eth_getLogs", json!([filter])).await;
+            if let Some(registry) = &self.registry {
+                let result = if page.is_ok() { "ok" } else { "failed" };
+                registry.counter(
+                    "shade_tree_gateway_root_log_pages_total",
+                    &[("result", result)],
+                );
+            }
+            match page {
                 Ok(Value::Array(mut page)) => {
                     logs.append(&mut page);
                     cursor = end.saturating_add(1);

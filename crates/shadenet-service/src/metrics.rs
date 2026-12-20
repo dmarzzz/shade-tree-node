@@ -264,10 +264,15 @@ impl Registry {
     }
 
     pub fn observe(&self, name: &str, seconds: f64) {
+        self.observe_with(name, &[], seconds);
+    }
+
+    /// One histogram sample on the series with these labels.
+    pub fn observe_with(&self, name: &str, labels: &[(&str, &str)], seconds: f64) {
         if !seconds.is_finite() || seconds < 0.0 {
             return;
         }
-        self.update(name, &[], |kind, series| {
+        self.update(name, labels, |kind, series| {
             if kind != Kind::Histogram {
                 return;
             }

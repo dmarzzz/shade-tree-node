@@ -24,6 +24,7 @@ mod metrics;
 mod mpt;
 mod node;
 mod operator;
+mod phases;
 mod receipt;
 mod record;
 mod roots;

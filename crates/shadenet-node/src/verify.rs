@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ark_bn254::Fr;
 use num_bigint::BigUint;
@@ -269,11 +269,37 @@ impl Verifier {
         fr_to_dec(&external_nullifier(epoch, &self.rln_identifier))
     }
 
+    /// [`Self::verify`] plus how long the proof waited for a verifier slot before its pairing
+    /// check started (zero when a cheap check refused it first).
+    pub(crate) async fn verify_timed(
+        &self,
+        envelope: &Value,
+        roots: &HashSet<String>,
+        binding: Binding,
+    ) -> (Result<Verified, Refusal>, Duration) {
+        let mut waited = Duration::ZERO;
+        let verified = self
+            .verify_inner(envelope, roots, binding, &mut waited)
+            .await;
+        (verified, waited)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn verify(
         &self,
         envelope: &Value,
         roots: &HashSet<String>,
         binding: Binding,
+    ) -> Result<Verified, Refusal> {
+        self.verify_timed(envelope, roots, binding).await.0
+    }
+
+    async fn verify_inner(
+        &self,
+        envelope: &Value,
+        roots: &HashSet<String>,
+        binding: Binding,
+        waited: &mut Duration,
     ) -> Result<Verified, Refusal> {
         let proof = &envelope["proof"];
         let snark = &proof["snarkProof"];
@@ -359,11 +385,13 @@ impl Verifier {
             return Err(Refusal::reason("invalid-proof"));
         }
 
+        let queued = Instant::now();
         let _slot = self
             .parallel
             .acquire()
             .await
             .map_err(|_| threw("verifier closed".into()))?;
+        *waited = queued.elapsed();
         let valid = tokio::task::spawn_blocking(move || verify(&key, &parsed, &inputs))
             .await
             .map_err(|e| threw(format!("verifier task: {e}")))?

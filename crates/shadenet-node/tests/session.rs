@@ -446,6 +446,46 @@ fn an_idle_book_closes_and_a_session_proof_counts_as_the_slots_share() {
 }
 
 #[test]
+fn the_timing_echo_adds_the_nodes_phases_to_each_ack_and_is_off_by_default() {
+    let node = Node::spawn(sink(), &[("SHADE_TREE_TIMING_ECHO", "1")]);
+    let session = open_session("research-v2", 5, 7, epoch_now());
+    let opened: Value = serde_json::from_str(&node.ack(&init_envelope(&session))).unwrap();
+    assert_eq!(opened["ok"], true);
+    assert_eq!(
+        opened["session"]["ticketBookDigest"],
+        session.book.ticket_book_digest
+    );
+    let timing = &opened["timing"];
+    assert_eq!(timing["path"], "session");
+    for phase in ["read", "checks", "verify_wait", "verify", "admit", "total"] {
+        assert!(timing[phase].is_number(), "{phase} missing from {timing}");
+    }
+    assert!(
+        timing["verify"].as_f64().unwrap() > 0.0,
+        "the pairing check takes measurable time: {timing}"
+    );
+
+    let target = sink().target();
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let (ack, stream) = node.open(&ticket_envelope(&session, 0, &target, nonce), b"ping");
+    let spent: Value = serde_json::from_str(&ack).unwrap();
+    assert_eq!(spent["ok"], true);
+    assert_eq!(spent["timing"]["path"], "ticket");
+    for phase in ["read", "checks", "admit", "dns", "connect", "total"] {
+        assert!(
+            spent["timing"][phase].is_number(),
+            "{phase} missing from {}",
+            spent["timing"]
+        );
+    }
+    assert!(
+        spent["timing"].get("verify").is_none(),
+        "a ticket carries no proof"
+    );
+    assert_eq!(read_all(stream), b"ok:ping", "the relay is unchanged");
+}
+
+#[test]
 fn sessions_are_unsupported_without_an_identity() {
     let node = Node::spawn(sink(), &[("SHADE_TREE_SESSION_TICKETS", "0")]);
     let session = open_session("research-v1", 4, 6, epoch_now());

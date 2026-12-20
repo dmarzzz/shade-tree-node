@@ -188,6 +188,7 @@ pub struct Config {
     spent_state_file: Option<PathBuf>,
     identity_file: Option<PathBuf>,
     receipts: bool,
+    timing_echo: bool,
     sessions: Option<SessionConfig>,
     egress: egress::Policy,
     bandwidth: Option<u64>,
@@ -556,6 +557,7 @@ impl Config {
             .filter(|raw| !raw.is_empty() && !raw.eq_ignore_ascii_case("off"))
             .map(PathBuf::from);
         let receipts = env_str("RECEIPTS")?.as_deref() == Some("1");
+        let timing_echo = env_str("TIMING_ECHO")?.as_deref() == Some("1");
         let session_tickets = env_str("SESSION_TICKETS")?.as_deref() == Some("1");
         let sessions = if session_tickets {
             Some(SessionConfig {
@@ -792,6 +794,7 @@ impl Config {
             spent_state_file,
             identity_file,
             receipts,
+            timing_echo,
             sessions,
             egress,
             bandwidth: (bandwidth > 0).then_some(bandwidth),
@@ -925,6 +928,11 @@ impl Config {
 
     pub(crate) fn receipts(&self) -> bool {
         self.receipts
+    }
+
+    /// `SHADE_TREE_TIMING_ECHO=1`: acks carry the node's own phase timings for this request.
+    pub(crate) fn timing_echo(&self) -> bool {
+        self.timing_echo
     }
 
     pub(crate) fn sessions(&self) -> Option<&SessionConfig> {

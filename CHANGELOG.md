@@ -4,6 +4,26 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### Where a request spends its time, on both ends
+
+No wire or admission change. A client that does not know the new ack key ignores it.
+
+- The Rust node times every admitted request step by step and reports it to
+  `shade_tree_gateway_phase_seconds{path,phase}`: `read` (accept until the envelope has arrived),
+  `checks`, `verify_wait` (waiting for a verifier slot), `verify`, `admit`, `dns`, `connect`,
+  `ack`, and `total`. The two older histograms are unchanged; `verify_seconds` still includes
+  the queue wait and `upstream_connect_seconds` still includes DNS on a ticket spend, which is
+  why the new series splits them.
+- `SHADE_TREE_TIMING_ECHO=1` (off by default) adds the same numbers to each success reply as
+  `timing`, in milliseconds, so a measurement harness can set the node's clock beside the
+  client's without access to the node.
+- Admission-root reads are timed in `shade_tree_gateway_root_refresh_seconds{result,scan}`, where
+  `scan=full` is a reread of every member log since the deploy block, and each `eth_getLogs` call
+  is counted in `shade_tree_gateway_root_log_pages_total`.
+- The Rust client logs one `admission timing` line per accepted tunnel, session book or ticket at
+  debug level: slot allocation, proof, onion dial, the wait for the ack, and the node's `timing`
+  when it sent one. `member set fetched` carries how long the read took.
+
 ### The member lifecycle on a fork of mainnet, in CI (#478 MN1, the last exit criterion)
 
 No contract source and no deployed bytecode changes. Nothing is sent to mainnet by anything here.
