@@ -6,8 +6,8 @@ in `deny.toml`). Two are under the GNU Lesser General Public License, version 3:
 
 | Crate | Version | License | Source |
 |---|---|---|---|
-| equix | 0.7.1 | LGPL-3.0-only | https://gitlab.torproject.org/tpo/core/arti (crates/equix) |
-| hashx | 0.9.1 | LGPL-3.0-only | https://gitlab.torproject.org/tpo/core/arti (crates/hashx) |
+| equix | 0.8.2 | LGPL-3.0-only | https://gitlab.torproject.org/tpo/core/arti (crates/equix) |
+| hashx | 0.10.1 | LGPL-3.0-only | https://gitlab.torproject.org/tpo/core/arti (crates/hashx) |
 
 They implement the Equi-X proof of work that Tor onion services use for denial-of-service
 defense, and reach the binary through `arti-client`'s `hs-pow-full` feature.
