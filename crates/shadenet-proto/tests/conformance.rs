@@ -19,8 +19,8 @@ use shadenet_proto::{
     request_signal, select_proto_version, sign_receipt, verify_announce, verify_caps_sig,
     verify_directory, verify_directory_threshold, verify_listed_entry, verify_operator_sig,
     verify_receipt, Announce, Caps, CapsValue, Directory, EnvelopeVersion, GatewayEntry, PayCaps,
-    ProtoCaps, RateCaps, Receipt, MAX_ENTRY_WEIGHT, REASON_BAD_VERSION, REASON_NO_MUTUAL_VERSION,
-    REASON_UNSUPPORTED_VERSION,
+    ProtoCaps, RateCaps, Receipt, FUTURE_SKEW, MAX_ENTRY_AGE, MAX_ENTRY_WEIGHT, REASON_BAD_VERSION,
+    REASON_NO_MUTUAL_VERSION, REASON_UNSUPPORTED_VERSION,
 };
 
 /// Load `testdata/vectors.json` relative to this crate's manifest dir.
@@ -2057,6 +2057,40 @@ fn listed_entry_rebuilds_from_its_announce() {
     assert_eq!(derived.caps_sig.as_deref(), Some(s(d, "capsSig")));
     assert_eq!(derived.caps, Some(vector_caps(&v)));
     assert_eq!(derived.health, entry.health);
+}
+
+/// The vector's `nowFuture` sits 601 s before the announce, which a 120 s skew refuses just as
+/// well as the pinned 600 s. Pin the constant and both sides of its boundary (#411).
+#[test]
+fn listed_entry_pins_the_freshness_constants() {
+    let v = vectors();
+    let sv = &v["selfVerifyingEntry"];
+    assert_eq!(Some(MAX_ENTRY_AGE), sv["maxEntryAge"].as_u64());
+    assert_eq!(Some(FUTURE_SKEW), sv["futureSkew"].as_u64());
+    assert_eq!(Some(MAX_ENTRY_WEIGHT), sv["maxEntryWeight"].as_u64());
+
+    let (entry, ann) = self_verifying_entry(&v);
+    let short: String = entry.onion.chars().take(12).collect();
+    let skew = sv["futureSkew"].as_u64().unwrap();
+    assert!(
+        verify_listed_entry(&entry, &ann, Some(ann.ts - skew)).is_ok(),
+        "an announce exactly futureSkew ahead of the clock is accepted"
+    );
+    assert_eq!(
+        verify_listed_entry(&entry, &ann, Some(ann.ts - skew - 1))
+            .unwrap_err()
+            .to_string(),
+        format!("announce-future:{short}.."),
+        "one second further ahead is refused"
+    );
+    let age = sv["maxEntryAge"].as_u64().unwrap();
+    assert!(verify_listed_entry(&entry, &ann, Some(ann.ts + age - 1)).is_ok());
+    assert_eq!(
+        verify_listed_entry(&entry, &ann, Some(ann.ts + age))
+            .unwrap_err()
+            .to_string(),
+        format!("announce-expired:{short}..")
+    );
 }
 
 #[test]

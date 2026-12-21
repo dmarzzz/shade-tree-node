@@ -119,6 +119,68 @@ async function main() {
     const slowOnly = onions(await late.selectCandidates());
     ok(Date.now() - started >= 200 && slowOnly.size === 1 && slowOnly.has(x.onion), "the deadline starts at the first verified canopy, so a slow lone Elder is still waited for");
 
+    // #411: an Elder that answers first with nothing to offer does not start the deadline.
+    for (const [tag, hollow, what] of [
+      ["hollow-empty", canopy(a, now, []), "an empty"],
+      ["hollow-expired", canopy(a, now, [listed(w, { ts: now - 1000, region: "eu" })]), "an all-expired"],
+    ]) {
+      const sel2 = await loadSelection(tag, work, pins);
+      sel2._setElderDeadlineMs(50);
+      sel2._setCanopyFetch(async (elder) => { if (elder === ELDERS[0]) return hollow; await new Promise((r) => setTimeout(r, 300)); return canopyB; });
+      started = Date.now();
+      let healthy = new Set();
+      try { healthy = onions(await sel2.selectCandidates()); } catch { /* an empty fleet fails below */ }
+      ok(Date.now() - started >= 300 && healthy.size === 1 && healthy.has(x.onion), `${what} first canopy does not start the deadline, so the slower healthy Elder is still waited for`);
+    }
+
+    // #411 round 2: each answer is checked once, at its arrival time, and that one result both
+    // decides the deadline and feeds the union. The clock seam moves time while the fetch is in
+    // flight, so these cross the freshness boundaries deterministically, with no real sleeps.
+    console.log("\nclock crossing in transit:");
+    {
+      const transit = await loadSelection("expired-in-transit", work, pins);
+      transit._setElderDeadlineMs(50);
+      let clockMs = now * 1000;
+      transit._setCanopyClock(() => clockMs);
+      // live at dispatch (now < ts + 900), expired on arrival five seconds later
+      const edge = canopy(a, now, [listed(w, { ts: now - 899, region: "eu" })]);
+      transit._setCanopyFetch(async (elder) => {
+        if (elder === ELDERS[0]) { clockMs = (now + 5) * 1000; return edge; }
+        await new Promise((r) => setTimeout(r, 300));
+        return canopyB;
+      });
+      started = Date.now();
+      let healthy = new Set();
+      try { healthy = onions(await transit.selectCandidates()); } catch { /* an empty union fails below */ }
+      ok(Date.now() - started >= 300, "an announce that expired in transit does not start the deadline");
+      ok(healthy.size === 1 && healthy.has(x.onion) && !healthy.has(w.onion), "the slower healthy Elder joins and the expired entry stays out of the union");
+      transit._setCanopyClock(null);
+    }
+    {
+      const skewed = await loadSelection("future-in-transit", work, pins);
+      skewed._setElderDeadlineMs(50);
+      let clockMs = now * 1000;
+      skewed._setCanopyClock(() => clockMs);
+      // past FUTURE_SKEW at dispatch (ts > now + 600), inside it on arrival ten seconds later
+      const ahead = canopy(a, now, [listed(v, { ts: now + 605, region: "eu" })]);
+      let release = null;
+      const held = new Promise((resolve) => { release = resolve; });
+      skewed._setCanopyFetch(async (elder) => {
+        if (elder === ELDERS[0]) { clockMs = (now + 10) * 1000; return ahead; }
+        await held;
+        return canopyB;
+      });
+      const guard = setTimeout(() => release(), 5000);
+      started = Date.now();
+      let got = new Set();
+      try { got = onions(await skewed.selectCandidates()); } catch { /* fails below */ }
+      ok(Date.now() - started < 1000, "an announce that came inside the future skew in transit starts the deadline");
+      ok(got.size === 1 && got.has(v.onion), "and the same checked entry is the one in the union");
+      clearTimeout(guard);
+      release();
+      skewed._setCanopyClock(null);
+    }
+
     console.log("\nlast-known-good cache:");
     const cache = join(work, "cache.lkg.json");
     const writer = await loadSelection("cache-write", work, pins, cache);
