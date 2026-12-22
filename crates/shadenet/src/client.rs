@@ -2887,6 +2887,33 @@ mod tests {
         assert_eq!(client.tier(), crate::profile::LEGACY_DEFAULT_LIMIT);
     }
 
+    #[test]
+    fn explicit_reads_win_over_the_record_behind_a_pinned_onion() {
+        // #250: each override replaces its own value and leaves the rest to the record.
+        let record = crate::Network::bundled("sepolia")
+            .unwrap()
+            .public_profile()
+            .unwrap();
+        let client = pinned(|builder| builder.rpc_url(Some("https://rpc.example".into())));
+        let key = client.member_key(None).unwrap().unwrap();
+        assert_eq!(key.rpc_urls, vec!["https://rpc.example".to_string()]);
+        assert_eq!(key.contract, record.contract);
+        assert_eq!(key.from_block, record.deploy_block);
+        assert_eq!(key.block_tag, "finalized");
+
+        let client = pinned(|builder| {
+            builder
+                .from_block(Some(7))
+                .block_tag(Some("safe".to_string()))
+        });
+        let key = client.member_key(None).unwrap().unwrap();
+        assert_eq!(key.from_block, 7);
+        assert_eq!(key.block_tag, "safe");
+        assert_eq!(key.contract, record.contract);
+        assert_eq!(key.rpc_urls, record.rpc_urls);
+        assert_eq!(key.chain_id, Some(record.chain_id));
+    }
+
     #[tokio::test]
     async fn an_rpc_on_another_chain_is_skipped_for_the_next_one() {
         // #478 MN1: the record's set is read on the record's chain. The first endpoint here

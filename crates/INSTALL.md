@@ -210,7 +210,8 @@ If the operator gives you a static signed canopy directory, replace
 directory.json`. If the operator gives you one pinned node, replace both
 discovery flags with `--onion "$SHADE_TREE_ONION"`. Staked and paid profiles can replace
 `--members members.json` with the operator's `--contract` and `--rpc-url`
-values.
+values. For a staked profile with a deployment record, `--network
+deployment.json` alone supplies both, and the deploy block.
 
 In a second terminal, launch only the agent through that Proxy:
 

@@ -693,7 +693,7 @@ export class ShadeTreeClient {
     // caller's torHost/torPort must reach the env too, or the canopy fetch dials 127.0.0.1:9250.
     if (opts.torHost) process.env.SHADE_TREE_TOR_HOST = String(opts.torHost);
     if (opts.torPort) process.env.SHADE_TREE_TOR_PORT = String(opts.torPort);
-    applyClientNetworkEnv(process.env);
+    applyClientNetworkEnv(process.env, { leafSource: opts.leafSource });
     this.onion = (process.env.SHADE_TREE_ONION || "").replace(/\.onion$/, "") || null;
     this._selection = null;
     // Known gateway protocol range (T-FEAT-11), if the caller learned one out-of-band. null =>

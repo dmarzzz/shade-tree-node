@@ -57,7 +57,7 @@ an environment fallback is listed below; test injection hooks such as
 | --- | --- | --- | --- |
 | `secret` | `SHADE_TREE_SECRET` | required | Locally held enrolled-member secret. |
 | `onion` | `SHADE_TREE_ONION` | none | Pin one node for each tunnel and skip canopy selection. |
-| `network` | `SHADE_TREE_NETWORK` | `sepolia` when no source is explicit | Select a bundled network discovery record. |
+| `network` | `SHADE_TREE_NETWORK` | `sepolia` when no source is explicit | Select a bundled network record, or a path to a `deployment.json`. With `onion` it supplies the member contract, RPC, deploy block and rate policy, and no discovery. |
 | `bootnode` | `SHADE_TREE_BOOTNODE_ONION` | current v4 Sepolia Elder | Elder onion used for dynamic signed-directory discovery. An explicit value requires its matching `dirSigner`. |
 | `directory` | `SHADE_TREE_DIRECTORY` | none | Static signed directory path. Requires `dirSigner`. |
 | `dirSigner` | `SHADE_TREE_DIR_SIGNER` | bundled with the default Elder | Pinned directory signer public key. Explicit discovery must supply its matching signer; there is no trust-on-first-use fallback. |

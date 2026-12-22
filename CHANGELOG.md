@@ -4,6 +4,27 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### JS client: `--onion` with `--network` finds the member set (#250)
+
+- `shade-tree proxy --onion <addr> --network <name or path>` takes the staked contract, RPC list,
+  chain, deploy block, leaf source and rate policy from the record. It used to ignore the record
+  whenever an onion was pinned. The Rust client has done this since #278 and gains tests only.
+- Client commands and the JS SDK accept a path to a `deployment.json`, or its directory, as
+  `--network`, as the Rust client does. Commands that write or serve still take a name only. A path
+  has a separator, a leading dot or a `.json` suffix, and must lead to a regular file.
+- `proxy` and `register-member` accept `--contract` (same as `--group-contract`), and `proxy` accepts
+  `--from-block` or `--deploy-block` (`SHADE_TREE_FROM_BLOCK`). The JS CLI did not map them before.
+- The CLI refuses (exit 2) an empty `--network`, and a `--contract` or `--group-contract` that is
+  empty or not an address or comma list of addresses, before it resolves a record. An empty
+  `--network=` used to select the default network without saying so.
+- An explicit `SHADE_TREE_FROM_BLOCKS` counts only for the contracts it names. The record adds the
+  deploy blocks of its other contracts; it used to add none.
+- Explicit values win one by one. An explicit contract that is not the record's gets the record's
+  rate policy and nothing else. A record that gives no contract, RPC or deploy block is an error,
+  not a fallback to `members.json`, a local RPC or a scan from block 0.
+- Behaviour change: a pinned client that names a network and proves from the default
+  `group/members.json` must now say so with `--leaf-source invited` or `SHADE_TREE_MEMBERS_FILE`.
+
 ### The member lifecycle on a fork of mainnet, in CI (#478 MN1, the last exit criterion)
 
 No contract source and no deployed bytecode changes. Nothing is sent to mainnet by anything here.
