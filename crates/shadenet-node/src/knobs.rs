@@ -5,6 +5,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::spare;
+
 pub(crate) const GATEWAY_PORT: u16 = 8443;
 pub(crate) const TOR_SOCKS_PORT: u16 = 9050;
 const DEFAULT_WEIGHT: &str = "100";
@@ -47,6 +49,15 @@ pub(crate) const KNOBS: &[Knob] = &[
     Knob { key: "bandwidth", env: "SHADENET_BANDWIDTH", what: "bytes per second this node relays in total, both directions (k or m suffix); unset or 0 = unlimited", default: Some("") },
     Knob { key: "egress_jitter_ms", env: "SHADENET_EGRESS_JITTER_MS", what: "each tunnel waits a random 0..N ms before its first response bytes return; unset or 0 = off", default: Some("") },
     Knob { key: "canary", env: "SHADENET_CANARY", what: "reputation canary: on | off (drains the node while probes from its address are challenged)", default: Some("off") },
+    Knob { key: "spare", env: "SHADENET_SPARE", what: "spare-bandwidth mode: on | off (new sessions only while the household connection is quiet)", default: Some("") },
+    Knob { key: "spare_signal", env: "SHADENET_SPARE_SIGNAL", what: "household usage: file:/path the router hook rewrites, or interface:<name> for this host's own counters; unset = none", default: Some("") },
+    Knob { key: "spare_quiet_below", env: "SHADENET_SPARE_QUIET_BELOW", what: "household bytes per second that count as quiet (k or m suffix); 128k unless set", default: Some("") },
+    Knob { key: "spare_busy_above", env: "SHADENET_SPARE_BUSY_ABOVE", what: "household bytes per second that pause new sessions; four times spare_quiet_below unless set", default: Some("") },
+    Knob { key: "spare_quiet_seconds", env: "SHADENET_SPARE_QUIET_SECONDS", what: "how long it must stay quiet before new sessions, 10..86400; 600 unless set", default: Some("") },
+    Knob { key: "spare_stale_seconds", env: "SHADENET_SPARE_STALE_SECONDS", what: "age at which a reading no longer counts, 10..3600 and below spare_quiet_seconds; 60 unless set", default: Some("") },
+    Knob { key: "spare_hours", env: "SHADENET_SPARE_HOURS", what: "local quiet hours used without a signal, e.g. 23:00-07:00, comma-separated; unset = stay paused", default: Some("") },
+    Knob { key: "spare_hours_bandwidth", env: "SHADENET_SPARE_HOURS_BANDWIDTH", what: "bytes per second for sessions admitted on quiet hours; 256k unless set", default: Some("") },
+    Knob { key: "spare_monthly_gb", env: "SHADENET_SPARE_MONTHLY_GB", what: "GB this node may move over the line per UTC month, then it closes until the next; unset or 0 = no cap", default: Some("") },
     Knob { key: "region", env: "SHADENET_REGION", what: "coarse region bucket advertised: na sa eu af as oc aq unknown", default: Some("") },
     Knob { key: "metrics", env: "SHADENET_METRICS", what: "Prometheus port on loopback, or off", default: Some("9101") },
     Knob { key: "log", env: "SHADENET_LOG", what: "log format json | pretty | text, with an optional :level", default: Some(DEFAULT_LOG) },
@@ -83,6 +94,7 @@ pub(crate) struct Knobs {
     pub(crate) bandwidth: String,
     pub(crate) egress_jitter: String,
     pub(crate) canary: String,
+    pub(crate) spare: spare::Raw,
     pub(crate) region: String,
     pub(crate) metrics: String,
     pub(crate) log: String,
@@ -134,6 +146,9 @@ impl Knobs {
         push("bandwidth", Some(self.bandwidth.clone()));
         push("egress_jitter_ms", Some(self.egress_jitter.clone()));
         push("canary", Some(self.canary.clone()));
+        for (_, key, value) in self.spare.fields() {
+            push(key, Some(value.to_string()));
+        }
         push("region", Some(self.region.clone()));
         push("metrics", Some(self.metrics.clone()));
         push("log", Some(self.log.clone()));
@@ -431,6 +446,20 @@ pub(crate) fn resolve(
     if !matches!(canary.as_str(), "on" | "off") {
         errors.push(format!("canary: on or off (got {canary})"));
     }
+    let spare = spare::Raw {
+        enabled: get("spare"),
+        signal: get("spare_signal"),
+        quiet_below: get("spare_quiet_below"),
+        busy_above: get("spare_busy_above"),
+        quiet_seconds: get("spare_quiet_seconds"),
+        stale_seconds: get("spare_stale_seconds"),
+        hours: get("spare_hours"),
+        hours_bandwidth: get("spare_hours_bandwidth"),
+        monthly_gb: get("spare_monthly_gb"),
+    };
+    if let Err(problems) = spare.parse() {
+        errors.extend(problems);
+    }
     let deny_file = optional("deny_file");
     if deny_file
         .as_deref()
@@ -509,6 +538,7 @@ pub(crate) fn resolve(
             bandwidth,
             egress_jitter,
             canary,
+            spare,
             region,
             metrics,
             log,
@@ -694,6 +724,8 @@ mod tests {
                 ("SHADENET_BANDWIDTH", "fast"),
                 ("SHADENET_CANARY", "maybe"),
                 ("SHADENET_DENY_FILE", "blocklist.txt"),
+                ("SHADENET_SPARE", "on"),
+                ("SHADENET_SPARE_HOURS", "night"),
             ]),
             &BTreeMap::new(),
         );
@@ -715,6 +747,7 @@ mod tests {
             "bandwidth: bytes per second with an optional k or m suffix, 0 = unlimited (got fast)",
             "canary: on or off (got maybe)",
             "deny_file: must be an absolute path",
+            "spare_hours: HH:MM-HH:MM in local time, comma-separated (got night)",
         ] {
             assert!(text.contains(needle), "missing {needle:?} in {text}");
         }
@@ -745,6 +778,7 @@ mod tests {
         assert_eq!(home.knobs.bandwidth, "2m");
         assert_eq!(home.knobs.canary, "on");
         assert_eq!(home.sources["canary"], "profile home");
+        assert!(!home.knobs.spare.is_on(), "spare bandwidth is opt-in");
         assert!(home
             .knobs
             .display_rows()

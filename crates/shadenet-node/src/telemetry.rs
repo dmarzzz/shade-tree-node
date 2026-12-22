@@ -16,6 +16,7 @@ use shadenet_service::metrics::Registry;
 use shadenet_service::torhttp::{self, Request, Socks};
 
 use crate::receipt::Signer;
+use crate::spare::Meter;
 
 pub(crate) const COUNTER_SCHEMA: &str = "shade-tree-relay-counter-v1";
 pub(crate) const REPORT_STATE_SCHEMA: &str = "shade-tree-relay-report-state-v1";
@@ -107,15 +108,34 @@ impl Counter {
 }
 
 /// Where relayed payload bytes are counted: the two Prometheus counters, and the telemetry
-/// counter when the operator turned it on.
+/// counter and the spare-bandwidth meter when the operator turned them on.
 pub(crate) struct Traffic {
     registry: Arc<Registry>,
     counter: Option<Arc<Counter>>,
+    meter: Option<Arc<Meter>>,
 }
 
 impl Traffic {
     pub(crate) fn new(registry: Arc<Registry>, counter: Option<Arc<Counter>>) -> Self {
-        Self { registry, counter }
+        Self {
+            registry,
+            counter,
+            meter: None,
+        }
+    }
+
+    pub(crate) fn metered(mut self, meter: Option<Arc<Meter>>) -> Self {
+        self.meter = meter;
+        self
+    }
+
+    /// Charge the operator's monthly data cap for `bytes` about to be forwarded, and return how
+    /// many of them may be. Without a cap that is all of them.
+    pub(crate) async fn grant(&self, bytes: usize) -> usize {
+        match &self.meter {
+            Some(meter) => meter.grant(bytes).await,
+            None => bytes,
+        }
     }
 
     pub(crate) fn add(&self, direction: Direction, bytes: usize) {
@@ -131,6 +151,9 @@ impl Traffic {
         self.registry.counter_add(name, &[], bytes);
         if let Some(counter) = &self.counter {
             counter.add(direction, bytes);
+        }
+        if let Some(meter) = &self.meter {
+            meter.add(bytes);
         }
     }
 }

@@ -140,7 +140,8 @@ The knobs, all optional except the record (`shadenet-node help` lists them; the 
 blocklist file), `SHADENET_WEIGHT` (how much traffic lands here), `SHADENET_CONNS` / `SHADENET_SESSIONS` /
 `SHADENET_BANDWIDTH` (concurrent tunnels, live session books, bytes per second), `SHADENET_EGRESS_JITTER_MS`
 (a random wait before each tunnel's first response bytes, off unless set), `SHADENET_CANARY` (drain
-while probes from this address are challenged), `SHADENET_PROFILE` (`home` presets those five for a
+while probes from this address are challenged), `SHADENET_SPARE` and `SHADENET_SPARE_*` (new sessions only while
+the household connection is quiet, [below](#spare-bandwidth-mode)), `SHADENET_PROFILE` (`home` presets those five for a
 residential connection; see [HOME-NODE.md](HOME-NODE.md)), `SHADENET_REGION`, `SHADENET_METRICS` (loopback port or off), `SHADENET_LOG`,
 `SHADENET_OPERATOR_KEY_FILE` or `SHADENET_OPERATOR` + `SHADENET_OPERATOR_SIG`, `SHADENET_POW`. The same
 keys work in `/state/node.toml`. Any `SHADE_TREE_*` variable set explicitly still wins, so the
@@ -159,6 +160,91 @@ the volume, `docker volume rm shadenet-node` forgets it). `docker exec shadenet-
 stops announcing while open tunnels finish; `touch /state/draining` (the drain flag) announces
 `draining: true` and turns `/readyz` to 503 until the file is removed. The heartbeat's series
 (`shade_tree_heartbeat_*`) are on the node's own metrics port. Compose recipe: `examples/node/compose.yml`.
+
+### Spare-bandwidth mode
+
+Off by default. With `SHADENET_SPARE=on` the node takes new sessions only while the connection it
+shares is quiet. It needs to be told what the household is using, because a node behind a router
+sees only its own traffic. Two sources, both named explicitly:
+
+- **A router feed** (`SHADENET_SPARE_SIGNAL=file:/signal/wan.json`). A hook you run reads the WAN
+  port's byte counters and rewrites one small JSON file every few seconds:
+
+  ```json
+  {"ts": 1790000000, "rxBytes": 123456789, "txBytes": 23456789}
+  ```
+
+  `ts` is unix seconds. A hook that already has rates writes `downBytesPerSecond` and
+  `upBytesPerSecond` instead, averaged since its previous write. Write a temporary file and rename
+  it over the old one, and in Docker mount the directory, not the file, or the rename is not seen.
+  Keep the clocks of both machines in sync: a timestamp more than 5 seconds ahead counts as an
+  error. The feed has to be a regular file; a symlink or a FIFO is refused.
+
+  On a Linux router, or any host that can read the router's counters, the hook can be:
+
+  ```bash
+  while sleep 5; do
+    s=/sys/class/net/eth0/statistics
+    printf '{"ts":%s,"rxBytes":%s,"txBytes":%s}' "$(date +%s)" "$(cat $s/rx_bytes)" "$(cat $s/tx_bytes)" \
+      > /signal/wan.json.tmp && mv /signal/wan.json.tmp /signal/wan.json
+  done
+  ```
+
+- **This host's interface** (`SHADENET_SPARE_SIGNAL=interface:eth0`, Linux). Right only when all
+  household traffic crosses that interface, so when this host is the router. In a container it is
+  the container's own interface.
+
+The node subtracts its own relay traffic (payload plus an estimated 10% overhead) from the
+figures. If your feed already leaves the node out, add `"includesNode": false`. Traffic of
+other Tor processes or of the node's own chain reads counts as household traffic.
+
+**When it admits.** After the household rate has stayed below `SHADENET_SPARE_QUIET_BELOW` for
+`SHADENET_SPARE_QUIET_SECONDS`, with the feed still being rewritten at the end of that window.
+**When it pauses.** At the first reading at or above
+`SHADENET_SPARE_BUSY_ABOVE`; the signal is read every 5 seconds. Between the two thresholds
+nothing changes, which keeps a rate near one of them from flipping the node.
+
+**Without a usable signal** the node stays paused, unless `SHADENET_SPARE_HOURS` names quiet hours
+such as `23:00-07:00`. Those are local time: set `TZ` in the container, which is UTC otherwise.
+Sessions admitted on the schedule share `SHADENET_SPARE_HOURS_BANDWIDTH` (256 KiB/s). A configured
+signal that is missing, malformed or whose counters went backwards stops counting at once; a file
+that is merely no longer rewritten stops counting when its last reading is stale. The schedule
+stands in only after the signal has been missing for the whole quiet window. A reading always beats
+the schedule.
+
+**What a pause does.** New tunnels and new session books are refused `upstream:relay-paused`
+before the proof is checked, and the node announces `draining` so clients prefer other nodes.
+The Rust client tries one other node after this refusal, which costs it a second proof slot. The
+JavaScript client carries a plain tunnel's proof on to the next node, but with session tickets on a
+refused new book fails that request. Open tunnels continue at the rate they started with, and a live session book
+(90 seconds at most) may still spend its tickets, so usage falls off and does not stop at once.
+`/readyz` stays 200, because a paused node is healthy.
+
+**Data caps.** `SHADENET_SPARE_MONTHLY_GB` is the hard stop: at the cap open tunnels close as well,
+and nothing is admitted until the next UTC month. The count is an estimate of both crossings of
+the line, so set it below your provider's figure. Bytes are charged before they are forwarded, and
+the usage file is written ahead in steps of 8 MB, so a crash can over-count by up to 8 MB and never
+under-count. If that file cannot be written, the node closes its tunnels and refuses work (state
+`data-cap`, with an error in the log) until a write succeeds; it tries again every 5 seconds. The
+`bandwidth`, `conns` and `sessions` limits apply in every state.
+
+```bash
+docker run ... -e SHADENET_PROFILE=home -e SHADENET_SPARE=on \
+  -e SHADENET_SPARE_SIGNAL=file:/signal/wan.json -v /srv/wan-signal:/signal:ro \
+  -e SHADENET_SPARE_HOURS=01:00-06:30 -e TZ=America/Denver \
+  -e SHADENET_SPARE_MONTHLY_GB=200 ...
+```
+
+`shadenet-node check` prints the resolved plan and warns when the signal cannot be read.
+`shadenet-node status` shows a `spare` object with the state (`quiet`, `quiet-hours`, `busy`,
+`settling`, `signal-missing`, `outside-hours`, `data-cap`), and the `shade_tree_spare_*` series are
+on the metrics port.
+
+**Privacy.** The node reads two totals and inspects no packets or devices. The household rate is
+on the loopback metrics port and in no log line. Two things do leave the machine: the
+`draining` flag in the public directory shows when the node is paused, and with a signal that
+follows when your household is active. If that matters to you, use quiet hours alone, which show
+only the schedule.
 
 ### Fresh box, one command (systemd, no container)
 

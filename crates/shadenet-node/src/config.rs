@@ -33,6 +33,7 @@ use crate::knobs::{self, Knobs, KNOBS};
 use crate::light;
 use crate::record::{self, Record};
 use crate::session;
+use crate::spare;
 use crate::tally;
 use crate::telemetry;
 use crate::verify::ArtifactSet;
@@ -193,6 +194,7 @@ pub struct Config {
     bandwidth: Option<u64>,
     egress_jitter: Option<Duration>,
     canary: Option<canary::Settings>,
+    spare: Option<(spare::Settings, Option<PathBuf>)>,
     metrics_port: u16,
     drain_file: PathBuf,
     heartbeat: Option<heartbeat::Settings>,
@@ -767,6 +769,7 @@ impl Config {
             urls: canary_urls,
             interval: Duration::from_secs(canary_interval),
         });
+        let spare = spare_mode(vars)?;
 
         Ok(Self {
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
@@ -797,6 +800,7 @@ impl Config {
             bandwidth: (bandwidth > 0).then_some(bandwidth),
             egress_jitter: (egress_jitter > 0).then_some(Duration::from_millis(egress_jitter)),
             canary,
+            spare,
             metrics_port,
             drain_file,
             heartbeat,
@@ -956,6 +960,11 @@ impl Config {
 
     pub(crate) fn take_canary(&mut self) -> Option<canary::Settings> {
         self.canary.take()
+    }
+
+    /// The spare-bandwidth mode and the file its monthly count is kept in.
+    pub(crate) fn take_spare(&mut self) -> Option<(spare::Settings, Option<PathBuf>)> {
+        self.spare.take()
     }
 
     pub(crate) fn take_heartbeat(&mut self) -> Option<heartbeat::Settings> {
@@ -1176,6 +1185,43 @@ fn pay_advert(vars: &Vars) -> Result<Option<PayCaps>, Error> {
         chain: Some(format!("eip155:{chain_id}")),
         tiers: Some(tiers),
     }))
+}
+
+/// `SHADE_TREE_SPARE*`: the spare-bandwidth mode. Every problem is a startup error.
+fn spare_mode(vars: &Vars) -> Result<Option<(spare::Settings, Option<PathBuf>)>, Error> {
+    let text = |name: &str| -> Result<String, Error> { Ok(vars.get(name)?.unwrap_or_default()) };
+    let raw = spare::Raw {
+        enabled: text("SPARE")?,
+        signal: text("SPARE_SIGNAL")?,
+        quiet_below: text("SPARE_QUIET_BELOW")?,
+        busy_above: text("SPARE_BUSY_ABOVE")?,
+        quiet_seconds: text("SPARE_QUIET_SECONDS")?,
+        stale_seconds: text("SPARE_STALE_SECONDS")?,
+        hours: text("SPARE_HOURS")?,
+        hours_bandwidth: text("SPARE_HOURS_BANDWIDTH")?,
+        monthly_gb: text("SPARE_MONTHLY_GB")?,
+    };
+    let bad = |message: String| Error::Setting {
+        name: "SHADE_TREE_SPARE",
+        message,
+    };
+    let ignored = raw.ignored();
+    if !ignored.is_empty() {
+        tracing::warn!(
+            "{} set but spare is off, so nothing enforces it",
+            ignored.join(", ")
+        );
+    }
+    let Some(settings) = raw.parse().map_err(|problems| bad(problems.join("; ")))? else {
+        return Ok(None);
+    };
+    let file = non_empty_text(vars.get("SPARE_STATE_FILE")?).map(PathBuf::from);
+    if settings.monthly_bytes.is_some() && file.is_none() {
+        return Err(bad(
+            "SHADE_TREE_SPARE_MONTHLY_GB needs SHADE_TREE_SPARE_STATE_FILE, the file that keeps the month's count across restarts".into(),
+        ));
+    }
+    Ok(Some((settings, file)))
 }
 
 /// The fleet tally (`makeConfiguredFleetTally`): off without peers; a bad token or peer list
@@ -1713,6 +1759,32 @@ mod tests {
             from_record(Some("1"), unnamed),
             Some((1, "SHADE_TREE_CHAIN_ID"))
         );
+    }
+
+    #[test]
+    fn the_spare_mode_is_off_unless_asked_for_and_a_cap_needs_its_file() {
+        let mode = |pairs: &[(&str, &str)]| {
+            let map = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            spare_mode(&Vars::Derived(map)).map_err(|e| e.to_string())
+        };
+        assert_eq!(mode(&[]), Ok(None));
+        assert_eq!(mode(&[("SHADE_TREE_SPARE", "off")]), Ok(None));
+        let on = ("SHADE_TREE_SPARE", "on");
+        assert!(mode(&[on]).unwrap().is_some());
+        let cap = ("SHADE_TREE_SPARE_MONTHLY_GB", "5");
+        assert!(mode(&[on, cap])
+            .unwrap_err()
+            .contains("needs SHADE_TREE_SPARE_STATE_FILE"));
+        let file = ("SHADE_TREE_SPARE_STATE_FILE", "/state/usage.json");
+        let (settings, path) = mode(&[on, cap, file]).unwrap().unwrap();
+        assert_eq!(settings.monthly_bytes, Some(5_000_000_000));
+        assert_eq!(path, Some(PathBuf::from("/state/usage.json")));
+        assert!(mode(&[on, ("SHADE_TREE_SPARE_HOURS", "night")])
+            .unwrap_err()
+            .contains("spare_hours"));
     }
 
     #[test]

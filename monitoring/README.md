@@ -25,7 +25,7 @@ Files:
 | `shade_tree_bootnode_connections` | gauge | none | `packages/node/bootnode/server.mjs` |
 | `shade_tree_gateway_tunnels_total` | counter | `result` (pass\|drop), `reason` (on drop) | `packages/node/gateway/gateway.mjs` |
 | `shade_tree_gateway_slashes_total` | counter | none | `packages/node/gateway/gateway.mjs` |
-| `shade_tree_gateway_tunnel_closes_total` | counter | `reason` (idle-timeout\|payload-limit\|upstream-error) | `packages/node/gateway/gateway.mjs` (separate from `tunnels_total` because these tunnels already counted as pass) |
+| `shade_tree_gateway_tunnel_closes_total` | counter | `reason` (idle-timeout\|payload-limit\|upstream-error\|data-cap; the last from the Rust node only) | `packages/node/gateway/gateway.mjs` (separate from `tunnels_total` because these tunnels already counted as pass) |
 | `shade_tree_gateway_active_tunnels` | gauge | none | `packages/node/gateway/gateway.mjs` |
 | `shade_tree_gateway_connections` | gauge | none | `packages/node/gateway/gateway.mjs` |
 | `shade_tree_gateway_agent_to_destination_payload_bytes_total` | counter | none | `packages/node/gateway/gateway.mjs` |
@@ -50,6 +50,14 @@ Files:
 | `shade_tree_canary_probes_total` | counter | `outcome` (`clean`, `challenged`, `unknown`) | `crates/shadenet-node/src/canary.rs` (reputation canary probes from the node's own address) |
 | `shade_tree_canary_challenged` | gauge | none | `crates/shadenet-node/src/canary.rs` (1 when the latest round was blocked or challenged) |
 | `shade_tree_canary_drained` | gauge | none | `crates/shadenet-node/src/canary.rs` (1 while the canary holds the drain flag) |
+| `shade_tree_spare_admitting` | gauge | none | `crates/shadenet-node/src/spare.rs` (1 while new sessions are admitted; only with `SHADE_TREE_SPARE=on`, like the rest of `shade_tree_spare_*`) |
+| `shade_tree_spare_state` | gauge | `state` (quiet\|quiet-hours\|busy\|settling\|signal-missing\|outside-hours\|data-cap) | `crates/shadenet-node/src/spare.rs` (1 for the current state) |
+| `shade_tree_spare_transitions_total` | counter | `to` (admitting\|paused) | `crates/shadenet-node/src/spare.rs` (pauses and resumes) |
+| `shade_tree_spare_refusals_total` | counter | `work` (tunnel\|session\|ticket) | `crates/shadenet-node/src/spare.rs` (refused while paused; not part of `shade_tree_gateway_tunnels_total`, so a pause does not trip the drop-rate alerts) |
+| `shade_tree_spare_signal_up` | gauge | none | `crates/shadenet-node/src/spare.rs` (0 when the household signal is missing or stale) |
+| `shade_tree_spare_household_bytes_per_second` | gauge | none | `crates/shadenet-node/src/spare.rs` (busier direction, this node's relay traffic removed; 0 without a fresh signal) |
+| `shade_tree_spare_month_used_bytes` | gauge | none | `crates/shadenet-node/src/spare.rs` (estimated line bytes this UTC month) |
+| `shade_tree_spare_month_limit_bytes` | gauge | none | `crates/shadenet-node/src/spare.rs` (the monthly cap) |
 | `shade_tree_gateway_blocklist_hosts` | gauge | none | `crates/shadenet-node/src/egress.rs` (hosts loaded from `SHADE_TREE_EGRESS_DENY_FILE`) |
 | `shade_tree_alert_webhook_total` | counter | `result` (sent\|failed) | `packages/node/lib/alerts.mjs` (gateway + heartbeat, when a webhook is set) |
 | `shade_tree_registrar_payments_total` | counter | `protocol` (unknown\|x402\|mpp), `result` (challenged\|inserted\|replayed\|rejected\|failed), bounded `reason` on non-success outcomes | `packages/node/payments/registrar.mjs` |

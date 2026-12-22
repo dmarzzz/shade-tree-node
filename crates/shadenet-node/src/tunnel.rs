@@ -151,21 +151,35 @@ impl TokenBucket {
 /// what the node draws from the host's connection (`SHADE_TREE_BANDWIDTH_BYTES_PER_SECOND`).
 pub(crate) struct Cap {
     bucket: Mutex<TokenBucket>,
+    /// A wider cap the same bytes also count against.
+    parent: Option<Arc<Cap>>,
 }
 
 impl Cap {
     /// `bytes_per_second`, with one second's worth of burst.
     pub(crate) fn new(bytes_per_second: u64) -> Self {
+        Self::under(bytes_per_second, None)
+    }
+
+    /// A cap inside `parent`: its bytes draw from both buckets and wait for the slower one, so
+    /// the node-wide ceiling holds over tunnels on either cap.
+    pub(crate) fn under(bytes_per_second: u64, parent: Option<Arc<Cap>>) -> Self {
         Self {
             bucket: Mutex::new(TokenBucket::new(bytes_per_second, bytes_per_second)),
+            parent,
         }
     }
 
     fn delay(&self, bytes: usize) -> Duration {
-        self.bucket
+        let own = self
+            .bucket
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take(bytes)
+            .take(bytes);
+        match &self.parent {
+            Some(parent) => own.max(parent.delay(bytes)),
+            None => own,
+        }
     }
 }
 
@@ -215,6 +229,8 @@ pub(crate) enum Close {
     ClientError,
     /// The session book closed or the stream hit its hard cap.
     Session,
+    /// The operator's monthly data cap was reached (`SHADE_TREE_SPARE_MONTHLY_GB`).
+    DataCap,
 }
 
 impl Close {
@@ -226,6 +242,7 @@ impl Close {
             Self::UpstreamError => "upstream-error",
             Self::ClientError => "client-error",
             Self::Session => "session",
+            Self::DataCap => "data-cap",
         }
     }
 }
@@ -233,6 +250,8 @@ impl Close {
 enum Pump {
     Eof,
     Limit,
+    /// The monthly data cap did not cover the whole chunk.
+    DataCap,
     Failed,
 }
 
@@ -361,6 +380,7 @@ pub(crate) async fn relay(
         joined = pumps.join_next() => match joined {
             None | Some(Ok((_, Pump::Eof))) => Close::Peer,
             Some(Ok((_, Pump::Limit))) => Close::PayloadLimit,
+            Some(Ok((_, Pump::DataCap))) => Close::DataCap,
             Some(Ok((Direction::AgentToDestination, Pump::Failed))) => Close::ClientError,
             Some(Ok((Direction::DestinationToAgent, Pump::Failed))) => Close::UpstreamError,
             Some(Err(_)) => Close::ClientError,
@@ -414,10 +434,17 @@ async fn pump(
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
-                if writer.write_all(&pending[..allowed]).await.is_err() {
+                // Charged after the wait and before the write: tunnels running side by side can
+                // never forward more than the month has left.
+                let granted = traffic.grant(allowed).await;
+                if writer.write_all(&pending[..granted]).await.is_err() {
                     return (direction, Pump::Failed);
                 }
-                traffic.add(counted, allowed);
+                traffic.add(counted, granted);
+                if granted < allowed {
+                    let _ = writer.flush().await;
+                    return (direction, Pump::DataCap);
+                }
                 activity.touch();
                 if let Some(shaping) = &shaping {
                     shaping.touch();
@@ -472,6 +499,17 @@ mod tests {
         assert!(
             wait >= Duration::from_millis(400) && wait <= Duration::from_millis(600),
             "{wait:?}"
+        );
+    }
+
+    #[test]
+    fn a_cap_under_another_draws_from_both() {
+        let line = Arc::new(Cap::new(1000));
+        let narrow = Cap::under(100, Some(Arc::clone(&line)));
+        assert!(narrow.delay(1000) >= Duration::from_secs(8), "its own rate");
+        assert!(
+            line.delay(500) >= Duration::from_millis(400),
+            "the bytes also used up the node-wide burst"
         );
     }
 

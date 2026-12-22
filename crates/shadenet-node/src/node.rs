@@ -38,6 +38,7 @@ use crate::record;
 use crate::roots::Roots;
 use crate::session;
 use crate::slash::{self, SlashConfig, Slasher};
+use crate::spare::{self, Spare, Work};
 use crate::spent::{Admission, Share, SpentSet};
 use crate::status::{self, Status};
 use crate::tally::Tally;
@@ -69,6 +70,7 @@ struct Shared {
     spent: Arc<SpentSet>,
     budget: Arc<Budget>,
     cap: Option<Arc<tunnel::Cap>>,
+    spare: Option<Arc<Spare>>,
     receipts: Option<Arc<receipt::Signer>>,
     sessions: Option<Sessions>,
     registry: Arc<Registry>,
@@ -353,10 +355,33 @@ impl ShadeNode {
         let telemetry_counter = config
             .relay_counter()
             .map(|path| Arc::new(telemetry::Counter::new(path.clone())));
-        let traffic = Arc::new(Traffic::new(
-            Arc::clone(&registry),
-            telemetry_counter.clone(),
-        ));
+        let cap = config
+            .bandwidth_bytes_per_second()
+            .map(|rate| Arc::new(tunnel::Cap::new(rate)));
+        let (spare, spare_engine) = match config.take_spare() {
+            Some((settings, usage_file)) => {
+                tracing::info!("spare bandwidth: ON, {}", settings.describe());
+                if settings.never_admits() {
+                    tracing::warn!("spare bandwidth: neither a signal nor quiet hours are configured; this node stays paused");
+                }
+                let (spare, mut engine) = spare::build(
+                    settings,
+                    usage_file,
+                    cap.clone(),
+                    Arc::clone(&registry),
+                    status_file.clone(),
+                )
+                .map_err(Error::Operator)?;
+                // the first state is known before the first announce and the first connection
+                engine.tick().await;
+                (Some(spare), Some(engine))
+            }
+            None => (None, None),
+        };
+        let traffic = Arc::new(
+            Traffic::new(Arc::clone(&registry), telemetry_counter.clone())
+                .metered(spare.as_ref().map(|spare| spare.meter())),
+        );
         let tally = match config.take_tally() {
             Some(settings) => {
                 let listener =
@@ -391,6 +416,7 @@ impl ShadeNode {
                     Arc::clone(identity),
                     Arc::clone(&registry),
                     Arc::clone(&drain_flag),
+                    spare.as_ref().map(|spare| spare.paused()),
                 )
                 .map_err(|message| Error::Setting {
                     name: "SHADE_TREE_BOOTNODE_ONION",
@@ -469,9 +495,8 @@ impl ShadeNode {
             slasher,
             spent: Arc::clone(&spent),
             budget,
-            cap: config
-                .bandwidth_bytes_per_second()
-                .map(|rate| Arc::new(tunnel::Cap::new(rate))),
+            cap,
+            spare,
             receipts,
             sessions,
             registry: Arc::clone(&registry),
@@ -492,6 +517,9 @@ impl ShadeNode {
             background.spawn(Arc::clone(&sessions.books).sweep());
         }
         background.spawn(spent.flush_periodically());
+        if let Some(engine) = spare_engine {
+            background.spawn(engine.run());
+        }
         if let Some(counter) = telemetry_counter {
             background.spawn(counter.flush_periodically());
         }
@@ -687,6 +715,9 @@ impl ShadeNode {
         })
         .await;
         shared.spent.flush().await;
+        if let Some(spare) = &shared.spare {
+            spare.flush();
+        }
         if let Some(mut tor) = tor_child {
             if outcome.is_ok() {
                 tor.stop().await;
@@ -976,12 +1007,29 @@ fn count_close(shared: &Shared, close: Close) {
         Close::IdleTimeout => "idle-timeout",
         Close::PayloadLimit => "payload-limit",
         Close::UpstreamError => "upstream-error",
+        Close::DataCap => "data-cap",
         Close::Peer | Close::ClientError | Close::Session => return,
     };
     shared.registry.counter(
         "shade_tree_gateway_tunnel_closes_total",
         &[("reason", reason)],
     );
+}
+
+/// The cap a tunnel starting now relays under, for its whole life.
+fn tunnel_cap(shared: &Shared) -> Option<Arc<tunnel::Cap>> {
+    match &shared.spare {
+        Some(spare) => spare.cap(),
+        None => shared.cap.clone(),
+    }
+}
+
+/// Relay to the end, or to the operator's monthly data cap.
+async fn bounded(shared: &Shared, relay: impl std::future::Future<Output = Close>) -> Close {
+    match &shared.spare {
+        Some(spare) => spare.bound(relay).await,
+        None => relay.await,
+    }
 }
 
 /// Serve one accepted connection. `admitted` is the accept loop's decision on the connection
@@ -1036,6 +1084,20 @@ async fn serve(
         )
         .await;
         return;
+    }
+    // Before the proof is verified or its nullifier recorded: a pause costs no proof work.
+    if let Some(spare) = &shared.spare {
+        let work = if envelope.get("session").is_some() {
+            Work::Session
+        } else if envelope.get("ticket").is_some() {
+            Work::Ticket
+        } else {
+            Work::Tunnel
+        };
+        if !spare.admit(work) {
+            refuse(&mut stream, &refusal(spare::REASON_RELAY_PAUSED, &[])).await;
+            return;
+        }
     }
     if envelope.get("session").is_some() || envelope.get("ticket").is_some() {
         let Some(sessions) = &shared.sessions else {
@@ -1182,19 +1244,19 @@ async fn serve(
     if !write_line(&mut stream, &ack).await {
         return;
     }
-    let close = tunnel::relay(
+    let relay = tunnel::relay(
         stream,
         upstream,
         early,
         hold,
         shared.config.idle_timeout(),
         None,
-        shared.cap.clone(),
+        tunnel_cap(&shared),
         None,
         Arc::clone(&shared.traffic),
         tunnel::draw_response_jitter(shared.config.egress_jitter(), shared.config.idle_timeout()),
-    )
-    .await;
+    );
+    let close = bounded(&shared, relay).await;
     count_close(&shared, close);
     tracing::debug!(reason = close.label(), "tunnel closed");
 }
@@ -1531,19 +1593,19 @@ async fn ticket_spend(
         books.stream_closed(&reservation);
         return;
     }
-    let close = tunnel::relay(
+    let relay = tunnel::relay(
         stream,
         upstream,
         early,
         hold,
         shared.config.idle_timeout(),
         Some(Arc::clone(&reservation.shaping)),
-        shared.cap.clone(),
+        tunnel_cap(shared),
         Some(cancel),
         Arc::clone(&shared.traffic),
         tunnel::draw_response_jitter(shared.config.egress_jitter(), shared.config.idle_timeout()),
-    )
-    .await;
+    );
+    let close = bounded(shared, relay).await;
     count_close(shared, close);
     tracing::debug!(reason = close.label(), "tunnel closed");
     if close == Close::PayloadLimit {
