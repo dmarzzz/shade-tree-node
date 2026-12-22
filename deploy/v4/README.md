@@ -103,6 +103,11 @@ ANSIBLE_CONFIG=deploy/v4/ansible/ansible.cfg \
   deploy/v4/ansible/playbook.yml
 ```
 
+The playbook rolls one host at a time, in inventory order, and stops at the first host that fails.
+List Elders before nodes: a node is done only once every Elder Tree has accepted its heartbeat, so on
+a first deployment a node listed ahead of its Elder times out. A playbook of your own that uses the
+role needs `serial: 1` too.
+
 ## What the role enforces
 
 - Ubuntu 24.04+, a credential-free repository, and the exact reviewed commit.
@@ -116,7 +121,14 @@ ANSIBLE_CONFIG=deploy/v4/ansible/ansible.cfg \
   inbound allow rules abort the play for an operator decision.
 - A non-secret reconciliation fingerprint. The marker is written only after source, services,
   environment, listener, and identity postflight checks pass, so an unchanged second run is a
-  no-op. Set `shade_tree_force_reconcile=true` for a deliberate repair run.
+  no-op. Set `shade_tree_force_reconcile=true` for a deliberate repair run. A Tor restart that an
+  interrupted run left pending, or a stopped `tor@default`, runs the bootstrap again regardless.
+- Tor keeps running through a roll unless its torrc or an onion key changed. When it must restart,
+  a serving node announces `draining` for `shade_tree_tor_drain_seconds` (420) first and stays
+  draining until `scripts/onion-ready.mjs` passes. If that wait times out, the play fails and the
+  node stays draining; run the play again, and the run that passes ends the drain. With
+  `shade_tree_wait_ready=false` the role never ends a drain: check the onion yourself, then run
+  `shade-tree-node drain off`, or set `shade_tree_tor_drain_seconds=0` as well.
 
 ## Remaining external blockers
 

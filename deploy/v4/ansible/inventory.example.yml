@@ -1,6 +1,8 @@
 ---
 # Copy outside the repository, replace the placeholder, and keep provider addresses out of
 # network records and commits. The preflight intentionally refuses a pending deployment record.
+# Hosts roll one at a time in this order. List Elders first: a node is done only once every Elder
+# Tree has accepted its heartbeat.
 shade_tree_v4:
   hosts:
     replace-with-inventory-host:

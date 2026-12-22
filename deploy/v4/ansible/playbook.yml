@@ -1,6 +1,9 @@
 ---
 - name: Reconcile a pinned Shade Tree Protocol v4 host
   hosts: shade_tree_v4
+  # One host at a time: the role ends by waiting until clients can reach the host, and a host that
+  # fails stops the play, so the rest of the fleet keeps serving (issue #254).
+  serial: 1
   gather_facts: true
   become: true
   roles:

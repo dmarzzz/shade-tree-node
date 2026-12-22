@@ -58,7 +58,9 @@ After `bootstrap.sh` returns, inside the container:
    actually serving, not merely "active".
 4. The gateway is **accepting TCP on `127.0.0.1:8443`** (it is a raw TCP proxy, not
    HTTP, so this is a connect check, not a request).
-5. **Best-effort:** dial the bootnode onion over Tor SOCKS
+5. The second, unchanged `bootstrap.sh` run left Tor running: `tor@default` has the same systemd
+   `InvocationID` before and after it (issue #254).
+6. **Best-effort:** dial the bootnode onion over Tor SOCKS
    (`curl --socks5-hostname 127.0.0.1:9050 http://<onion>/health`). Reported, **not**
    required to pass — see coverage note.
 
