@@ -134,7 +134,10 @@ try {
   writeFileSync(path, "{not json");
   assert.throws(() => makeSpentStatePersister(mk(), { path }).load(), /cannot restore/);
   assert.equal(makeSpentStatePersister(mk(), { path: join(dir, "absent.json") }).load(), 0);
-  assert.throws(() => c.importState({ version: 2, entries: [] }), /unsupported/);
+  // Rust pins this fixture to its actual post-commit, pre-compaction snapshot.
+  // The journal holds an additional admission that this gateway cannot recover.
+  const walSnapshot = new URL("../../../testdata/spent-v2.json", import.meta.url);
+  assert.throws(() => makeSpentStatePersister(mk(), { path: walSnapshot }).load(), /unsupported or oversized spent snapshot/);
 
   // Path resolution.
   assert.equal(spentStatePath({ SHADE_TREE_SPENT_STATE_FILE: "off" }), null);
