@@ -10,6 +10,8 @@
 # or Tor Browser 9150) via SHADE_TREE_TOR_PORT and skip running this at all.
 
 SocksPort 9260
+# The client uses the control port only when SHADE_TREE_TOR_CONTROL_PORT names it (docs/CLIENTS.md).
+# It can reconfigure this Tor: keep it on loopback with cookie auth.
 ControlPort 9261
 CookieAuthentication 1
 

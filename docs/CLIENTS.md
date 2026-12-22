@@ -156,6 +156,38 @@ its pinned signer. A direct SDK import or `node packages/node/client/shim.mjs` b
 can reach the local-development `tor/hs/hostname` fallback, so treat a missing signer there as a
 configuration error too.
 
+### A silent directory server on a cold dial
+
+To reach an onion for the first time, Tor fetches its descriptor from one of the onion's directory
+servers. If that server never answers, Tor asks no other until the dial has timed out after 120 s,
+although the node is up. If the client may use the control port of its own Tor, it does not wait
+that long:
+
+```bash
+SHADE_TREE_TOR_PORT=9260 SHADE_TREE_TOR_CONTROL_PORT=9261 shade-tree-node proxy
+```
+
+`tor/torrc.client` opens that port, and `scripts/run-client.sh` sets the variable when it starts
+that Tor. While a dial waits with no descriptor and the newest request is 5 s old
+(`SHADE_TREE_HSFETCH_STEP_MS`), the client sends Tor `HSFETCH <onion>`. Tor then asks a responsible
+server it has not asked recently. This stops when a descriptor arrives, when no unasked server is
+left, when the dial ends, or after 50 s. The client's dial and its 120 s timeout do not change. If
+every server was asked and none has the descriptor, Tor can fail the dial sooner than that, and the
+client retries as usual.
+
+- It is off unless the variable is set. Leave it unset for a Tor you do not run for this client
+  (system Tor, Tor Browser).
+- The control port can reconfigure Tor. Keep it on loopback with `CookieAuthentication 1`. The
+  client uses no other kind of auth, never sends the cookie itself, and ignores the setting when
+  `SHADE_TREE_TOR_HOST` is not a loopback address. It must run as a user that can read the cookie,
+  and the cookie file must not be a symlink.
+- If the port is missing or refuses the client, dials work as they do without it.
+  `SHADE_TREE_LOG_LEVEL=debug` shows why a watch ended.
+- It covers dials to nodes. The fetch of the canopy from an Elder Tree has its own 20 s timeout and
+  retries, and does not use it.
+- The Rust client below embeds Arti, which has no control port and puts its own timeout on each
+  directory server. The setting does not apply there.
+
 ## Option C: self-contained Rust proxy (embedded Arti)
 
 Use the Rust live binary when an agent or generic server should consume a local

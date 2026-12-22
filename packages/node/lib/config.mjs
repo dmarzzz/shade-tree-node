@@ -134,6 +134,13 @@ export function isPortOrOff(v) {
   return n >= 0 && n <= 65535;
 }
 
+// SHADE_TREE_HSFETCH_STEP_MS: 1000..30000. The same bounds as packages/node/client/hsfetch.mjs, which
+// this pure module does not import; config.selftest.mjs holds the two together.
+export function isHsfetchStepMs(v) {
+  const s = String(v).trim();
+  return /^\d+$/.test(s) && Number(s) >= 1000 && Number(s) <= 30000;
+}
+
 // An http(s)/ws(s) URL (SHADE_TREE_RPC_URL). Uses the URL parser, then pins the protocol so a bare
 // host or a file: path is rejected.
 export function isUrl(v) {
@@ -353,6 +360,8 @@ export const ROLE_SPECS = {
       ["SHADE_TREE_DIR_SIGNER", isEd25519PubHexList, `${P_ED} (or up to eight, comma-separated: one per Elder Tree)`],
       ["SHADE_TREE_SHIM_PORT", isPort, P_PORT],
       ["SHADE_TREE_TOR_PORT", isPort, P_PORT],
+      ["SHADE_TREE_TOR_CONTROL_PORT", isPortOrOff, P_PORT0],   // #422: the client Tor's control port
+      ["SHADE_TREE_HSFETCH_STEP_MS", isHsfetchStepMs, "must be an integer in 1000..30000 (milliseconds)"],
       // T-FEAT-7 leaf discovery: which sets to look for this member's leaf in (after members.json).
       ["SHADE_TREE_GROUP_CONTRACT", isEthAddressList, P_ADDRLIST],
       ["SHADE_TREE_PAID_ACCESS_CONTRACT", isEthAddress, P_ADDR],
