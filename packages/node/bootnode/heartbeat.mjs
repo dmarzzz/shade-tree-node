@@ -82,15 +82,18 @@ const M = {
   attempts: metrics.counter("shade_tree_heartbeat_attempts_total", "Heartbeat cycles by bounded outcome=accepted|rejected|egress-unhealthy|transport-error."),
   lastSuccess: metrics.gauge("shade_tree_heartbeat_last_success_timestamp_seconds", "Unix timestamp of the last accepted heartbeat."),
   egressUp: metrics.gauge("shade_tree_heartbeat_egress_check_up", "1 when the latest local egress check succeeded, 0 when it failed."),
-  // ADR 0012 fan-out: how many Elder Trees this heartbeat announces to, and how many accepted the
-  // latest cycle. accepted < total while the fleet is healthy means one Elder is unreachable.
+  // ADR 0012 fan-out: how many Elder Trees this heartbeat announces to, and how many accepted it
+  // in their latest answer. Both counts move as each answer arrives (makeElderTally). accepted +
+  // pending < total while the fleet is healthy means one Elder refuses or is unreachable.
   eldersTotal: metrics.gauge("shade_tree_heartbeat_elders_total", "Elder Trees this heartbeat announces to (ADR 0012)."),
-  eldersAccepted: metrics.gauge("shade_tree_heartbeat_elders_accepted", "Elder Trees that accepted the latest heartbeat cycle."),
+  eldersAccepted: metrics.gauge("shade_tree_heartbeat_elders_accepted", "Elder Trees whose latest answer accepted the heartbeat."),
+  eldersPending: metrics.gauge("shade_tree_heartbeat_elders_pending", "Elder Trees that have not answered yet since the heartbeat started or resumed after an egress outage."),
   // Operator drain flag (lib/drain.mjs): 1 while the node announces `draining: true`.
   draining: metrics.gauge("shade_tree_heartbeat_draining", "1 while the operator drain flag is set and announced in the signed caps."),
 };
 M.eldersTotal.set(0);
 M.eldersAccepted.set(0);
+M.eldersPending.set(0);
 M.lastSuccess.set(0);
 
 function writeLog(logger, level, message, fields, legacyMessage = message) {
@@ -403,7 +406,9 @@ const REJECTION_FIXES = {
 };
 export function rejectionFix(err) { return REJECTION_FIXES[String(err)] || null; }
 
-export function makeBeat({ announce, egress, enabled = egressCheckEnabled(), log = heartbeatLog, now = () => Date.now() } = {}) {
+// With a `tally` (makeElderTally) the tick records the standing of Elder number `elder` in it,
+// before it logs the outcome, so a log hook or a scrape never sees an acceptance the count lacks.
+export function makeBeat({ announce, egress, enabled = egressCheckEnabled(), log = heartbeatLog, now = () => Date.now(), tally = null, elder = 0 } = {}) {
   // An Elder that refuses answers HTTP 4xx with { ok: false, err }; the transport throws that,
   // so turn it back into the reply it is. Logging it as a transport failure sent operators to
   // look at Tor while the Elder was saying `not-staked`.
@@ -415,9 +420,15 @@ export function makeBeat({ announce, egress, enabled = egressCheckEnabled(), log
     }
   };
   return async () => {
+    let sent = false;     // the egress check let this tick's announce go out
+    let answered = false; // this tick's answer is in the tally
+    const record = (accepted) => { if (!answered) { answered = true; tally?.answered(elder, accepted); } };
+    const send = () => { sent = true; tally?.announcing(); return announceOrRefusal(); };
     try {
-      const r = await announceIfHealthy({ announce: announceOrRefusal, egress, enabled, log });
-      if (r && r.skipped) { M.attempts.inc({ outcome: "egress-unhealthy" }); return r; }
+      const r = await announceIfHealthy({ announce: send, egress, enabled, log });
+      // Only our own egress gate skips: a `skipped` in an Elder's reply is just a malformed answer.
+      if (!sent) { tally?.skipped(); M.attempts.inc({ outcome: "egress-unhealthy" }); return r; }
+      record(r?.ok === true);
       if (!r || typeof r !== "object" || Array.isArray(r)) {
         M.attempts.inc({ outcome: "rejected" });
         writeLog(log, "warn", "heartbeat rejected", { reason: "malformed-response" }, "announce rejected: malformed response from bootnode (will retry next interval)");
@@ -434,6 +445,8 @@ export function makeBeat({ announce, egress, enabled = egressCheckEnabled(), log
       }
       return r.ok === true ? r : { ok: false, err: r.err };
     } catch (e) {
+      // An egress check that throws sent nothing, so no Elder refused.
+      if (sent) record(false); else tally?.skipped();
       M.attempts.inc({ outcome: "transport-error" });
       writeLog(log, "warn", "heartbeat transport failed; will retry", { reason: "transport-error" }, `announce failed: ${e.message} (will retry next interval)`);
       return { failed: true, err: e.message };
@@ -441,41 +454,78 @@ export function makeBeat({ announce, egress, enabled = egressCheckEnabled(), log
   };
 }
 
+// Run `run` one call at a time. A call made while one is in flight asks for one more run after it,
+// shared by every such caller, so a late answer can never land on top of a newer cycle's.
+function oneAtATime(run) {
+  let running = null;
+  let next = null;
+  const start = () => {
+    // deferred by a microtask so `running` is set before `run` can call back in here
+    running = Promise.resolve().then(run).finally(() => { running = null; });
+    return running;
+  };
+  return () => {
+    if (next) return next;
+    if (!running) return start();
+    next = running.catch(() => {}).then(() => { next = null; return start(); });
+    return next;
+  };
+}
+
+// Every Elder's latest answer, published as it arrives. Counting only at the end of a cycle made
+// `status` report 0 acceptances for as long as the slowest Elder took (#428). In later cycles an
+// Elder's previous answer stands until its next one, so the gauges do not dip on every announce.
+// A standing is "pending" (no answer yet), "accepted", "not-accepted" (refused or unreachable) or
+// "skipped" (the egress check failed, nothing was sent).
+export function makeElderTally(total) {
+  const elders = Array(total).fill("pending");
+  const count = (standing) => elders.filter((s) => s === standing).length;
+  const publish = () => { M.eldersAccepted.set(count("accepted")); M.eldersPending.set(count("pending")); };
+  M.eldersTotal.set(total);
+  publish();
+  return {
+    // Announces are going out: an Elder skipped by an egress outage is awaited again.
+    announcing() { elders.forEach((s, i) => { if (s === "skipped") elders[i] = "pending"; }); publish(); },
+    answered(i, accepted) { elders[i] = accepted ? "accepted" : "not-accepted"; publish(); },
+    skipped() { elders.fill("skipped"); publish(); },
+    counts: () => ({ accepted: count("accepted"), pending: count("pending"), total }),
+  };
+}
+
 // ADR 0012 fan-out: one egress check, then one announce per Elder Tree, in parallel, each
 // classified and logged exactly as a single-Elder tick is (tagged with the Elder's prefix). The
 // cycle is `ok` when at least one Elder accepted: the node is listed somewhere and the relay
-// report may follow. Per-Elder outcomes ride in `results` and the two gauges, so one dead Elder
+// report may follow. Per-Elder outcomes ride in `results` and the gauges, so one dead Elder
 // is visible without failing the cycle. NEVER throws, like makeBeat.
-export function makeFanoutBeat({ bootnodes, announce, egress, enabled = egressCheckEnabled(), log = heartbeatLog, now = () => Date.now() } = {}) {
+export function makeFanoutBeat({ bootnodes, announce, egress, enabled = egressCheckEnabled(), log = heartbeatLog, now = () => Date.now(), tally = makeElderTally(bootnodes.length) } = {}) {
   const tagged = (bootnode) => {
     const tag = `${bootnode.slice(0, 16)}..onion`;
     if (typeof log === "function") return (s) => log(`[${tag}] ${s}`);
     return new Proxy({}, { get: (_, level) => (message, fields) => log?.[level]?.(message, { ...fields, elder: tag }) });
   };
-  const beats = bootnodes.map((bootnode) => makeBeat({ announce: () => announce(bootnode), egress: async () => ({ healthy: true }), enabled: false, log: tagged(bootnode), now }));
-  M.eldersTotal.set(bootnodes.length);
+  const beats = bootnodes.map((bootnode, elder) => makeBeat({ announce: () => announce(bootnode), egress: async () => ({ healthy: true }), enabled: false, log: tagged(bootnode), now, tally, elder }));
   return async () => {
     if (enabled) {
       let r;
       try { r = await egress(); }
       catch (e) {
         M.egressUp.set(0);
-        M.eldersAccepted.set(0);
+        tally.skipped();
         M.attempts.inc({ outcome: "transport-error" });
         writeLog(log, "warn", "heartbeat transport failed; will retry", { reason: "transport-error" }, `announce failed: ${e.message} (will retry next interval)`);
         return { failed: true, err: e.message };
       }
       M.egressUp.set(r.healthy ? 1 : 0);
       if (!r.healthy) {
-        M.eldersAccepted.set(0);
+        tally.skipped();
         M.attempts.inc({ outcome: "egress-unhealthy" });
         writeLog(log, "warn", "egress check failed; skipping heartbeat", { reason: "egress-unhealthy" }, `egress DOWN (${r.target} ${r.reason}); SKIP announce; gateway ages out of the bootnode via TTL`);
         return { skipped: true, egress: r };
       }
     }
+    tally.announcing();
     const results = await Promise.all(beats.map((beat) => beat()));
     const accepted = results.filter((r) => r && r.ok === true);
-    M.eldersAccepted.set(accepted.length);
     const perElder = results.map((r, i) => ({ bootnode: bootnodes[i], ...(r || {}) }));
     if (accepted.length === 0) {
       const first = results.find((r) => r && (r.err || r.failed)) || {};
@@ -505,7 +555,7 @@ export async function runHeartbeat({
   const op = operator ?? await resolveOperator(id.onion, env);
   writeLog(log, "info", "heartbeat configured", { intervalSec, authMode: op.operator ? "staked-operator" : "onion-only" }, `heartbeat: ${id.onion.slice(0, 16)}..onion -> ${bootnode.slice(0, 16)}..onion every ${intervalSec}s${op.operator ? ` (operator ${op.operator.slice(0, 10)}..)` : " (onion-only)"}`);
   if (bootnodes.length > 1) writeLog(log, "info", "heartbeat fan-out configured", { elders: bootnodes.length }, `heartbeat: announcing to ${bootnodes.length} Elder Trees (${bootnodes.map((b) => b.slice(0, 16) + "..onion").join(", ")})`);
-  M.eldersTotal.set(bootnodes.length);
+  const tally = makeElderTally(bootnodes.length);
   const enabled = egressCheckEnabled(env);
   writeLog(log, "info", "egress self-check configured", { enabled, target: enabled ? EGRESS_CHECK_TARGET : "disabled" }, enabled
     ? `egress self-check: ON (metadata-only TCP connect to ${EGRESS_CHECK_TARGET} before each announce; SKIP announce if DOWN). Disable with SHADE_TREE_EGRESS_CHECK=0`
@@ -513,10 +563,12 @@ export async function runHeartbeat({
   // Caps are rebuilt per beat so the drain flag (lib/drain.mjs) can flip between beats; with the
   // flag off the object is exactly what a single build produced before (the selftest pins it).
   const drainPath = drainFilePath(env);
+  let started = false;
   const drain = makeDrainWatcher({ path: drainPath, pollMs: drainPollMs(env), onChange: (on) => {
     M.draining.set(on ? 1 : 0);
     writeLog(log, "info", on ? "drain flag set; announcing draining" : "drain flag cleared; announcing normal", { draining: on, path: drainPath }, on ? `draining: ON (${drainPath} exists) -- announcing now; clients deprioritise this node` : "draining: OFF -- announcing now");
-    beatNow().catch(() => {});
+    // A flag already set at startup is carried by the first beat; only a later flip needs its own.
+    if (started) beat().catch(() => {});
   } });
   const capsFor = () => buildGatewayCaps(env, { gatewayOnion: id.onion, draining: drain.state() });
   const caps = capsFor();
@@ -528,19 +580,21 @@ export async function runHeartbeat({
   if (caps?.pay) writeLog(log, "debug", "payment offer advertised", { protocols: caps.pay.protocols, port: caps.pay.port }, `payment advert: protocols=${caps.pay.protocols.join(",")} port=${caps.pay.port}${caps.pay.onion ? " onion=" + caps.pay.onion.slice(0, 16) + ".." : " (this onion)"}`);
 
   const announceBeat = bootnodes.length > 1
-    ? makeFanoutBeat({ bootnodes, announce: (elder) => announce({ id, bootnode: elder, op, weight, torHost, torPort, caps: capsFor() }), egress: () => egress(), enabled, log })
+    ? makeFanoutBeat({ bootnodes, announce: (elder) => announce({ id, bootnode: elder, op, weight, torHost, torPort, caps: capsFor() }), egress: () => egress(), enabled, log, tally })
     : makeBeat({
       announce: () => announce({ id, bootnode, op, weight, torHost, torPort, caps: capsFor() }),
       egress: () => egress(),
       enabled,
       log,
+      tally,
     });
   const relayEnabled = env.SHADE_TREE_RELAY_TELEMETRY === "1";
   const counterPath = env.SHADE_TREE_RELAY_TELEMETRY_STATE || join(HERE, "../../..", "tor", "hs", "relay-telemetry.local.json");
   const reportStatePath = env.SHADE_TREE_RELAY_REPORT_STATE || join(HERE, "../../..", "tor", "hs", "relay-report.local.json");
-  const beat = async () => {
+  // The interval and a drain flip share this one beat: they never overlap (the Rust node's loop
+  // awaits each beat the same way).
+  const beat = oneAtATime(async () => {
     const result = await announceBeat();
-    if (bootnodes.length === 1) M.eldersAccepted.set(result?.ok === true ? 1 : 0);
     // Bind reports to an already-authenticated live announcement: only report after this cycle's
     // /announce was accepted. Telemetry remains best-effort and cannot make the liveness heartbeat
     // fail; the Elder independently verifies the onion signature and live registry membership.
@@ -553,14 +607,13 @@ export async function runHeartbeat({
       }
     }
     return result;
-  };
-  // An immediate beat on a drain transition; `beat` is hoisted by the closure above.
-  async function beatNow() { return beat(); }
+  });
   drain.start();
   M.draining.set(drain.state() ? 1 : 0);
+  started = true;
   const first = await beat();
   const timer = schedule(beat, intervalSec * 1000);
-  return { beat, first, timer, id: { onion: id.onion }, op: { operator: op.operator }, caps, capsFor, drain, relayTelemetry: relayEnabled, bootnodes };
+  return { beat, first, timer, id: { onion: id.onion }, op: { operator: op.operator }, caps, capsFor, drain, relayTelemetry: relayEnabled, bootnodes, tally };
 }
 
 async function main() {

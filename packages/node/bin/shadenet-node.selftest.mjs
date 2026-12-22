@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { verifyOperatorSig } from "../bootnode/announce.mjs";
-import { heartbeatListing, probeElders } from "../lib/node-supervisor.mjs";
+import { heartbeatListing, listingNote, probeElders } from "../lib/node-supervisor.mjs";
 import { recordDrift } from "../lib/network-record.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -90,9 +90,21 @@ try {
     assert.equal((await cli(["status", "--quiet"])).code, 1, "a stopped node is not running"); }
   // status reads the Elder listing from the heartbeat's metrics; probe lines come from parsed /health
   { const l = heartbeatListing("# HELP x\nshade_tree_heartbeat_elders_accepted 0\nshade_tree_heartbeat_elders_total 2\nshade_tree_heartbeat_last_success_timestamp_seconds 0\n");
-    assert.deepEqual(l, { eldersAccepted: 0, eldersTotal: 2, lastAcceptedAt: null });
+    assert.deepEqual(l, { eldersAccepted: 0, eldersPending: null, eldersTotal: 2, lastAcceptedAt: null });
     assert.equal(heartbeatListing("shade_tree_heartbeat_elders_accepted 2\nshade_tree_heartbeat_elders_total 2\nshade_tree_heartbeat_last_success_timestamp_seconds 1791191700.779\n").lastAcceptedAt, "2026-10-05T09:15:00.779Z");
     assert.equal(heartbeatListing("nothing here"), null);
+    // #428: an announce in progress is not a refused one
+    const note = (accepted, pending, total) => listingNote(heartbeatListing(`shade_tree_heartbeat_elders_accepted ${accepted}\nshade_tree_heartbeat_elders_pending ${pending}\nshade_tree_heartbeat_elders_total ${total}\n`));
+    assert.equal(note(0, 2, 2), "announce in progress: 0 of 2 Elder Trees accepted, 2 pending");
+    assert.equal(note(1, 1, 2), "announce in progress: 1 of 2 Elder Trees accepted, 1 pending");
+    assert.equal(note(0, 1, 2), "announce in progress: 0 of 2 Elder Trees accepted, 1 pending, 1 did not accept (`docker logs` shows each Elder's answer)");
+    assert.match(note(0, 0, 2), /^no Elder Tree lists this node yet \(0 of 2 accepted the last announce\)/);
+    assert.match(listingNote(l), /0 of 2 accepted the last announce/, "a heartbeat without the pending gauge");
+    assert.equal(note(1, 0, 2), null); assert.equal(note(2, 0, 2), null);
+    // a scrape between the Rust node's two gauge writes counts one Elder in both
+    assert.equal(note(2, 1, 2), null, "2 of 2 accepted is never still pending");
+    assert.equal(note(1, 2, 2), "announce in progress: 1 of 2 Elder Trees accepted, 1 pending");
+    assert.equal(heartbeatListing("shade_tree_heartbeat_elders_accepted 2\nshade_tree_heartbeat_elders_pending 1\nshade_tree_heartbeat_elders_total 2\n").eldersPending, 0);
     const lines = await probeElders([{ onion: "a".repeat(56) + ".onion" }, { onion: "b".repeat(56) + ".onion" }],
       async (onion) => { if (onion.startsWith("b")) throw new Error("timeout"); return { ok: true, count: 4, admission: "stake", commit: "190d6433bd7a" }; });
     assert.equal(lines[0].level, "ok"); assert.match(lines[0].what, /4 live node\(s\), admission stake, commit 190d643/);

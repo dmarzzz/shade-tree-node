@@ -619,13 +619,8 @@ fn status(quiet: bool) -> Result<bool, Error> {
             }
         }
         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
-        if let Some(listing) = &listed {
-            if listing.get("eldersAccepted") == Some(&json!(0.0)) {
-                log(&format!(
-                    "no Elder Tree lists this node yet (0 of {} accepted the last announce); `docker logs` shows each Elder's answer on the `heartbeat rejected` lines",
-                    listing.get("eldersTotal").and_then(Value::as_f64).unwrap_or(0.0)
-                ));
-            }
+        if let Some(note) = listed.as_ref().and_then(status::listing_note) {
+            log(&note);
         }
     }
     Ok(running)

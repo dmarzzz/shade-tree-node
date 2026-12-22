@@ -124,6 +124,11 @@ docker run -d --name shadenet-node --restart unless-stopped \
 docker exec shadenet-node shadenet-node status   # "listed": Elders that accepted
 ```
 
+`listed` counts each Elder's latest answer as it arrives. While an Elder has not answered since the
+node started, or since announces resumed after an egress outage, it is in `eldersPending` and
+`status` says `announce in progress: 1 of 2 Elder Trees accepted, 1 pending`: wait and run it again.
+`no Elder Tree lists this node yet` means no Elder accepted and none is pending.
+
 The hardening flags are the ones `examples/node/compose.yml` sets: no privilege escalation, no
 capabilities, a read-only root with `/tmp` in memory, a memory cap and bounded logs. The node needs
 none of what they take away. One bond backs every onion an operator signs; the key file is read

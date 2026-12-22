@@ -3,6 +3,7 @@
 //! real configuration as signed capabilities. An Elder's entry is soft state with a TTL, so a
 //! node that stops announcing ages out on its own; that is what `retire` relies on.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -291,6 +292,77 @@ pub(crate) fn rejection_fix(err: &str) -> Option<&'static str> {
     }
 }
 
+/// Where one Elder stands with this node.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// No answer yet since the heartbeat started or resumed after an egress outage.
+    Pending,
+    Accepted,
+    /// Refused, or never reached.
+    NotAccepted,
+    /// The egress check failed, so nothing was sent.
+    Skipped,
+}
+
+/// Every Elder's latest answer, published as it arrives. Counting only at the end of a cycle
+/// made `status` report 0 acceptances for as long as the slowest Elder took (#428). In later
+/// cycles an Elder's previous answer stands until its next one, so the gauges do not dip each
+/// time the node announces again.
+struct Tally<'a> {
+    registry: &'a Registry,
+    elders: Vec<Standing>,
+}
+
+impl<'a> Tally<'a> {
+    fn new(registry: &'a Registry, elders: usize) -> Self {
+        let tally = Self {
+            registry,
+            elders: vec![Standing::Pending; elders],
+        };
+        tally.publish();
+        tally
+    }
+
+    /// Announces are going out: an Elder skipped by an egress outage is awaited again.
+    fn announcing(&mut self) {
+        for standing in &mut self.elders {
+            if *standing == Standing::Skipped {
+                *standing = Standing::Pending;
+            }
+        }
+        self.publish();
+    }
+
+    fn answered(&mut self, elder: usize, accepted: bool) {
+        self.elders[elder] = if accepted {
+            Standing::Accepted
+        } else {
+            Standing::NotAccepted
+        };
+        self.publish();
+    }
+
+    fn skipped(&mut self) {
+        self.elders.fill(Standing::Skipped);
+        self.publish();
+    }
+
+    fn count(&self, wanted: Standing) -> usize {
+        self.elders.iter().filter(|s| **s == wanted).count()
+    }
+
+    /// Accepted goes first: a scrape between the two writes may count an Elder twice, which
+    /// `status` clamps, but never sees an acceptance as a refusal.
+    fn publish(&self) {
+        for (name, standing) in [
+            ("shade_tree_heartbeat_elders_accepted", Standing::Accepted),
+            ("shade_tree_heartbeat_elders_pending", Standing::Pending),
+        ] {
+            self.registry.gauge(name, &[], self.count(standing) as f64);
+        }
+    }
+}
+
 pub(crate) struct Heartbeat {
     settings: Settings,
     signer: Arc<Signer>,
@@ -344,7 +416,8 @@ impl Heartbeat {
             &[],
             bootnodes.len() as f64,
         );
-        registry.gauge("shade_tree_heartbeat_elders_accepted", &[], 0.0);
+        // the first announce is still ahead: every Elder is pending
+        Tally::new(&registry, bootnodes.len());
         registry.gauge(
             "shade_tree_heartbeat_last_success_timestamp_seconds",
             &[],
@@ -423,7 +496,8 @@ impl Heartbeat {
                 "drain flag set; announcing draining"
             );
         }
-        let first = self.beat().await;
+        let mut tally = Tally::new(&self.registry, self.settings.bootnodes.len());
+        let first = self.beat(&mut tally).await;
         tracing::info!(
             first = match first {
                 Beat::Accepted => "accepted",
@@ -435,7 +509,7 @@ impl Heartbeat {
         loop {
             tokio::select! {
                 () = tokio::time::sleep(self.settings.interval) => {
-                    self.beat().await;
+                    self.beat(&mut tally).await;
                 }
                 changed = draining.changed() => {
                     if changed.is_err() {
@@ -448,7 +522,7 @@ impl Heartbeat {
                     } else {
                         tracing::info!(draining = false, "drain flag cleared; announcing normal");
                     }
-                    self.beat().await;
+                    self.beat(&mut tally).await;
                 }
                 changed = retire.changed() => {
                     if changed.is_err() || *retire.borrow() {
@@ -460,7 +534,7 @@ impl Heartbeat {
         }
     }
 
-    async fn beat(self: &Arc<Self>) -> Beat {
+    async fn beat(self: &Arc<Self>, tally: &mut Tally<'_>) -> Beat {
         let registry = &self.registry;
         if let Some(check) = &self.settings.egress_check {
             let (healthy, reason) = check.run().await;
@@ -470,7 +544,7 @@ impl Heartbeat {
                 if healthy { 1.0 } else { 0.0 },
             );
             if !healthy {
-                registry.gauge("shade_tree_heartbeat_elders_accepted", &[], 0.0);
+                tally.skipped();
                 registry.counter(
                     "shade_tree_heartbeat_attempts_total",
                     &[("outcome", "egress-unhealthy")],
@@ -484,26 +558,31 @@ impl Heartbeat {
             }
         }
         let caps = build_caps(&self.settings.caps, self.drain.is_set());
-        // one announce per elder tree, in parallel, each classified and logged on its own
+        tally.announcing();
+        // one announce per elder tree, in parallel, each classified, counted and logged on its
+        // own as soon as it is answered
         let mut announces = tokio::task::JoinSet::new();
-        for elder in &self.settings.bootnodes {
+        for (index, elder) in self.settings.bootnodes.iter().enumerate() {
             let this = Arc::clone(self);
             let elder = elder.clone();
             let caps = caps.clone();
-            announces.spawn(async move {
-                let outcome = this.announce(&elder, caps.as_ref()).await;
-                this.log_outcome(&elder, &outcome);
-                outcome
-            });
+            announces.spawn(async move { (index, this.announce(&elder, caps.as_ref()).await) });
         }
-        let mut accepted = 0;
-        while let Some(joined) = announces.join_next().await {
-            if matches!(joined, Ok(Outcome::Accepted { .. })) {
-                accepted += 1;
-            }
-        }
-        registry.gauge("shade_tree_heartbeat_elders_accepted", &[], accepted as f64);
         let total = self.settings.bootnodes.len();
+        let mut unanswered: BTreeSet<usize> = (0..total).collect();
+        while let Some(joined) = announces.join_next().await {
+            let Ok((index, outcome)) = joined else {
+                continue;
+            };
+            unanswered.remove(&index);
+            tally.answered(index, matches!(outcome, Outcome::Accepted { .. }));
+            self.log_outcome(&self.settings.bootnodes[index], &outcome);
+        }
+        // an announce task that died gave no answer: it must not stay pending or accepted
+        for index in unanswered {
+            tally.answered(index, false);
+        }
+        let accepted = tally.count(Standing::Accepted);
         if accepted == 0 {
             return Beat::Failed;
         }
@@ -808,6 +887,53 @@ mod tests {
         assert!(resolve_operator(onion, &OperatorAuth::Key("0x12".into()))
             .unwrap_err()
             .contains("not a 32-byte"));
+    }
+
+    /// `(accepted, pending)` as a scrape reads them.
+    fn gauges(registry: &Registry) -> (f64, f64) {
+        let read = |name| registry.values(name)[0].value;
+        (
+            read("shade_tree_heartbeat_elders_accepted"),
+            read("shade_tree_heartbeat_elders_pending"),
+        )
+    }
+
+    #[test]
+    fn the_tally_counts_each_answer_as_it_arrives() {
+        let registry = Registry::new("node", "0", "0", crate::metrics::DEFINITIONS);
+        let mut tally = Tally::new(&registry, 2);
+        assert_eq!(gauges(&registry), (0.0, 2.0), "before the first announce");
+        tally.announcing();
+        assert_eq!(gauges(&registry), (0.0, 2.0), "nobody has answered");
+        tally.answered(1, true);
+        assert_eq!(gauges(&registry), (1.0, 1.0), "one accepted, one pending");
+        tally.answered(0, false);
+        assert_eq!(gauges(&registry), (1.0, 0.0), "partial failure");
+
+        // a later cycle: the previous answers stand until the next ones
+        tally.announcing();
+        assert_eq!(gauges(&registry), (1.0, 0.0));
+        tally.answered(0, true);
+        assert_eq!(gauges(&registry), (2.0, 0.0), "all accepted");
+        tally.announcing();
+        assert_eq!(gauges(&registry), (2.0, 0.0), "no dip on a new cycle");
+        tally.answered(0, false);
+        tally.answered(1, false);
+        assert_eq!(gauges(&registry), (0.0, 0.0), "none accepted");
+    }
+
+    #[test]
+    fn an_egress_outage_leaves_nothing_pending_until_announces_resume() {
+        let registry = Registry::new("node", "0", "0", crate::metrics::DEFINITIONS);
+        let mut tally = Tally::new(&registry, 2);
+        tally.skipped();
+        assert_eq!(gauges(&registry), (0.0, 0.0), "nothing was sent");
+        tally.announcing();
+        assert_eq!(gauges(&registry), (0.0, 2.0));
+        tally.answered(0, true);
+        tally.answered(1, true);
+        tally.skipped();
+        assert_eq!(gauges(&registry), (0.0, 0.0));
     }
 
     #[test]

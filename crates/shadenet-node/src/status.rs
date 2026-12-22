@@ -124,9 +124,14 @@ pub(crate) fn heartbeat_listing(metrics: &str) -> Option<BTreeMap<&'static str, 
     };
     let accepted = read("shade_tree_heartbeat_elders_accepted")?;
     let total = read("shade_tree_heartbeat_elders_total")?;
+    // the two gauges are written one after the other, so a scrape in between may count one Elder
+    // in both
+    let pending = read("shade_tree_heartbeat_elders_pending")
+        .map(|pending| pending.min(total - accepted).max(0.0));
     let last = read("shade_tree_heartbeat_last_success_timestamp_seconds").filter(|v| *v > 0.0);
     Some(BTreeMap::from([
         ("eldersAccepted", json!(accepted)),
+        ("eldersPending", json!(pending)),
         ("eldersTotal", json!(total)),
         (
             "lastAcceptedAt",
@@ -137,9 +142,69 @@ pub(crate) fn heartbeat_listing(metrics: &str) -> Option<BTreeMap<&'static str, 
     ]))
 }
 
+/// The line `status` adds under the JSON when the listing needs explaining: an announce that
+/// some Elder has not answered yet, or one that no Elder accepted.
+pub(crate) fn listing_note(listing: &BTreeMap<&'static str, Value>) -> Option<String> {
+    let read = |name: &str| listing.get(name).and_then(Value::as_f64).unwrap_or(0.0);
+    let (accepted, pending, total) = (
+        read("eldersAccepted"),
+        read("eldersPending"),
+        read("eldersTotal"),
+    );
+    if pending > 0.0 {
+        let refused = total - accepted - pending;
+        let failed = if refused > 0.0 {
+            format!(", {refused} did not accept (`docker logs` shows each Elder's answer)")
+        } else {
+            String::new()
+        };
+        return Some(format!(
+            "announce in progress: {accepted} of {total} Elder Trees accepted, {pending} pending{failed}"
+        ));
+    }
+    (accepted == 0.0).then(|| format!(
+        "no Elder Tree lists this node yet (0 of {total} accepted the last announce); `docker logs` shows each Elder's answer on the `heartbeat rejected` lines"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn note(accepted: u32, pending: u32, total: u32) -> Option<String> {
+        listing_note(
+            &heartbeat_listing(&format!(
+                "shade_tree_heartbeat_elders_accepted {accepted}\nshade_tree_heartbeat_elders_pending {pending}\nshade_tree_heartbeat_elders_total {total}\n"
+            ))
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn the_note_tells_an_announce_in_progress_from_a_refused_one() {
+        assert_eq!(
+            note(0, 2, 2).unwrap(),
+            "announce in progress: 0 of 2 Elder Trees accepted, 2 pending"
+        );
+        assert_eq!(
+            note(1, 1, 2).unwrap(),
+            "announce in progress: 1 of 2 Elder Trees accepted, 1 pending"
+        );
+        assert_eq!(
+            note(0, 1, 2).unwrap(),
+            "announce in progress: 0 of 2 Elder Trees accepted, 1 pending, 1 did not accept (`docker logs` shows each Elder's answer)"
+        );
+        assert!(note(0, 0, 2)
+            .unwrap()
+            .starts_with("no Elder Tree lists this node yet (0 of 2 accepted the last announce)"));
+        assert_eq!(note(1, 0, 2), None, "listed by one Elder");
+        assert_eq!(note(2, 0, 2), None);
+        assert_eq!(
+            note(1, 2, 2),
+            note(1, 1, 2),
+            "a scrape between the two gauge writes"
+        );
+    }
 
     #[test]
     fn listing_reads_the_heartbeat_series() {
@@ -147,6 +212,12 @@ mod tests {
         assert_eq!(listing["eldersAccepted"], 0.0);
         assert_eq!(listing["eldersTotal"], 2.0);
         assert_eq!(listing["lastAcceptedAt"], Value::Null);
+        assert_eq!(
+            listing["eldersPending"],
+            Value::Null,
+            "a heartbeat that does not report it"
+        );
+        assert!(listing_note(&listing).unwrap().contains("(0 of 2 accepted"));
         let listing = heartbeat_listing("shade_tree_heartbeat_elders_accepted 2\nshade_tree_heartbeat_elders_total 2\nshade_tree_heartbeat_last_success_timestamp_seconds 1791191700.779\n").unwrap();
         assert_eq!(listing["lastAcceptedAt"], "2026-10-05T09:15:00.779Z");
         assert!(heartbeat_listing("nothing here").is_none());

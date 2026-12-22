@@ -2,11 +2,12 @@
 //! `/readyz` and the drain flag, the heartbeat announcing through a fake Tor SOCKS port to two
 //! fake Elder Trees with signed capabilities, and `retire` through SIGUSR1.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -285,6 +286,45 @@ struct Seen {
     announces: Vec<Value>,
 }
 
+/// The SOCKS handshake and one whole HTTP request: the destination onion and the raw text.
+/// `None` when the peer only connected.
+fn read_request(stream: &mut TcpStream) -> Option<(String, String)> {
+    let mut greeting = [0_u8; 3];
+    stream.read_exact(&mut greeting).ok()?;
+    stream.write_all(&[5, 0]).unwrap();
+    let mut head = [0_u8; 5];
+    stream.read_exact(&mut head).unwrap();
+    assert_eq!(head[3], 3, "tor expects a domain name destination");
+    let mut name = vec![0_u8; usize::from(head[4]) + 2];
+    stream.read_exact(&mut name).unwrap();
+    let destination = String::from_utf8_lossy(&name[..name.len() - 2]).to_string();
+    stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+    let mut raw = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let n = match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        raw.extend_from_slice(&chunk[..n]);
+        let text = String::from_utf8_lossy(&raw);
+        if let Some(head_end) = text.find("\r\n\r\n") {
+            let length: usize = text
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|v| v.trim().parse().unwrap_or(0))
+                })
+                .unwrap_or(0);
+            if raw.len() >= head_end + 4 + length {
+                break;
+            }
+        }
+    }
+    Some((destination, String::from_utf8_lossy(&raw).to_string()))
+}
+
 /// A fake Tor SOCKS port fronting two fake Elder Trees: the first accepts every announce, the
 /// second refuses `not-staked`. Every announce is verified exactly as a real Elder would.
 fn fake_tor(accepting: &str, refusing: &str) -> (u16, Arc<Mutex<Seen>>) {
@@ -300,42 +340,9 @@ fn fake_tor(accepting: &str, refusing: &str) -> (u16, Arc<Mutex<Seen>>) {
         for stream in listener.incoming().flatten() {
             let mut stream = stream;
             let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-            let mut greeting = [0_u8; 3];
-            if stream.read_exact(&mut greeting).is_err() {
+            let Some((destination, text)) = read_request(&mut stream) else {
                 continue;
-            }
-            stream.write_all(&[5, 0]).unwrap();
-            let mut head = [0_u8; 5];
-            stream.read_exact(&mut head).unwrap();
-            assert_eq!(head[3], 3, "tor expects a domain name destination");
-            let mut name = vec![0_u8; usize::from(head[4]) + 2];
-            stream.read_exact(&mut name).unwrap();
-            let destination = String::from_utf8_lossy(&name[..name.len() - 2]).to_string();
-            stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
-            let mut raw = Vec::new();
-            let mut chunk = [0_u8; 4096];
-            loop {
-                let n = match stream.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => n,
-                };
-                raw.extend_from_slice(&chunk[..n]);
-                let text = String::from_utf8_lossy(&raw);
-                if let Some(head_end) = text.find("\r\n\r\n") {
-                    let length: usize = text
-                        .lines()
-                        .find_map(|l| {
-                            l.to_ascii_lowercase()
-                                .strip_prefix("content-length:")
-                                .map(|v| v.trim().parse().unwrap_or(0))
-                        })
-                        .unwrap_or(0);
-                    if raw.len() >= head_end + 4 + length {
-                        break;
-                    }
-                }
-            }
-            let text = String::from_utf8_lossy(&raw).to_string();
+            };
             assert!(text.starts_with("POST /announce HTTP/1.1\r\n"), "{text}");
             let body = text.split("\r\n\r\n").nth(1).unwrap_or("{}");
             let announce: Value = serde_json::from_str(body).expect("announce is JSON");
@@ -509,4 +516,220 @@ fn the_heartbeat_announces_to_every_elder_with_signed_caps_and_retires_on_signal
     );
     assert_eq!(http_get(metrics_port, "/livez", "127.0.0.1").0, 200);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// How a gated Elder treats the announces it receives.
+#[derive(Clone, Copy, PartialEq)]
+enum Answer {
+    Hold,
+    Accept,
+    Refuse,
+}
+
+/// Per Elder: how it answers, and how many announces it is holding.
+type Gates = Arc<(Mutex<BTreeMap<String, (Answer, usize)>>, Condvar)>;
+
+/// Fake Elder Trees behind a fake Tor SOCKS port, each answering only when the test says so.
+struct GatedElders {
+    port: u16,
+    gates: Gates,
+}
+
+impl GatedElders {
+    fn start(elders: &[&str]) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let held = elders
+            .iter()
+            .map(|elder| (elder.to_string(), (Answer::Hold, 0)))
+            .collect();
+        let gates: Gates = Arc::new((Mutex::new(held), Condvar::new()));
+        let shared = Arc::clone(&gates);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let gates = Arc::clone(&shared);
+                std::thread::spawn(move || Self::answer(stream, &gates));
+            }
+        });
+        Self { port, gates }
+    }
+
+    fn answer(mut stream: TcpStream, gates: &Gates) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let Some((elder, _)) = read_request(&mut stream) else {
+            return;
+        };
+        let (lock, changed) = &**gates;
+        let mut state = lock.lock().unwrap();
+        state.get_mut(&elder).unwrap().1 += 1;
+        let mut state = changed
+            .wait_while(state, |state| state[&elder].0 == Answer::Hold)
+            .unwrap();
+        let gate = state.get_mut(&elder).unwrap();
+        gate.1 -= 1;
+        let (status, body) = match gate.0 {
+            Answer::Accept => ("200 OK", r#"{"ok":true,"staked":false,"ttl":900}"#),
+            _ => ("403 Forbidden", r#"{"ok":false,"err":"not-staked"}"#),
+        };
+        drop(state);
+        let length = body.len();
+        let _ = stream.write_all(
+            format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}")
+                .as_bytes(),
+        );
+    }
+
+    fn set(&self, elder: &str, answer: Answer) {
+        let (lock, changed) = &*self.gates;
+        lock.lock().unwrap().get_mut(elder).unwrap().0 = answer;
+        changed.notify_all();
+    }
+
+    fn holding(&self, elder: &str) -> bool {
+        self.gates.0.lock().unwrap()[elder].1 > 0
+    }
+}
+
+fn eventually(what: &str, mut check: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !check() {
+        assert!(started.elapsed() < Duration::from_secs(15), "never: {what}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// #428: `status` during and after the first announce, and in later ones, while the test decides
+/// when each Elder answers.
+#[test]
+fn status_counts_each_elder_as_it_answers() {
+    let elder_a = pubkey_to_onion(&ed25519_public_key(&[0xa_u8; 32]));
+    let elder_b = pubkey_to_onion(&ed25519_public_key(&[0xb_u8; 32]));
+    let elders = GatedElders::start(&[&elder_a, &elder_b]);
+    let seed = [9_u8; 32];
+    let identity = std::env::temp_dir().join(format!(
+        "shadenet-status-identity-{}.json",
+        std::process::id()
+    ));
+    std::fs::write(
+        &identity,
+        json!({"onion": pubkey_to_onion(&ed25519_public_key(&seed)), "seed": hex::encode(seed)})
+            .to_string(),
+    )
+    .unwrap();
+    let metrics_port = free_port();
+    let node = Node::spawn(&[
+        ("SHADE_TREE_METRICS_PORT", &metrics_port.to_string()),
+        ("SHADE_TREE_GW_IDENTITY", &identity.display().to_string()),
+        (
+            "SHADE_TREE_BOOTNODE_ONIONS",
+            &format!("{elder_a},{elder_b}"),
+        ),
+        ("SHADE_TREE_TOR_HOST", "127.0.0.1"),
+        ("SHADE_TREE_TOR_PORT", &elders.port.to_string()),
+        ("SHADE_TREE_EGRESS_CHECK", "0"),
+        ("SHADE_TREE_BOOTNODE_HEARTBEAT", "1"),
+    ]);
+    // the status file `run` writes when it starts from a record, which needs a real Tor
+    let state = node.dir.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join("status.json"),
+        json!({
+            "metricsPort": metrics_port,
+            "heartbeatMetricsPort": metrics_port,
+            "pids": {"gateway": 1, "heartbeat": 1, "tor": 1},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // (accepted, pending), whether an acceptance time is known, and what `status` logged
+    let status = || -> ((f64, f64), bool, String) {
+        let output = Command::new(env!("CARGO_BIN_EXE_shadenet-node"))
+            .arg("status")
+            .env_remove("SHADENET_LOG")
+            .env("SHADENET_STATE", &state)
+            .env("SHADENET_RECORD", "")
+            .env("SHADENET_SETS", "")
+            .output()
+            .expect("run shadenet-node status");
+        let err = String::from_utf8_lossy(&output.stderr).to_string();
+        assert!(output.status.success(), "{err}");
+        let out: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let listed = &out["listed"];
+        assert_eq!(listed["eldersTotal"], 2.0, "{out}");
+        (
+            (
+                listed["eldersAccepted"].as_f64().unwrap(),
+                listed["eldersPending"].as_f64().unwrap(),
+            ),
+            listed["lastAcceptedAt"].is_string(),
+            err,
+        )
+    };
+    let shows = |accepted: u32, pending: u32| {
+        let text = metrics(metrics_port);
+        text.contains(&format!(
+            "shade_tree_heartbeat_elders_accepted {accepted}\n"
+        )) && text.contains(&format!("shade_tree_heartbeat_elders_pending {pending}\n"))
+    };
+
+    // the first announce, nobody has answered
+    eventually("both Elders hold the first announce", || {
+        elders.holding(&elder_a) && elders.holding(&elder_b)
+    });
+    let (counts, accepted_at, note) = status();
+    assert_eq!(counts, (0.0, 2.0));
+    assert!(!accepted_at);
+    assert!(
+        note.contains("announce in progress: 0 of 2 Elder Trees accepted, 2 pending"),
+        "{note}"
+    );
+
+    // the reported case: one accepted, the other still pending
+    elders.set(&elder_a, Answer::Accept);
+    assert!(node.wait_for_log("heartbeat accepted", Duration::from_secs(15)));
+    let (counts, accepted_at, note) = status();
+    assert_eq!(counts, (1.0, 1.0));
+    assert!(accepted_at);
+    assert!(
+        note.contains("announce in progress: 1 of 2 Elder Trees accepted, 1 pending"),
+        "{note}"
+    );
+    assert!(!note.contains("no Elder Tree lists this node"), "{note}");
+
+    // the first announce is over: one accepted, one refused
+    elders.set(&elder_b, Answer::Refuse);
+    eventually("one accepted, one refused", || shows(1, 0));
+    let (counts, _, note) = status();
+    assert_eq!(counts, (1.0, 0.0));
+    assert!(!note.contains("Elder Tree"), "{note}");
+
+    // a later announce in flight: the refusal stands until the Elder answers again
+    elders.set(&elder_b, Answer::Hold);
+    eventually("a later announce is held", || elders.holding(&elder_b));
+    assert_eq!(status().0, (1.0, 0.0));
+    elders.set(&elder_b, Answer::Accept);
+    eventually("both accepted", || shows(2, 0));
+
+    // and so does an acceptance
+    elders.set(&elder_a, Answer::Hold);
+    elders.set(&elder_b, Answer::Hold);
+    eventually("both hold a later announce", || {
+        elders.holding(&elder_a) && elders.holding(&elder_b)
+    });
+    let (counts, _, note) = status();
+    assert_eq!(counts, (2.0, 0.0));
+    assert!(!note.contains("Elder Tree"), "{note}");
+
+    // nobody accepts any more
+    elders.set(&elder_a, Answer::Refuse);
+    elders.set(&elder_b, Answer::Refuse);
+    eventually("both refused", || shows(0, 0));
+    let (counts, _, note) = status();
+    assert_eq!(counts, (0.0, 0.0));
+    assert!(
+        note.contains("no Elder Tree lists this node yet (0 of 2 accepted the last announce)"),
+        "{note}"
+    );
+    let _ = std::fs::remove_file(&identity);
 }
