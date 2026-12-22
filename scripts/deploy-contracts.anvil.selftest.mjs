@@ -1,5 +1,5 @@
 // scripts/deploy-contracts.mjs end to end on a throwaway Anvil with CHAIN ID 1, no fork and no
-// network access: the real CLI, the real forge script under the public-stake-v1 profile, real
+// network access: the real CLI, real builds held to the public-stake-v1 manifest, real
 // transactions. This is the proof that nothing on the deploy path still assumes Sepolia.
 // Requires anvil and forge on PATH, otherwise it SKIPs (set SHADENET_REQUIRE_FOUNDRY=1 to make a
 // missing toolchain a failure, as the Foundry CI job does).
@@ -52,11 +52,33 @@
 //   a record endpoint on another chain, or one that does not answer
 //                                              -> refused before anything is sent, named without
 //                                                 its path
+//   --broadcast through a proxy that passes one of the four submissions on and drops the answer,
+//   for each of the four in turn, then run again
+//                                              -> the first run fails with that creation in the
+//                                                 checkpoint; the second adopts what is on chain
+//                                                 and creates only the rest: four creations, four
+//                                                 nonces, the gas of four paid
+//   the same with the submission lost on its way to the node
+//                                              -> the same signed bytes are submitted again
+//   --broadcast killed before a submission, after the audit file, after the record
+//                                              -> finished by the same command, nothing paid twice
+//   an unfinished deploy with another key, other economics, a used nonce, a readable or edited
+//   checkpoint, or --from-broadcast            -> refused, nothing sent
+//   economics.json changed after creations 1 to 3
+//                                              -> refused, nothing sent; finished once restored
+//   --broadcast --verify with no --record-template, killed right after the checkpoint's removal,
+//   then run again                             -> refused: the record names a deployed set;
+//                                                 --redeploy with that set's address replaces it
+//                                                 once, and the same command again is refused
+//   two --broadcast runs at once               -> one deploys, the other is refused; a run that
+//                                                 was killed leaves no lock behind
 //   --broadcast                                -> four contracts, read back through the deploy
 //                                                 RPC and the record's endpoint, record written
 //                                                 with chainId 1, both validators and the
 //                                                 on-chain preflight pass
-//   --from-broadcast                           -> the same record again from forge's chain-1 file
+//   --from-broadcast                           -> a deploy sent by `forge script
+//                                                 DeployRegistry.s.sol` is recorded; its creation
+//                                                 bytes are the ones --broadcast signs
 //   a record endpoint on chain 1 that does not hold the deploy
 //                                              -> refused, the record is not rewritten
 //   --fork --fork-out <dir> -- <command>, with the chain behind a proxy that lists every call
@@ -82,7 +104,7 @@
 //   node scripts/deploy-contracts.anvil.selftest.mjs
 
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -93,7 +115,7 @@ import { validateDeploymentRecord as validateClientRecord } from "../packages/no
 import { libraryAddressesFor } from "../packages/node/lib/stake-profiles.mjs";
 import { validateDeploymentRecord as preflightRecord, validatePublicStakeOnchain } from "../deploy/v4/preflight.mjs";
 import { unavailable } from "../test/foundry-prerequisite.mjs";
-import { DEPLOY_GAS, LIBRARY_GAS } from "./deploy-contracts.mjs";
+import { DEPLOY_GAS, LIBRARY_GAS, constructorArgs } from "./deploy-contracts.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const ANVIL_KEY_0 = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
@@ -129,29 +151,42 @@ globalThis.fetch = (input, init) => {
 `;
 // The second preload: stops the CLI child, as a crash or a closed terminal would, right after
 // the checkpoint it waits for has been renamed into place.
-const stopWhen = (condition) => `
+const stopWhen = (condition, file = "libraries-checkpoint.json") => `
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 const rename = fs.renameSync;
 fs.renameSync = (from, to) => {
   rename(from, to);
-  if (!String(to).endsWith("libraries-checkpoint.json")) return;
+  if (!String(to).endsWith("${file}")) return;
   const { creations } = JSON.parse(fs.readFileSync(to, "utf8"));
   if (${condition}) { process.kill(process.pid, "SIGKILL"); for (;;) { /* nothing more runs */ } }
 };
 syncBuiltinESMExports();
 `;
-// The audit file is in place; the manifest is not pinned yet.
-const STOP_AFTER_AUDIT = `
+// Stops the child right after one file has been renamed into place.
+const stopAfterWriting = (file) => `
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 const rename = fs.renameSync;
 fs.renameSync = (from, to) => {
   rename(from, to);
-  if (String(to).endsWith("libraries-deploy.json")) { process.kill(process.pid, "SIGKILL"); for (;;) { /* nothing more runs */ } }
+  if (String(to).endsWith("/${file}")) { process.kill(process.pid, "SIGKILL"); for (;;) { /* nothing more runs */ } }
 };
 syncBuiltinESMExports();
 `;
+// Stops the child right after one file has been removed.
+const stopAfterRemoving = (file) => `
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const remove = fs.rmSync;
+fs.rmSync = (path, options) => {
+  remove(path, options);
+  if (String(path).endsWith("/${file}")) { process.kill(process.pid, "SIGKILL"); for (;;) { /* nothing more runs */ } }
+};
+syncBuiltinESMExports();
+`;
+// The audit file is in place; the manifest is not pinned yet.
+const STOP_AFTER_AUDIT = stopAfterWriting("libraries-deploy.json");
 // The network directory cannot be opened to be fsynced: what a failing disk answers.
 const FAIL_DIRECTORY_SYNC = `
 import fs from "node:fs";
@@ -168,23 +203,45 @@ const STOP_BEFORE_SUBMISSION = stopWhen('creations.length === 1 && creations[0].
 // One creation confirmed and written down, the second not yet signed.
 const STOP_AFTER_FIRST_LIBRARY = stopWhen('creations.length === 1 && creations[0].status === "confirmed"');
 
-// A proxy in front of a chain that loses the answer to a submission: eth_sendRawTransaction is
+// A proxy in front of a chain that loses one submission, the `nth`: eth_sendRawTransaction is
 // passed on, the chain's reply is awaited, and the connection is closed with nothing sent back.
-// Every other call goes through unchanged.
-const startDroppingProxy = (target) => new Promise((resolve) => {
+// With `deliver: false` the submission itself is lost and the chain never hears of it. Every
+// other call goes through unchanged.
+const startDroppingProxy = (target, { nth = 1, deliver = true } = {}) => new Promise((resolve) => {
   const proxy = { submissions: 0 };
   const server = createHttpServer((req, res) => {
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", async () => {
       const body = Buffer.concat(chunks).toString();
+      const lose = body.includes('"eth_sendRawTransaction"') && ++proxy.submissions === nth;
+      if (lose && !deliver) { req.socket.destroy(); return; }
       const reply = await (await fetch(target, { method: "POST", headers: { "content-type": "application/json" }, body })).text();
-      if (body.includes('"eth_sendRawTransaction"')) { proxy.submissions++; req.socket.destroy(); return; }
+      if (lose) { req.socket.destroy(); return; }
       res.writeHead(200, { "content-type": "application/json" });
       res.end(reply);
     });
   });
   server.listen(0, "127.0.0.1", () => resolve(Object.assign(proxy, { url: `http://127.0.0.1:${server.address().port}`, close: () => { server.closeAllConnections(); server.close(); } })));
+});
+
+// A proxy in front of a chain that keeps the first submission to itself and never answers it: the
+// run behind it stays where it is, mid-deploy, until it is killed. `held` resolves at that point.
+const startHoldingProxy = (target) => new Promise((resolve) => {
+  let reached;
+  const held = new Promise((done) => { reached = done; });
+  const server = createHttpServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", async () => {
+      const body = Buffer.concat(chunks).toString();
+      if (body.includes('"eth_sendRawTransaction"')) { reached(true); return; }
+      const reply = await (await fetch(target, { method: "POST", headers: { "content-type": "application/json" }, body })).text();
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(reply);
+    });
+  });
+  server.listen(0, "127.0.0.1", () => resolve({ held, url: `http://127.0.0.1:${server.address().port}`, close: () => { server.closeAllConnections(); server.close(); } }));
 });
 
 // A proxy in front of a chain that lists the method of every call it passes on: what a fork
@@ -228,6 +285,16 @@ async function rpc(url, method, params = []) {
   const body = await res.json();
   if (body.error) throw new Error(`${method}: ${body.error.message}`);
   return body.result;
+}
+// Anvil answers a submission before the block that holds it is there, so a receipt asked for right
+// after one can still be null on a busy machine. Asked again for up to ten seconds.
+async function minedReceipt(url, hash) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const receipt = await rpc(url, "eth_getTransactionReceipt", [hash]);
+    if (receipt) return receipt;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return null;
 }
 const freePort = () => new Promise((resolve) => { const s = createServer(); s.listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => resolve(port)); }); });
 const which = (bin) => spawnSync("which", [bin], { encoding: "utf8" }).stdout.trim();
@@ -422,7 +489,7 @@ async function main() {
     // answer that by signing a second creation on its own.
     const stranded = readCheckpoint().creations[0];
     ok(stranded.status === "signed" && stranded.deployer === other && stranded.nonce === 0 && (await nonceOf(other)) === 0 && (await block()) === blockAtStart && (await rpc(url, "eth_getTransactionByHash", [stranded.hash])) === null, "nothing was submitted after the failed sync: the entry is signed with nonce 0, and the chain has neither the transaction nor a used nonce");
-    await rpc(url, "eth_sendTransaction", [{ from: other, to: other, value: "0x0" }]);
+    await minedReceipt(url, await rpc(url, "eth_sendTransaction", [{ from: other, to: other, value: "0x0" }]));
     const strandedBytes = readFileSync(checkpointPath, "utf8");
     ok((await nonceOf(other)) === 1 && (await rpc(url, "eth_getTransactionReceipt", [stranded.hash])) === null, "an unrelated transaction from that deployer then used nonce 0");
     for (const [who, keyEnv] of [["the same deployer", otherKey], ["the network's own deployer", {}]]) {
@@ -470,7 +537,7 @@ async function main() {
     const registryArgs = AbiCoder.defaultAbiCoder().encode(["uint256", "uint256", "uint256", "address"], [10n ** 15n, 300n, 270n, REGISTRY_CREATOR]);
     const registryRaw = await new Wallet(ANVIL_KEY_2).signTransaction({ type: 2, chainId: 1, nonce: 0, gasLimit: 2_000_000n, maxFeePerGas: 10n ** 10n, maxPriorityFeePerGas: 10n ** 9n, to: null, data: registryArtifact.bytecode.object + registryArgs.slice(2) });
     const registryTx = await rpc(url, "eth_sendRawTransaction", [registryRaw]);
-    const registryReceipt = await rpc(url, "eth_getTransactionReceipt", [registryTx]);
+    const registryReceipt = await minedReceipt(url, registryTx);
     ok(BigInt(registryReceipt.status) === 1n && registryReceipt.contractAddress.toLowerCase() === REGISTRY.toLowerCase() && (await nonceOf(deployerAddress)) === 1, `a real GatewayRegistry is created at ${REGISTRY} by another account; the deployer's nonce is untouched`);
 
     // A checkpoint that does not verify is a refusal, never a second creation of the same library.
@@ -523,7 +590,7 @@ async function main() {
     const second = afterLoss.creations[1];
     ok(afterLoss.creations.length === 2 && afterLoss.creations[0].status === "confirmed" && afterLoss.creations[0].hash === first.hash && second?.name === "PoseidonT3" && second.status === "signed" && second.nonce === 1 && second.deployer === deployerAddress && second.address === null && Transaction.from(second.raw).hash === second.hash && lost.out.includes(second.hash), "the checkpoint already held PoseidonT3's hash and signed bytes when the answer was lost");
     if (!second) return;
-    const secondReceipt = await rpc(url, "eth_getTransactionReceipt", [second.hash]);
+    const secondReceipt = await minedReceipt(url, second.hash);
     ok(secondReceipt && BigInt(secondReceipt.status) === 1n && (await nonceOf(deployerAddress)) === 2 && (await block()) === blockBeforeSecond + 1 && pinned() === null, "the node had taken it: the creation is mined under the saved hash, and the manifest still pins nothing");
 
     // The same command once more, straight to the chain, and stopped once more: after the audit
@@ -613,6 +680,219 @@ async function main() {
     await refused("no record template: nothing is seeded from the Sepolia record", /has no record to build on/, [...mainnet, "--broadcast", "--record-rpc-url", RECORD_RPC]);
     await refused("a template written for another network", /network must be "mainnet"/, [...mainnet, "--broadcast", "--record-rpc-url", RECORD_RPC, "--record-template", join(networkRoot, "sepolia-copy/deployment.json")]);
 
+    // ---- the four creations, interrupted (#517) ----
+    // Each case starts from the same chain (a snapshot, reverted afterwards) and the same network
+    // directory, and is held to the same end: four creations, four nonces, four creations' gas.
+    console.log("the four contracts, interrupted and run again:");
+    const CONTRACTS = ["RateCommitmentHasher", "WithdrawGroth16Verifier", "WithdrawVerifier", "StakedReputationSet"];
+    const mainnetDir = join(networkRoot, "mainnet");
+    const contractCheckpointPath = join(mainnetDir, "contracts-checkpoint.json");
+    const contractAuditPath = join(mainnetDir, "contracts-deploy.json");
+    const recordPath = join(mainnetDir, "deployment.json");
+    const contractCheckpoint = () => JSON.parse(readFileSync(contractCheckpointPath, "utf8"));
+    const balanceOf = async (address) => BigInt(await rpc(url, "eth_getBalance", [address, "latest"]));
+    const through = (rpcUrl) => ["--network", "mainnet", "--rpc-url", rpcUrl, "--broadcast", "--record-template", templatePath, "--record-rpc-url", RECORD_RPC];
+    const preload = (name, source) => { const path = join(work, name); writeFileSync(path, source); return path; };
+    const stopSigned = (n) => preload(`stop-contract-${n}.mjs`, stopWhen(`creations.length === ${n} && creations[${n - 1}].status === "signed"`, "contracts-checkpoint.json"));
+    const interrupted = async (run) => {
+      const snapshot = await rpc(url, "evm_snapshot");
+      const start = { nonce: await nonceOf(deployerAddress), block: await block(), balance: await balanceOf(deployerAddress) };
+      try { await run(start); } finally {
+        await rpc(url, "evm_revert", [snapshot]);
+        for (const path of [contractCheckpointPath, contractAuditPath, recordPath]) rmSync(path, { force: true });
+      }
+    };
+    // What a finished deploy must look like however often it was stopped. `saved` are the entries
+    // an earlier run left: they must be the creations that are recorded.
+    const finishedOnce = async (what, run, start, saved) => {
+      ok(run.status === 0, `${what}: the same command again finishes the deploy${run.status === 0 ? "" : `\n${run.out}`}`);
+      if (run.status !== 0) return;
+      const { transactions, note, deployer } = JSON.parse(readFileSync(contractAuditPath, "utf8"));
+      const receipts = await Promise.all(transactions.map(({ hash }) => rpc(url, "eth_getTransactionReceipt", [hash])));
+      const paid = receipts.reduce((sum, receipt) => sum + BigInt(receipt.gasUsed) * BigInt(receipt.effectiveGasPrice), 0n);
+      ok(transactions.map(({ contract }) => contract).join() === CONTRACTS.join() && receipts.every((receipt, i) => BigInt(receipt.status) === 1n && receipt.contractAddress.toLowerCase() === transactions[i].address.toLowerCase()) && saved.every(({ hash }, i) => transactions[i].hash === hash) && deployer === deployerAddress, "  the audit file lists the four creations, the ones saved before the interruption among them");
+      ok((await nonceOf(deployerAddress)) === start.nonce + 4 && (await block()) === start.block + 4 && start.balance - (await balanceOf(deployerAddress)) === paid, "  exactly four transactions left the deployer and it paid the gas of exactly four creations: none twice");
+      const finished = JSON.parse(readFileSync(recordPath, "utf8"));
+      ok(finished.admission.roots.staked.contract === transactions[3].address && (await validatePublicStakeOnchain(finished, { rpcUrl: url, bytecodeManifest: manifest })).ok && !existsSync(contractCheckpointPath) && leftovers().length === 0 && /came from an earlier run of this deploy that stopped/.test(note || ""), "  the record names that set and passes the on-chain preflight, the audit file says the deploy was resumed, and the checkpoint is gone");
+    };
+
+    for (const n of [1, 2, 3, 4]) {
+      const name = CONTRACTS[n - 1];
+      await interrupted(async (start) => {
+        const dropping = await startDroppingProxy(url, { nth: n });
+        const lost = await deployAsync(through(dropping.url));
+        dropping.close();
+        const saved = existsSync(contractCheckpointPath) ? contractCheckpoint().creations : [];
+        const last = saved[n - 1];
+        ok(Boolean(last) && lost.status === 1 && dropping.submissions === n && new RegExp(`${name}: the node did not confirm that it took 0x[0-9a-f]{64}[\\s\\S]*run the same command again`).test(lost.out) && !existsSync(recordPath) && !existsSync(contractAuditPath), `the answer to creation ${n} of 4 (${name}) is dropped: the run fails, says so, and writes no record (status ${lost.status}, ${dropping.submissions} submissions)${lost.status === 1 && last ? "" : `\n${lost.out}`}`);
+        if (!last) return;
+        const mined = await minedReceipt(url, last.hash);
+        ok(saved.length === n && last.name === name && last.status === "signed" && last.nonce === start.nonce + n - 1 && last.block === null && Transaction.from(last.raw).hash === last.hash && saved.slice(0, -1).every(({ status }) => status === "confirmed") && (statSync(contractCheckpointPath).mode & 0o777) === 0o600 && mined?.contractAddress.toLowerCase() === last.address.toLowerCase() && (await nonceOf(deployerAddress)) === start.nonce + n, "  the checkpoint already held its hash, nonce, address and signed bytes, owner-only, and the chain had mined it at that address");
+        const rerun = deploy(full);
+        ok(CONTRACTS.every((contract, i) => rerun.out.includes(`${contract} adopted from`) === (i < n) && rerun.out.includes(`${contract} created at`) === (i >= n)) && !/submitting the same signed bytes/.test(rerun.out), `  the rerun adopts ${n} and creates ${4 - n}`);
+        await finishedOnce(`the answer to ${name} was dropped`, rerun, start, saved);
+      });
+    }
+    for (const n of [1, 3]) {
+      const name = CONTRACTS[n - 1];
+      await interrupted(async (start) => {
+        const losing = await startDroppingProxy(url, { nth: n, deliver: false });
+        const lost = await deployAsync(through(losing.url));
+        losing.close();
+        const saved = existsSync(contractCheckpointPath) ? contractCheckpoint().creations : [];
+        ok(lost.status === 1 && saved.length === n && saved[n - 1].status === "signed" && (await nonceOf(deployerAddress)) === start.nonce + n - 1, `creation ${n} of 4 (${name}) is lost on its way to the node: it is in the checkpoint and not on the chain`);
+        const rerun = deploy(full);
+        ok(rerun.out.includes(`${name}: the chain never got ${saved[n - 1]?.hash}`) && /submitting the same signed bytes again/.test(rerun.out), "  the rerun submits the saved bytes, under the saved hash");
+        await finishedOnce(`${name} never reached the node`, rerun, start, saved);
+      });
+    }
+
+    // Killed between signature and submission, then everything that must not finish it.
+    await interrupted(async (start) => {
+      const killed = deploy(full, {}, [stopSigned(3)]);
+      ok(killed.signal === "SIGKILL" && existsSync(contractCheckpointPath) && (await nonceOf(deployerAddress)) === start.nonce + 2, `the run is killed once WithdrawVerifier is signed and written down, before it is submitted (signal ${killed.signal})${killed.signal === "SIGKILL" ? "" : `\n${killed.out}`}`);
+      if (killed.signal !== "SIGKILL") return;
+      const bytes = readFileSync(contractCheckpointPath, "utf8");
+      const saved = JSON.parse(bytes).creations;
+      const unchanged = async (what) => ok(readFileSync(contractCheckpointPath, "utf8") === bytes && (await nonceOf(deployerAddress)) === start.nonce + 2 && !existsSync(recordPath), `  and ${what} left the checkpoint, the nonce and the record as they were`);
+      await refused("an unfinished deploy with another deployer's key", /holds creations signed by 0x[0-9a-fA-F]{40}, and the key given is 0x[0-9a-fA-F]{40}'s[\s\S]*Nothing was signed or sent/, full, { SHADE_TREE_DEPLOYER_KEY: ANVIL_KEY_3 });
+      await unchanged("that");
+      await refused("--from-broadcast over an unfinished deploy", /contracts-checkpoint\.json is on disk: a deploy of this network is not finished/, [...mainnet, "--from-broadcast", join(work, "no-such-run.json"), "--record-rpc-url", RECORD_RPC]);
+      await unchanged("that");
+      const blocked = deploy(full, {}, [failSyncPath]);
+      ok(blocked.status === 1 && /EIO: i\/o error/.test(blocked.out) && blocked.out.includes(`the chain never got ${saved[2].hash}`), "a rerun that cannot make the checkpoint durable itself does not submit the saved bytes");
+      await unchanged("that");
+      chmodSync(contractCheckpointPath, 0o644);
+      await refused("a checkpoint other users can read", /contracts-checkpoint\.json is accessible to group or others[\s\S]*Nothing was sent/, full);
+      chmodSync(contractCheckpointPath, 0o700);
+      await refused("a checkpoint with an owner-only mode that is not 0600", /contracts-checkpoint\.json has mode 0700[\s\S]*Nothing was sent/, full);
+      chmodSync(contractCheckpointPath, 0o600);
+      const movedCheckpoint = join(work, "moved-checkpoint.json");
+      renameSync(contractCheckpointPath, movedCheckpoint);
+      for (const [what, leadsTo] of [["the real checkpoint, mode 0600", movedCheckpoint], ["nothing", join(work, "no-such-checkpoint.json")]]) {
+        symlinkSync(leadsTo, contractCheckpointPath);
+        await refused(`a checkpoint that is a symbolic link to ${what}`, /contracts-checkpoint\.json is a symbolic link[\s\S]*Nothing was sent/, full);
+        unlinkSync(contractCheckpointPath);
+      }
+      renameSync(movedCheckpoint, contractCheckpointPath);
+      await unchanged("that");
+      writeFileSync(contractCheckpointPath, JSON.stringify({ ...JSON.parse(bytes), creations: saved.map((entry, i) => (i === 2 ? { ...entry, address: NOT_A_REGISTRY } : entry)) }));
+      await refused("a checkpoint whose address was edited", /is not a checkpoint of this network's contract deploy, so nothing was sent[\s\S]*where this deployer and nonce create/, full);
+      writeFileSync(contractCheckpointPath, bytes);
+      const rehearsal = deploy([...mainnet, "--fork", "--record-template", templatePath, "--record-rpc-url", RECORD_RPC]);
+      ok(rehearsal.status === 0 && /submitting the same signed bytes again/.test(rehearsal.out) && /StakedReputationSet created at/.test(rehearsal.out) && /fork rehearsal passed/.test(rehearsal.out), `--fork rehearses finishing the deploy from the checkpoint${rehearsal.status === 0 ? "" : `\n${rehearsal.out}`}`);
+      await unchanged("the rehearsal");
+      // What is left is what the deployer must be able to pay for, by name.
+      const before = await balanceOf(deployerAddress);
+      const price = BigInt(await rpc(url, "eth_gasPrice"));
+      await rpc(url, "anvil_setBalance", [deployerAddress, "0x" + (Transaction.from(saved[2].raw).gasLimit * price).toString(16)]);
+      await refused("a deployer that cannot pay for what is left", /the creations that are left \(WithdrawVerifier, StakedReputationSet\)/, full);
+      await rpc(url, "anvil_setBalance", [deployerAddress, "0x" + before.toString(16)]);
+      // The saved nonce goes to something else: the saved creation can never be mined.
+      const inner = await rpc(url, "evm_snapshot");
+      await minedReceipt(url, await rpc(url, "eth_sendTransaction", [{ from: deployerAddress, to: deployerAddress, value: "0x0" }]));
+      await refused("a saved creation whose nonce another transaction used", /WithdrawVerifier: transaction 0x[0-9a-f]{64} was signed with nonce \d+ and has no receipt[\s\S]*can never be mined/, full);
+      await rpc(url, "evm_revert", [inner]);
+      await finishedOnce("killed before WithdrawVerifier was submitted", deploy(full), start, saved);
+    });
+
+    // The set is mined and the economics file changes before the rerun: the same runtime hash,
+    // another bond. Then the two stops of the finalisation.
+    await interrupted(async (start) => {
+      const killed = deploy(full, {}, [preload("stop-after-contract-audit.mjs", stopAfterWriting("contracts-deploy.json"))]);
+      ok(killed.signal === "SIGKILL" && existsSync(contractAuditPath) && !existsSync(recordPath) && contractCheckpoint().creations.every(({ status }) => status === "confirmed"), `the run is killed once the audit file is written: no record, and the checkpoint holds four confirmed creations (signal ${killed.signal})`);
+      if (killed.signal !== "SIGKILL") return;
+      const saved = contractCheckpoint().creations;
+      const economicsPath = join(mainnetDir, "economics.json");
+      const economics = readFileSync(economicsPath, "utf8");
+      const other = JSON.parse(economics);
+      other.tiers = other.tiers.map((tier) => ({ ...tier, bondWei: `${tier.bondWei}0` }));
+      writeFileSync(economicsPath, JSON.stringify(other));
+      await refused("finishing it under another bond", /was started under other economics[\s\S]*Nothing was signed or sent/, full);
+      writeFileSync(economicsPath, economics);
+      const stopped = deploy(full, {}, [preload("stop-after-record.mjs", stopAfterWriting("deployment.json"))]);
+      ok(stopped.signal === "SIGKILL" && !/created at/.test(stopped.out) && existsSync(recordPath) && existsSync(contractCheckpointPath), `the rerun creates nothing and is killed once the record is written, with the checkpoint still there (signal ${stopped.signal})`);
+      if (stopped.signal !== "SIGKILL") return;
+      const recordBytes = readFileSync(recordPath, "utf8");
+      const last = deploy(full);
+      ok(/this deploy is already recorded in/.test(last.out) && !/created at|adopted from/.test(last.out) && readFileSync(recordPath, "utf8") === recordBytes, "the next run finds the deploy recorded, removes the checkpoint and does not start a second set");
+      await finishedOnce("killed twice while finishing", last, start, saved);
+    });
+
+    // Creations 1 to 3 carry nothing of the economics in their bytes; creation 4 carries them all.
+    await interrupted(async (start) => {
+      const killed = deploy(full, {}, [preload("stop-after-three.mjs", stopWhen('creations.length === 3 && creations[2].status === "confirmed"', "contracts-checkpoint.json"))]);
+      ok(killed.signal === "SIGKILL" && contractCheckpoint().creations.length === 3 && (await nonceOf(deployerAddress)) === start.nonce + 3, `the run is killed with creations 1 to 3 confirmed and the set not signed (signal ${killed.signal})`);
+      if (killed.signal !== "SIGKILL") return;
+      const bytes = readFileSync(contractCheckpointPath, "utf8");
+      const economicsPath = join(mainnetDir, "economics.json");
+      const economics = readFileSync(economicsPath, "utf8");
+      for (const [what, change] of [["another bond", (e) => { e.tiers = e.tiers.map((tier) => ({ ...tier, bondWei: `${tier.bondWei}0` })); }], ["another unbonding time", (e) => { e.unbondingSeconds += 60; }], ["a flag no contract carries", (e) => { e.sessionTickets = !e.sessionTickets; }]]) {
+        const other = JSON.parse(economics);
+        change(other);
+        writeFileSync(economicsPath, JSON.stringify(other));
+        await refused(`going on to creation 4 under ${what}`, /was started under other economics: economics\.json now has digest [0-9a-f]{64}[\s\S]*Nothing was signed or sent/, full);
+        ok(readFileSync(contractCheckpointPath, "utf8") === bytes && (await nonceOf(deployerAddress)) === start.nonce + 3 && !existsSync(recordPath), "  and the checkpoint, the nonce and the record are as they were");
+      }
+      // The same values, written another way, are the same economics.
+      writeFileSync(economicsPath, JSON.stringify(JSON.parse(economics), null, 4) + "\n");
+      const rerun = deploy(full);
+      writeFileSync(economicsPath, economics);
+      await finishedOnce("the economics restored, in other formatting", rerun, start, JSON.parse(bytes).creations);
+    });
+
+    // A finished deploy, and the same command again. The record is the network's own pending
+    // deployment.json, so no --record-template stands in the way of a second set.
+    await interrupted(async (start) => {
+      writeFileSync(recordPath, JSON.stringify(template("mainnet")));
+      const plain = [...mainnet, "--broadcast", "--verify", "--record-rpc-url", RECORD_RPC];
+      const killed = deploy(plain, {}, [preload("stop-after-removal.mjs", stopAfterRemoving("contracts-checkpoint.json"))]);
+      const recordBytes = readFileSync(recordPath, "utf8");
+      const first = JSON.parse(recordBytes).admission.roots.staked?.contract;
+      ok(killed.signal === "SIGKILL" && Boolean(first) && !existsSync(contractCheckpointPath) && (await nonceOf(deployerAddress)) === start.nonce + 4, `--broadcast --verify with no --record-template is killed right after the checkpoint is removed, before it verifies (signal ${killed.signal})${first ? "" : `\n${killed.out}`}`);
+      if (!first) return;
+      const untouched = async () => ok((await nonceOf(deployerAddress)) === start.nonce + 4 && readFileSync(recordPath, "utf8") === recordBytes && !existsSync(contractCheckpointPath), "  and no second set was signed: the nonce and the record are as they were, and there is no checkpoint");
+      await refused("the same command again", new RegExp(`already deployed: its record names the set ${first}[\\s\\S]*--redeploy ${first}[\\s\\S]*Nothing was sent`), plain);
+      await untouched();
+      await refused("--redeploy that names another set", /which --redeploy says to replace[\s\S]*Nothing was sent/, [...plain, "--redeploy", NOT_A_REGISTRY]);
+      await untouched();
+      const redeploy = [...mainnet, "--broadcast", "--record-rpc-url", RECORD_RPC, "--redeploy", first];
+      const replaced = deploy(redeploy);
+      const next = JSON.parse(readFileSync(recordPath, "utf8")).admission.roots.staked.contract;
+      ok(replaced.status === 0 && next !== first && (await nonceOf(deployerAddress)) === start.nonce + 8, `--redeploy with the recorded set's address creates one new set and records it${replaced.status === 0 ? "" : `\n${replaced.out}`}`);
+      await refused("the same --redeploy command again", new RegExp(`names the set ${next}[\\s\\S]*not ${first}[\\s\\S]*that deploy is complete`), redeploy);
+      ok((await nonceOf(deployerAddress)) === start.nonce + 8, "  and no third set was created");
+    });
+
+    // Two runs at once. The first is held in the middle of creation 1 by its RPC.
+    await interrupted(async (start) => {
+      const holding = await startHoldingProxy(url);
+      let holder = null;
+      const first = deployAsync(through(holding.url), {}, (child) => { holder = child; });
+      const reached = await Promise.race([holding.held, first.then(() => false)]);
+      const bytes = reached ? readFileSync(contractCheckpointPath, "utf8") : "";
+      ok(reached, "a first run has signed creation 1 and waits for its RPC");
+      if (reached) {
+        const busy = /another deploy-contracts run of this network is in progress[\s\S]*Nothing was sent/;
+        await refused("a second --broadcast meanwhile", busy, full);
+        await refused("--from-broadcast meanwhile", busy, [...mainnet, "--from-broadcast", join(work, "no-such-run.json"), "--record-rpc-url", RECORD_RPC]);
+        await refused("the library stage meanwhile", busy, libraryStage);
+        ok(readFileSync(contractCheckpointPath, "utf8") === bytes && (await nonceOf(deployerAddress)) === start.nonce, "  and the first run's checkpoint is as it wrote it, with nothing sent");
+      }
+      holder.kill("SIGKILL");
+      const ended = await first;
+      holding.close();
+      if (!reached) { ok(false, `the first run ended early\n${ended.out}`); return; }
+      ok(ended.signal === "SIGKILL" && readdirSync(mainnetDir).every((name) => !/lock/.test(name)), "the first run is killed with SIGKILL and leaves no lock file");
+      await finishedOnce("a killed run holds no lock", deploy(full), start, JSON.parse(bytes).creations);
+    });
+    await interrupted(async (start) => {
+      const runs = await Promise.all([deployAsync(full), deployAsync(full)]);
+      const [won, lost] = [runs.filter(({ status }) => status === 0), runs.filter(({ status }) => status === 1)];
+      ok(won.length === 1 && lost.length === 1 && /another deploy-contracts run of this network is in progress/.test(lost[0].out), `two --broadcast runs started together: one deploys, the other is refused (statuses ${runs.map(({ status }) => status).join(", ")})${won.length === 1 ? "" : `\n${runs.map(({ out }) => out).join("\n---\n")}`}`);
+      ok((await nonceOf(deployerAddress)) === start.nonce + 4 && existsSync(recordPath) && !existsSync(contractCheckpointPath), "  and exactly four creations left the deployer");
+    });
+
     const sent = deploy(full);
     ok(sent.status === 0, `--broadcast succeeds${sent.status === 0 ? "" : `\n${sent.out}`}`);
     if (sent.status !== 0) return;
@@ -631,21 +911,54 @@ async function main() {
     const audit = JSON.parse(readFileSync(join(networkRoot, "mainnet/contracts-deploy.json"), "utf8"));
     ok(audit.chainId === 1 && audit.transactions.map((tx) => tx.contract).join() === "RateCommitmentHasher,WithdrawGroth16Verifier,WithdrawVerifier,StakedReputationSet", "contracts-deploy.json records chain 1 and the four creations");
     ok(/^[0-9a-f]{64}$/.test(audit.launchApprovalSha256 || "") && audit.launchApprovalSha256 !== libraryAudit.launchApprovalSha256, "and the hash of the approval it was sent under, which is not the one the libraries went out under");
-    const runFile = join(work, "broadcast/DeployRegistry.s.sol/1/run-latest.json");
-    ok(existsSync(runFile) && JSON.parse(readFileSync(runFile, "utf8")).chain === 1, "forge wrote its broadcast under the chain 1 folder, where the script looked for it");
+    ok(!existsSync(join(work, "broadcast")) && !existsSync(contractCheckpointPath), "forge sent nothing (it wrote no broadcast file), and the checkpoint is gone");
     let contractGas = 0n;
     for (const tx of audit.transactions) contractGas += BigInt((await rpc(url, "eth_getTransactionReceipt", [tx.hash])).gasUsed);
     ok(contractGas <= DEPLOY_GAS && libraryGas + contractGas <= LIBRARY_GAS + DEPLOY_GAS, `the four contracts used ${contractGas} gas; all six creations used ${libraryGas + contractGas}, inside the ${LIBRARY_GAS + DEPLOY_GAS} the library gate requires`);
     const linked = await rpc(url, "eth_getCode", [staked.hasher, "latest"]);
     ok(linked.toLowerCase().includes(pair.PoseidonT2.slice(2).toLowerCase()) && linked.toLowerCase().includes(pair.PoseidonT3.slice(2).toLowerCase()), "the deployed hasher links the chain 1 library pair");
 
+    // The same deploy sent by `forge script`, from another account. It is what --from-broadcast
+    // records, and it is the reference for the creation bytes this script signs itself.
     console.log("recording an already-sent chain 1 deploy:");
+    const economicsNow = JSON.parse(readFileSync(join(mainnetDir, "economics.json"), "utf8"));
+    const extraTiers = economicsNow.tiers.filter(({ limit }) => limit !== 8);
+    await rpc(url, "anvil_setBalance", [poor, "0x8ac7230489e80000"]);
+    mkdirSync(join(ROOT, "cache"), { recursive: true });
+    const forgeOut = join(ROOT, "cache", `deploy-selftest-${process.pid}.local.json`);
+    const forge = spawnSync("forge", ["script", "contracts/script/DeployRegistry.s.sol:DeployRegistry", "--rpc-url", url, "--broadcast", "--slow", "--libraries", `contracts/PoseidonT2.sol:PoseidonT2:${pair.PoseidonT2}`, "--libraries", `contracts/PoseidonT3.sol:PoseidonT3:${pair.PoseidonT3}`], {
+      cwd: ROOT, encoding: "utf8", timeout: 900_000,
+      env: {
+        ...env, SHADE_TREE_DEPLOYER_KEY: ANVIL_KEY_1, SHADE_TREE_PUBLIC_STAKE_PROFILE: "1", SHADE_TREE_EXPECTED_CHAIN_ID: "1",
+        SHADE_TREE_DEPLOY_STAKED: "1", SHADE_TREE_DEPLOY_REGISTRY: "0", SHADE_TREE_GATEWAY_REGISTRY: REGISTRY, SHADE_TREE_DEPLOY_REAL_VERIFIER: "1",
+        SHADE_TREE_BOND_WEI: economicsNow.tiers.find(({ limit }) => limit === 8).bondWei,
+        SHADE_TREE_TIER_LIMITS: extraTiers.map(({ limit }) => limit).join(","), SHADE_TREE_TIER_BONDS_WEI: extraTiers.map(({ bondWei }) => bondWei).join(","),
+        SHADE_TREE_UNBONDING: String(economicsNow.unbondingSeconds), SHADE_TREE_MIN_UNBONDING: "3720", SHADE_TREE_SLASH_REWARD_DIVISOR: String(economicsNow.slash.rewardDivisor),
+        SHADE_TREE_DEPLOY_OUT: forgeOut, SHADE_TREE_RPC_URL: url,
+      },
+    });
+    rmSync(forgeOut, { force: true });
+    const runFile = join(work, "broadcast/DeployRegistry.s.sol/1/run-latest.json");
+    ok(forge.status === 0 && existsSync(runFile), `forge script DeployRegistry.s.sol deploys the same four contracts from another account${forge.status === 0 ? "" : `\n${forge.stdout}${forge.stderr}`}`);
+    if (forge.status !== 0) return;
+    const forgeRun = JSON.parse(readFileSync(runFile, "utf8"));
+    const forgeAt = (name) => forgeRun.transactions.find(({ contractName }) => contractName === name).contractAddress;
+    const auditAt = (name) => audit.transactions.find(({ contract }) => contract === name).address;
+    const inputOf = async (hash) => (await rpc(url, "eth_getTransactionByHash", [hash])).input.toLowerCase();
+    for (const [i, { contract, hash }] of audit.transactions.entries()) {
+      const [ours, theirs] = [await inputOf(hash), await inputOf(forgeRun.transactions[i].hash)];
+      const [ourArgs, theirArgs] = [auditAt, forgeAt].map((at) => constructorArgs(contract, economicsNow, at).slice(2).toLowerCase());
+      const code = ours.slice(0, ours.length - ourArgs.length);
+      ok(forgeRun.transactions[i].contractName === contract && ours === code + ourArgs && theirs === code + theirArgs, `${contract}: the creation this script signs is byte for byte the one forge sends, apart from the addresses each deploy gave its own contracts`);
+    }
     rmSync(approvalPath);
     await refused("recording a chain 1 deploy with no approval on file", noApproval, [...mainnet, "--from-broadcast", runFile, "--record-rpc-url", RECORD_RPC]);
     approve(["contracts"]);
     const recorded = deploy([...mainnet, "--from-broadcast", runFile, "--record-rpc-url", RECORD_RPC]);
     const again = recorded.status === 0 ? JSON.parse(readFileSync(join(networkRoot, "mainnet/deployment.json"), "utf8")) : null;
-    ok(recorded.status === 0 && JSON.stringify(again.admission.roots.staked) === JSON.stringify(staked), `--from-broadcast rebuilds the same staked root from forge's chain 1 file${recorded.status === 0 ? "" : `\n${recorded.out}`}`);
+    const addressed = ({ contract, deployTx, deployBlock, hasher, withdrawVerifier, ...rest }) => ({ rest: JSON.stringify(rest), contract, deployTx, deployBlock, hasher, withdrawVerifier });
+    const forged = recorded.status === 0 ? addressed(again.admission.roots.staked) : {};
+    ok(recorded.status === 0 && forged.rest === addressed(staked).rest && forged.contract.toLowerCase() === forgeAt("StakedReputationSet").toLowerCase() && forged.deployTx === forgeRun.transactions[3].hash && forged.hasher.toLowerCase() === forgeAt("RateCommitmentHasher").toLowerCase() && forged.withdrawVerifier.toLowerCase() === forgeAt("WithdrawVerifier").toLowerCase(), `--from-broadcast records the deploy in forge's chain 1 file, with the same economics as the record above${recorded.status === 0 ? "" : `\n${recorded.out}`}`);
     // An endpoint on the right chain that does not hold this deploy (a provider that is not in
     // sync, a URL for another network with the same chain id): the chain id check passes, the
     // read-back does not, and the record on disk stays as it was.

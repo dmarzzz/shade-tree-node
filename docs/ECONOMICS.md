@@ -271,7 +271,7 @@ balance 2.0041 ETH before the deploy, 1.9757 ETH after the deploy and the smoke]
 
 | To change | Edit | Then |
 |---|---|---|
-| The bond | `tiers[0].bondWei` in `network/sepolia/economics.json` | a new set: `node scripts/deploy-contracts.selftest.mjs`, `node scripts/deploy-contracts.mjs --network sepolia --fork`, then `--broadcast --verify`; the nodes keep admitting the old set until its members have restaked |
+| The bond | `tiers[0].bondWei` in `network/sepolia/economics.json` | a new set: `node scripts/deploy-contracts.selftest.mjs`, `node scripts/deploy-contracts.mjs --network sepolia --fork`, then `--broadcast --verify --redeploy <the set in deployment.json>`; the nodes keep admitting the old set until its members have restaked |
 | Add a tier beside 8 | another entry in `tiers[]`, and `defaultLimit` | the same: tiers are constructor arguments, so a new set |
 | A single tier other than 8 | not possible with this contract | `DEFAULT_LIMIT` is a Solidity constant; it needs a contract change, a new bytecode manifest and a new set |
 | Session tickets | `sessionTickets` | no new set: the record carries the switch; rebuild the record and roll the fleet |

@@ -147,7 +147,8 @@ publicnode, the pair staging runs on).
 ```sh
 node scripts/deploy-contracts.mjs --network sepolia --fork          # last rehearsal
 SHADE_TREE_DEPLOYER_KEY="0x$(sops -d --extract '["vault_shadenet_deployer_key"]' "$SHADENET_DEPLOYER_SOPS")" \
-ETHERSCAN_API_KEY=… node scripts/deploy-contracts.mjs --network sepolia --broadcast --verify
+ETHERSCAN_API_KEY=… node scripts/deploy-contracts.mjs --network sepolia --broadcast --verify \
+  --redeploy <the set network/sepolia/deployment.json names now>   # leave out when it names none
 SHADE_TREE_SMOKE_KEY="$SHADE_TREE_DEPLOYER_KEY" \
 node scripts/smoke-staking.mjs --rpc-url https://ethereum-sepolia-rpc.publicnode.com \
   --contract "$(node -p 'require("./network/sepolia/deployment.json").admission.roots.staked.contract')"
@@ -156,6 +157,12 @@ node scripts/smoke-staking.mjs --rpc-url https://ethereum-sepolia-rpc.publicnode
 Expected: `read back OK`, `sourcify … verified` and `etherscan … verified` for the hasher, both
 verifiers and the set, then the smoke's register/exit/slash lines and `a is unbonding until …`.
 Rerun the smoke with `--resume` after 24 h for the withdraw.
+
+If the deploy stops part way, run the same command again with the same key and checkout. It
+finishes from `network/sepolia/contracts-checkpoint.json` and pays for nothing twice
+(`docs/ONCHAIN-DEPLOY.md`, "The four contracts, by the same rules"). Do not delete that file.
+Once the record is written the same command is refused and sends nothing, so it cannot create a
+second set.
 
 The deploy writes `network/sepolia/deployment.json` (new set, `registerInput:
 "identityCommitment"`, your tiers) and `network/sepolia/contracts-deploy.json` (audit trail).

@@ -5,6 +5,9 @@
 #
 #   scripts/staging-up.sh              deploy + verify + smoke (rehearse first: --fork)
 #   scripts/staging-up.sh --fork       the same on an anvil fork of Sepolia; writes nothing
+#   scripts/staging-up.sh --redeploy <set>
+#                                      deploy a new set in place of <set>, the one deployment.json
+#                                      names now; without it a deployed network is refused
 #   scripts/staging-up.sh --resume     finish the smoke's withdraw after unbonding
 #
 # Needs SOPS_AGE_KEY_FILE (agent-devops keys.txt) and, for Etherscan, ETHERSCAN_API_KEY. The deployer
@@ -26,6 +29,9 @@ if [ "${1:-}" = "--resume" ]; then
   exec node scripts/smoke-staking.mjs --rpc-url "$RPC" --contract "$SET" --resume
 fi
 
-node scripts/deploy-contracts.mjs --network sepolia-staging --broadcast --verify --rpc-url "$RPC"
+REDEPLOY=()
+if [ "${1:-}" = "--redeploy" ]; then REDEPLOY=(--redeploy "${2:?--redeploy needs the address of the set to replace}"); fi
+
+node scripts/deploy-contracts.mjs --network sepolia-staging --broadcast --verify --rpc-url "$RPC" ${REDEPLOY[@]+"${REDEPLOY[@]}"}
 SET="$(node -e 'console.log(require("./network/sepolia-staging/deployment.json").admission.roots.staked.contract)')"
 node scripts/smoke-staking.mjs --rpc-url "$RPC" --contract "$SET"
