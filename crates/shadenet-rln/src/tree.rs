@@ -160,7 +160,7 @@ impl MerkleTree {
 
         // zeroes[0] = hash(id); zeroes[l+1] = poseidon2(zeroes[l], zeroes[l]).
         let mut zeroes = Vec::with_capacity(depth);
-        let mut z = keccak_hash_to_field(id);
+        let mut z = Self::zero_value_for(id);
         for _ in 0..depth {
             zeroes.push(z);
             z = poseidon2(z, z);
@@ -239,6 +239,12 @@ impl MerkleTree {
     /// Panics if `index` is not an existing leaf slot.
     pub fn leaf(&self, index: usize) -> Fr {
         self.nodes[0][index]
+    }
+
+    /// The zero value of any tree built for group `id`, whatever its depth or
+    /// leaves. [`try_new`](Self::try_new) seeds `zeroes[0]` from this function.
+    pub fn zero_value_for(id: &BigUint) -> Fr {
+        keccak_hash_to_field(id)
     }
 
     /// The tree zero value (`zeroes[0]` = `hash(id)`), i.e. the value a removed

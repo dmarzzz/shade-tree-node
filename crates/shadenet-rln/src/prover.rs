@@ -96,7 +96,8 @@ pub struct EnvelopeInput {
     pub signal: Option<String>,
     /// The epoch the proof is for (`externalNullifier = poseidon2(epoch, rlnIdentifier)`).
     pub epoch: u64,
-    /// RLN identifier / group id (decimal, default "1").
+    /// RLN identifier / group id (canonical decimal below the BN254 scalar field
+    /// modulus, default "1").
     pub rln_identifier: String,
     /// `userMessageLimit` = K (per-epoch rate cap).
     pub user_message_limit: u64,
@@ -267,7 +268,8 @@ impl ResidentProver {
 
     /// Use this resident's circuit and the supplied path instead of the
     /// input's `circuits_dir` and `members`. The proof is checked against
-    /// `root`; callers must obtain that root from a trusted group.
+    /// `root`; callers must obtain that root from a trusted group built for
+    /// `input.rln_identifier`. A mismatch is not detectable here.
     pub fn prove_with_merkle_proof(
         &self,
         input: &EnvelopeInput,
@@ -373,9 +375,18 @@ impl ResidentProver {
     }
 }
 
+/// Accept only the wire spelling (`isWireField` in `packages/node/lib/rln-field.mjs`):
+/// canonical decimal below the field modulus. The tree's zero value hashes the
+/// identifier mod 2^256 but the external nullifier reduces it into `Fr`, so a
+/// larger value could match one group's tree and carry another's nullifier.
 fn identifier(input: &EnvelopeInput) -> Result<BigUint, String> {
-    BigUint::parse_bytes(input.rln_identifier.as_bytes(), 10)
-        .ok_or_else(|| "rln_identifier must be a decimal integer".into())
+    let s = input.rln_identifier.as_str();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return Err("rln_identifier must be a canonical decimal integer".into());
+    }
+    let id = parse_fr(s).map_err(|e| format!("rln_identifier: {e}"))?;
+    Ok(id.into_bigint().into())
 }
 
 /// Build an envelope from the ordered group, reusing the resident keys.
@@ -398,12 +409,22 @@ pub fn build_envelope(input: &EnvelopeInput) -> Result<BuiltEnvelope, String> {
 }
 
 /// Prove against a pre-built group rather than parsing `input.members`.
+/// The tree must have been built for `input.rln_identifier`. A tree whose zero
+/// value belongs to another identifier is an error before the path is extracted.
+/// Comparing roots would not be enough: a full tree has no empty slots, so its
+/// root does not depend on the identifier.
 pub fn build_envelope_with_tree(
     input: &EnvelopeInput,
     tree: &MerkleTree,
 ) -> Result<BuiltEnvelope, String> {
     if tree.depth() != TREE_DEPTH {
         return Err(format!("expected tree depth {TREE_DEPTH}"));
+    }
+    if tree.zero_value() != MerkleTree::zero_value_for(&identifier(input)?) {
+        return Err(format!(
+            "tree zero value does not match rln_identifier {}: the tree was built for another group",
+            input.rln_identifier
+        ));
     }
     let leaf_fr = parse_fr(&input.member_leaf).map_err(|e| format!("member_leaf: {e}"))?;
     let index = tree
@@ -414,6 +435,9 @@ pub fn build_envelope_with_tree(
 }
 
 /// As `build_envelope_with_tree`, but reuse an already extracted path.
+/// A root and path do not carry the group's zero value, so this cannot detect a
+/// path from another group. The caller must take both from a tree built for
+/// `input.rln_identifier`.
 pub fn build_envelope_with_proof(
     input: &EnvelopeInput,
     root: Fr,
@@ -693,6 +717,129 @@ mod tests {
         let second = load();
         assert!(!Arc::ptr_eq(&first, &second));
         assert!(!second.uses_native_witness());
+    }
+
+    fn group_input(leaf: Fr, rln_identifier: &str) -> EnvelopeInput {
+        EnvelopeInput {
+            identity_secret: "111".into(),
+            member_leaf: fr_to_dec(&leaf),
+            members: vec![],
+            target: "example.com:443".into(),
+            nonce: "00112233445566778899aabbccddeeff".into(),
+            signal: None,
+            epoch: 7,
+            rln_identifier: rln_identifier.into(),
+            user_message_limit: 8,
+            message_id: 0,
+            circuits_dir: Some(
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../circuits/rln").to_string(),
+            ),
+        }
+    }
+
+    #[test]
+    fn a_tree_only_proves_for_the_group_it_was_built_for() {
+        let leaf = crate::tree::rate_commitment(Fr::from(111), 8);
+        let vkey = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../circuits/rln/verification_key.json"
+        ))
+        .unwrap();
+        let key = crate::verify::VerifyingKey::parse(&serde_json::from_slice(&vkey).unwrap());
+        let key = key.unwrap();
+        for leaves in [vec![leaf], vec![Fr::from(99), leaf, Fr::from(100)]] {
+            let trees = [1u8, 2].map(|id| MerkleTree::new(&id.into(), TREE_DEPTH, &leaves));
+            assert_ne!(trees[0].root(), trees[1].root());
+            for (tree, id, other) in [(&trees[0], 1u8, "2"), (&trees[1], 2, "1")] {
+                let error = build_envelope_with_tree(&group_input(leaf, other), tree)
+                    .err()
+                    .expect("a tree for another group must be rejected");
+                assert!(error.contains("zero value"), "{error}");
+                assert!(
+                    error.contains(&format!("rln_identifier {other}")),
+                    "{error}"
+                );
+
+                let built =
+                    build_envelope_with_tree(&group_input(leaf, &id.to_string()), tree).unwrap();
+                let signals = ["y", "root", "nullifier", "x", "externalNullifier"]
+                    .map(|k| parse_fr(built.public_signals[k].as_str().unwrap()).unwrap());
+                assert_eq!(signals[1], tree.root());
+                assert_eq!(signals[4], external_nullifier(7, &id.into()));
+                let proof = crate::verify::parse_proof(&built.proof).unwrap();
+                assert!(crate::verify::verify(&key, &proof, &signals).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn group_mismatch_and_bad_identifier_are_reported_before_membership() {
+        let leaf = crate::tree::rate_commitment(Fr::from(111), 8);
+        let empty = MerkleTree::new(&1u8.into(), TREE_DEPTH, &[]);
+        for (id, expected) in [
+            ("1", "member_leaf not present"),
+            ("2", "zero value"),
+            ("0", "zero value"),
+            ("", "rln_identifier must be a canonical decimal integer"),
+            ("0x1", "rln_identifier must be a canonical decimal integer"),
+            ("+1", "rln_identifier must be a canonical decimal integer"),
+            ("1_0", "rln_identifier must be a canonical decimal integer"),
+            ("01", "rln_identifier must be a canonical decimal integer"),
+            ("00", "rln_identifier must be a canonical decimal integer"),
+            (" 1", "rln_identifier must be a canonical decimal integer"),
+        ] {
+            let error = build_envelope_with_tree(&group_input(leaf, id), &empty)
+                .err()
+                .unwrap();
+            assert!(error.contains(expected), "{id:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn identifier_is_bounded_by_the_field_modulus() {
+        let leaf = crate::tree::rate_commitment(Fr::from(111), 8);
+        let modulus: BigUint = Fr::MODULUS.into();
+        for id in [BigUint::from(0u8), &modulus - 1u8] {
+            let tree = MerkleTree::new(&id, TREE_DEPTH, &[leaf]);
+            let input = group_input(leaf, &id.to_string());
+            let built = build_envelope_with_tree(&input, &tree).unwrap();
+            assert_eq!(built.rln_identifier, id.to_string());
+            assert_eq!(
+                built.external_nullifier,
+                fr_to_dec(&external_nullifier(7, &id))
+            );
+        }
+
+        // 1 + 2^256 has group 1's zero value but another external nullifier.
+        let wrapped = (BigUint::from(1u8) << 256u32) + 1u8;
+        let group_one = MerkleTree::new(&1u8.into(), TREE_DEPTH, &[leaf]);
+        assert_eq!(MerkleTree::zero_value_for(&wrapped), group_one.zero_value());
+        assert_ne!(
+            external_nullifier(7, &wrapped),
+            external_nullifier(7, &1u8.into())
+        );
+        // The modulus has its own zero value but group 0's external nullifier.
+        assert_eq!(
+            external_nullifier(7, &modulus),
+            external_nullifier(7, &0u8.into())
+        );
+        let group_modulus = MerkleTree::new(&modulus, TREE_DEPTH, &[leaf]);
+        for (id, tree) in [(&wrapped, &group_one), (&modulus, &group_modulus)] {
+            let mut input = group_input(leaf, &id.to_string());
+            input.members = vec![fr_to_dec(&leaf)];
+            let (siblings, path) = tree.create_proof(0);
+            for result in [
+                build_envelope_with_tree(&input, tree),
+                build_envelope_with_proof(&input, tree.root(), &siblings, &path),
+                build_envelope(&input),
+            ] {
+                let error = result.err().expect("an out-of-field id must be rejected");
+                assert!(
+                    error.starts_with("rln_identifier: ") && error.contains("not below"),
+                    "{id}: {error}"
+                );
+            }
+        }
     }
 
     #[cfg(feature = "embedded-artifacts")]
