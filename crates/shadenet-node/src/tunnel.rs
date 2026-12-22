@@ -754,3 +754,6 @@ mod tests {
         assert!(elapsed >= Duration::from_millis(2500), "took {elapsed:?}");
     }
 }
+
+#[cfg(test)]
+mod bounded;

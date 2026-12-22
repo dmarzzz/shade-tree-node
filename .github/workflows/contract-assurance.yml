@@ -9,6 +9,7 @@ name: contract assurance
 #                   Optimization findings are printed and never fail it.
 #   gas snapshot -- the two libraries, the four contracts and one member lifecycle on anvil with
 #                   real Groth16 proofs; every receipt must match docs/audit/gas-snapshot.json.
+#   symbolic     -- the Halmos proofs in test/formal/ and their mutants (docs/FORMAL.md).
 #
 # Tool versions are pinned to the ones the committed results were made with (2026-12-11):
 # slither-analyzer 0.11.4 with crytic-compile 0.3.11, and Foundry v1.3.2. The contracts job in
@@ -33,6 +34,7 @@ on:
       - "docs/ECONOMICS.md"
       - "scripts/slither-gate.mjs"
       - "scripts/slither-gate.selftest.mjs"
+      - "scripts/symbolic.mjs"
       - "scripts/gas-snapshot.mjs"
       - "scripts/gas-snapshot.selftest.mjs"
       - ".github/workflows/contract-assurance.yml"
@@ -49,6 +51,8 @@ env:
   FOUNDRY_VERSION: v1.3.2
   SLITHER_VERSION: 0.11.4
   CRYTIC_COMPILE_VERSION: 0.3.11
+  HALMOS_VERSION: 0.3.3
+  Z3_VERSION: 4.12.6.0
 
 jobs:
   slither:
@@ -92,6 +96,38 @@ jobs:
           name: slither-${{ github.run_id }}
           path: slither.json
           if-no-files-found: warn
+
+  symbolic:
+    name: symbolic proofs (halmos)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
+        with:
+          version: ${{ env.FOUNDRY_VERSION }}
+
+      - name: Install Halmos
+        run: python -m pip install "halmos==${HALMOS_VERSION}" "z3-solver==${Z3_VERSION}"
+
+      - name: Prove
+        run: node scripts/symbolic.mjs
+
+      - name: Check that broken contracts are caught
+        run: node scripts/symbolic.mjs --mutants
 
   gas-snapshot:
     name: gas snapshot (anvil, real proofs)

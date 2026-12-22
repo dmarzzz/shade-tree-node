@@ -158,8 +158,9 @@ confirmed that run **[repo]**.
 - Invariants I1 to I15, written in `../CONTRACTS-AUDIT.md` section 2, with the Foundry
   invariant tests that exercise them **[repo]**.
 - Gas per step, re-measured in CI against `gas-snapshot.json` **[measured]**.
-- No symbolic execution or formal verification has been run on the Solidity. #477 scopes
-  proofs for the contract lifecycle and is open **[repo: issue state read 2026-12-11]**.
+- Halmos proofs of the stake accounting in `StakedReputationSet` and `GatewayRegistry` (#477).
+  Scope and assumptions are in `../FORMAL.md`; the Merkle root, Groth16 and `PaidAccessSet` are
+  not covered by them **[measured 2026-12-22]**.
 
 ## Known issues
 
