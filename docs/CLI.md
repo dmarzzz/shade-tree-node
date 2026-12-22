@@ -115,6 +115,8 @@ arguments. Prefer a hidden shell read into `SHADE_TREE_SECRET` as shown in the
 | `--directory` | `SHADE_TREE_DIRECTORY` | client |
 | `--dir-signer` | `SHADE_TREE_DIR_SIGNER` | client |
 | `--shim-port` | `SHADE_TREE_SHIM_PORT` | client |
+| `--tor-control-port` | `SHADE_TREE_TOR_CONTROL_PORT` | client (the control port of its own Tor; off when unset) |
+| `--hsfetch-step-ms` | `SHADE_TREE_HSFETCH_STEP_MS` | client (needs `--tor-control-port`) |
 | `--identity` | `SHADE_TREE_GW_IDENTITY` | heartbeat |
 | `--weight` | `SHADE_TREE_GW_WEIGHT` | gateway announce / heartbeat |
 | `--interval` | `SHADE_TREE_BOOTNODE_HEARTBEAT` | gateway announce / heartbeat |

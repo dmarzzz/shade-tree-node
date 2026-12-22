@@ -58,6 +58,8 @@ const FLAG_ENV = {
   "directory-refresh-ms": "SHADE_TREE_DIRECTORY_REFRESH_MS",
   "rotation-spread": "SHADE_TREE_ROTATION_SPREAD",
   "shim-port": "SHADE_TREE_SHIM_PORT",
+  "tor-control-port": "SHADE_TREE_TOR_CONTROL_PORT", // #422: re-fetch past a silent directory server
+  "hsfetch-step-ms": "SHADE_TREE_HSFETCH_STEP_MS",
   // gateway announce / heartbeat
   identity: "SHADE_TREE_GW_IDENTITY",
   weight: "SHADE_TREE_GW_WEIGHT",

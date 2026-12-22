@@ -4,6 +4,16 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### JS client: a silent onion directory server no longer holds a dial for 120 s (#422)
+
+- With `SHADE_TREE_TOR_CONTROL_PORT` / `--tor-control-port` / `torControlPort` set to the control
+  port of the client's own Tor, a dial that has no descriptor 5 s after the newest request
+  (`SHADE_TREE_HSFETCH_STEP_MS`, 1000 to 30000) makes Tor ask the next responsible directory server,
+  for at most 50 s per dial attempt. The SOCKS dial and its timeout are unchanged.
+- Off by default. `scripts/run-client.sh` turns it on for the Tor it starts itself. It needs a
+  loopback Tor with cookie auth, and any control-port failure leaves the dial as it was.
+- The Rust client is unchanged: Arti has no control port and times out each directory server itself.
+
 ### The member lifecycle on a fork of mainnet, in CI (#478 MN1, the last exit criterion)
 
 No contract source and no deployed bytecode changes. Nothing is sent to mainnet by anything here.

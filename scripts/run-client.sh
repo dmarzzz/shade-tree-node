@@ -36,6 +36,9 @@ if [ -n "${SHADE_TREE_TOR_PORT:-}" ]; then
 else
   bash scripts/start-tor-client.sh
   export SHADE_TREE_TOR_PORT=9260
+  # This Tor is ours (tor/torrc.client), so the client may use its control port to get past a
+  # silent onion directory server. Set it to 0 to turn that off.
+  export SHADE_TREE_TOR_CONTROL_PORT="${SHADE_TREE_TOR_CONTROL_PORT:-9261}"
 fi
 
 if pgrep -f "packages/node/client/shim.mjs" >/dev/null; then

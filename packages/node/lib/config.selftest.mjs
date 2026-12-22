@@ -13,9 +13,10 @@ import { Wallet } from "ethers";
 import { pubkeyToOnion } from "./directory.mjs";
 import {
   isOnion, isEd25519PubHex, isPrivHex, isEthAddress, isPort, isPortOrOff,
-  isUrl, isField, isPosInt, isNonNegInt, isEnum,
+  isUrl, isField, isPosInt, isNonNegInt, isEnum, isHsfetchStepMs,
   validateConfig, ROLES, ROLE_SPECS,
 } from "./config.mjs";
+import { isHsfetchStep } from "../client/hsfetch.mjs";
 
 let failures = 0;
 const ok = (cond, msg) => { if (cond) console.log(`  ok   ${msg}`); else { console.log(`  FAIL ${msg}`); failures++; } };
@@ -153,6 +154,14 @@ function main() {
     ok(errFor(validateConfig("client", { ...pin, SHADE_TREE_SHIM_PORT: "8888", SHADE_TREE_METRICS_PORT: "8888" }), "SHADE_TREE_METRICS_PORT"), "Proxy metrics cannot reuse its local CONNECT port");
     ok(errFor(validateConfig("client", { SHADE_TREE_SECRET: SECRET, SHADE_TREE_DIRECTORY: "d.json", SHADE_TREE_DIR_SIGNER: "0x" + SIGNER }), "SHADE_TREE_DIR_SIGNER"), "0x-prefixed signer fails on SHADE_TREE_DIR_SIGNER");
     ok(errFor(validateConfig("client", { SHADE_TREE_SECRET: "0x0", SHADE_TREE_ONION: ONION }), "SHADE_TREE_SECRET"), "zero secret fails on SHADE_TREE_SECRET (non-field)");
+
+    // #422: the control port of the client's own Tor and the re-fetch step
+    ok(validateConfig("client", { ...pin, SHADE_TREE_TOR_CONTROL_PORT: "9261", SHADE_TREE_HSFETCH_STEP_MS: "5000" }).ok, "control port + re-fetch step pass");
+    ok(validateConfig("client", { ...pin, SHADE_TREE_TOR_CONTROL_PORT: "0" }).ok, "control port 0 (off) passes");
+    ok(validateConfig("client", { ...pin, SHADE_TREE_TOR_CONTROL_PORT: "00" }).ok, "control port 00 (off) passes");
+    ok(errFor(validateConfig("client", { ...pin, SHADE_TREE_TOR_CONTROL_PORT: "65536" }), "SHADE_TREE_TOR_CONTROL_PORT"), "out-of-range control port is rejected");
+    ok(errFor(validateConfig("client", { ...pin, SHADE_TREE_HSFETCH_STEP_MS: "999" }), "SHADE_TREE_HSFETCH_STEP_MS"), "a step under 1 s is rejected");
+    ok(["", "0", "999", "1000", "5000", "30000", "30001", "5s", "-1", 5000].every((v) => isHsfetchStepMs(v) === isHsfetchStep(v)), "the validator and the client accept the same steps");
 
     // no discovery configured at all
     ok(errFor(validateConfig("client", { SHADE_TREE_SECRET: SECRET }), "SHADE_TREE_ONION"), "secret but no discovery mode fails (attributed to SHADE_TREE_ONION with a mode hint)");

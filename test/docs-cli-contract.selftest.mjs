@@ -83,6 +83,8 @@ assert.match(clients, /`shade-tree proxy` command fails before startup[^.]*witho
 const config = docs.get("docs/CONFIG.md");
 for (const name of [
   "SHADE_TREE_SOCKS_ISOLATION",
+  "SHADE_TREE_TOR_CONTROL_PORT",
+  "SHADE_TREE_HSFETCH_STEP_MS",
   "SHADE_TREE_PAY_HTTP_TIMEOUT_MS",
   "SHADE_TREE_PROXY_URL",
   "SHADE_TREE_NO_PROXY",

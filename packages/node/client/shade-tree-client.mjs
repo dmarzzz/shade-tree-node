@@ -36,6 +36,7 @@ import { verifyReceipt } from "../lib/receipt.mjs";
 import { configuredContracts, loadGroupFromContract } from "../lib/root-provider.mjs";
 import { admitPathOfSource, parseLeafSource, envFlag, ADMIT_ORDER } from "../lib/admission.mjs";
 import { applyClientNetworkEnv } from "../lib/network-record.mjs";
+import { hsfetchHelperFor } from "./hsfetch.mjs";
 import {
   ShadeTreeSlotStateError,
   allocatePersistentSlot,
@@ -652,6 +653,13 @@ export class ShadeTreeClient {
     this.torHost = opts.torHost || process.env.SHADE_TREE_TOR_HOST || "127.0.0.1";
     this.torPort = Number(opts.torPort || process.env.SHADE_TREE_TOR_PORT || 9250);
     this.dialAttempts = Number(opts.dialAttempts || 4);
+    // Re-fetch a descriptor that a silent directory server holds up (#422). Off (null) unless the
+    // control port of the client's own Tor is named. `hsfetchHelper` is the test seam.
+    this._hsfetch = opts.hsfetchHelper || hsfetchHelperFor({
+      torHost: this.torHost,
+      controlPort: opts.torControlPort ?? process.env.SHADE_TREE_TOR_CONTROL_PORT,
+      stepMs: opts.hsfetchStepMs ?? process.env.SHADE_TREE_HSFETCH_STEP_MS,
+    });
     // The gateway must acknowledge the envelope before a candidate is considered healthy.
     // These option-only seams keep the production bounds fixed while letting offline tests use
     // small timeouts/caps without sleeping or allocating 64 KiB frames.
@@ -861,6 +869,11 @@ export class ShadeTreeClient {
   async _dial(onion, attempts = this.dialAttempts, socksAuth = null) {
     let lastErr;
     for (let i = 0; i < attempts; i++) {
+      // Runs beside the dial, which neither waits for it nor sees its errors (hsfetch.mjs).
+      // A helper that throws must not prevent the dial or replace its result, hence both guards.
+      let stopWatch = null;
+      try { stopWatch = this._hsfetch?.watch(onion); } catch { /* the dial goes on without it */ }
+      const endWatch = () => { try { stopWatch?.(); } catch { /* the dial's own outcome stands */ } };
       try {
         const proxy = { host: this.torHost, port: this.torPort, type: 5 };
         if (socksAuth) { proxy.userId = socksAuth.userId; proxy.password = socksAuth.password; }
@@ -873,7 +886,10 @@ export class ShadeTreeClient {
         return socket;
       } catch (e) {
         lastErr = e;
+        endWatch();
         if (i < attempts - 1) await new Promise((r) => setTimeout(r, 3000));
+      } finally {
+        endWatch();
       }
     }
     throw lastErr;

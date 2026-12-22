@@ -65,6 +65,8 @@ an environment fallback is listed below; test injection hooks such as
 | `rotationSpread` | `SHADE_TREE_ROTATION_SPREAD` | `true` | Smooth weighted round-robin for each new tunnel's first gateway. Pass `false` for independent weighted-random choices. |
 | `torHost` | `SHADE_TREE_TOR_HOST` | `127.0.0.1` | Tor SOCKS host. |
 | `torPort` | `SHADE_TREE_TOR_PORT` | `9250` | Tor SOCKS port. The bundled client script uses `9260`. |
+| `torControlPort` | `SHADE_TREE_TOR_CONTROL_PORT` | off | Control port of the client's own loopback Tor. Lets a dial get past a silent onion directory server ([how it works](CLIENTS.md#a-silent-directory-server-on-a-cold-dial)). |
+| `hsfetchStepMs` | `SHADE_TREE_HSFETCH_STEP_MS` | `5000` | Wait per directory server before asking the next one, 1000 to 30000 ms. |
 | `socksIsolation` | `SHADE_TREE_SOCKS_ISOLATION` | enabled | Give each CONNECT tunnel distinct SOCKS credentials. This isolates Tor streams only when the Tor endpoint enables `IsolateSOCKSAuth`. |
 | `limit` | `SHADE_TREE_LIMIT` | bundled network `defaultLimit` (current Sepolia: `8`), otherwise `8` | The private rate tier used when the member leaf was enrolled. |
 | `ratePolicy` | none | bundled network policy when using bundled discovery | Expected fixed epoch, root freshness, and payload ceiling. Dynamic selection fails closed when a node's onion-signed `caps.rate` is absent or different. |
