@@ -1,0 +1,62 @@
+[package]
+name = "pq-stark-rln"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Research prototype for issue #476: hash-based ZK-STARK RLN. Not for production."
+
+# Own workspace on purpose: nothing here touches the root manifest or lockfile.
+[workspace]
+
+[features]
+default = ["groth16-baseline", "parallel"]
+# Rayon in every Plonky3 crate. RAYON_NUM_THREADS=1 gives single-thread numbers.
+parallel = ["p3-dft/parallel"]
+# Benchmarks the shipping BN254 prover and verifier next to the STARK. Pulls in wasmer; build
+# with --no-default-features for the STARK alone.
+groth16-baseline = [
+    "dep:shadenet-rln",
+    "dep:ark-bn254",
+    "dep:ark-circom",
+    "dep:ark-groth16",
+    "dep:ark-serialize",
+    "dep:ark-std",
+    "dep:num-bigint",
+    "dep:serde_json",
+    "dep:tokio",
+    "dep:wasmer",
+]
+
+[dependencies]
+p3-air = "=0.8.0"
+p3-challenger = "=0.8.0"
+p3-commit = "=0.8.0"
+p3-dft = "=0.8.0"
+p3-field = "=0.8.0"
+p3-fri = "=0.8.0"
+p3-keccak = "=0.8.0"
+p3-koala-bear = "=0.8.0"
+p3-matrix = "=0.8.0"
+p3-merkle-tree = "=0.8.0"
+p3-poseidon2 = "=0.8.0"
+p3-symmetric = "=0.8.0"
+p3-uni-stark = "=0.8.0"
+postcard = { version = "1.1", features = ["use-std"] }
+rand = "0.10"
+
+shadenet-rln = { path = "../../crates/shadenet-rln", optional = true }
+ark-bn254 = { version = "0.5", optional = true }
+ark-circom = { version = "0.5", optional = true }
+ark-groth16 = { version = "0.5", default-features = false, optional = true }
+ark-serialize = { version = "0.5", optional = true }
+ark-std = { version = "0.5", optional = true }
+num-bigint = { version = "0.4", optional = true }
+serde_json = { version = "1", optional = true }
+tokio = { version = "1", features = ["full"], optional = true }
+wasmer = { version = "4", optional = true }
+
+# With debug assertions on, Plonky3's prover panics on an unsatisfied trace. The negative tests
+# need the malicious prover to finish so that the verifier is what says no.
+[profile.dev]
+opt-level = 3
+debug-assertions = false
