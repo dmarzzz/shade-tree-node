@@ -365,25 +365,32 @@ member's own rate accounting matches what the gateway enforces. Run the slasher 
 ### Recovering an unreadable spent snapshot
 
 Both the Rust node and the JS gateway log `cannot restore spent snapshot` with the affected path
-and stop before accepting traffic. The snapshot records which member slots this node has already
-admitted. A missing file starts an empty set.
+and stop before accepting traffic. The JS gateway uses a standalone v1 snapshot. On Rust, a v2
+snapshot and its `<path>.wal` journal are a pair: the journal can contain acknowledged admissions
+not yet in the snapshot. Downgrading is unsupported: builds with #501 or later (Rust and JS)
+reject v2, whereas earlier builds (including v0.7.5 JS) start empty and can overwrite it. Do not
+edit the version.
 
 1. Stop the node and its socket unit if socket activation is enabled. Record the time it last
-   accepted traffic. Keep the rejected file private. It contains live proof shares.
+   accepted traffic. Keep the state files private. They contain live proof shares.
 2. Check the configured path (`SHADE_TREE_SPENT_STATE_FILE`), mount, available disk space and
-   service account's access. If fixing the mount or permissions makes the current snapshot readable,
-   restart with that file and confirm the log reports `spent set restored`.
-3. If the snapshot cannot be recovered, keep the node offline for two full configured epochs
+   service account's access. For Rust v2, check both files. Never create an empty replacement
+   journal or mix files from different backups. If the current state is intact, restart with it
+   and confirm the log reports `spent set restored` and startup succeeds.
+3. If the current state cannot be recovered, keep the node offline for two full configured epochs
    after its last admission. Use the time the node stopped if the last admission time is unknown.
    At the default 120 seconds per epoch, this takes four minutes. An older backup can omit later
-   admissions and needs the same wait.
-4. After the wait, move the rejected file aside in its private state directory. Restart with
-   persistence enabled. Check that a new snapshot appears and that the log shows no snapshot
-   write errors before returning the node to service.
+   admissions and needs the same wait. Restore Rust v2 backups as a pair from one stopped node.
+4. To reset after the wait, move the rejected files aside in the private state directory. **On Rust,
+   move both `<path>` and `<path>.wal` together** (whichever exist). Moving only the snapshot
+   leaves an orphan journal, even if empty, and Rust refuses to start. Leave `<path>.lock` in
+   place. On JS, move only the standalone snapshot.
+5. Restart with persistence enabled. Check the logs for write errors. Rust creates the pair on
+   the first persistent change or compaction, not necessarily at startup.
 
-A successful flush syncs the snapshot before replacement. On Unix it also syncs the directory
-after replacement. Admissions since the last successful flush exist only in memory. The node
-normally flushes every two seconds. Repeated write failures extend that window.
+Rust syncs the journal before acknowledging an admission. The JS gateway normally flushes its
+snapshot every two seconds. JS admissions since the last successful flush exist only in memory;
+repeated write failures extend that window.
 
 ---
 

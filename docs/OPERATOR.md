@@ -583,8 +583,11 @@ space, mount and permissions. The node refuses the request without opening a
 new tunnel or session book. Only the spent marker is durable, not books or
 open tunnels. A refusal can still consume the in-memory budget, leave a partial
 or complete write, or trigger over-spend evidence submission. Keep the snapshot
-and `.wal` together. A WAL-backed snapshot without its `.wal` stops startup.
-Downgrading after the WAL marker is written is unsupported.
+and `<path>.wal` together. Rust refuses to start with a v2 snapshot missing its
+journal or a journal missing its snapshot. Downgrading is unsupported: builds
+with #501 or later (Rust and JS) reject v2, whereas earlier builds (including
+v0.7.5 JS) start empty and can overwrite it. For recovery or a deliberate reset, follow the
+[spent snapshot recovery steps](INCIDENT.md#recovering-an-unreadable-spent-snapshot).
 The `spent-capacity` refusal metric label indicates a live
 set or admission size limit. Only one writer may hold `<path>.lock`; never
 remove it while running. Startup truncates an incomplete final frame without

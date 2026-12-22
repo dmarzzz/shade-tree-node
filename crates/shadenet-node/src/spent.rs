@@ -70,14 +70,18 @@ struct Entry {
     at: u64,
 }
 
+// Snapshot-only readers ignore extra fields but reject any version other than 1.
+const WAL_VERSION: u32 = 2;
+
 #[derive(Serialize, Deserialize)]
 struct Snapshot {
     version: u32,
     entries: Vec<Entry>,
     envs: Vec<(String, u64)>,
     // A renamed snapshot can coexist with all or part of the previous log.
-    #[serde(default)]
-    through: u64,
+    // Only a legacy snapshot may omit the replay boundary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    through: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     wal: bool,
 }
@@ -221,8 +225,8 @@ impl Inner {
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             wal: true,
-            through: 0,
-            version: 1,
+            through: Some(0),
+            version: WAL_VERSION,
             entries: self
                 .seen
                 .iter()
@@ -328,8 +332,8 @@ impl SpentSet {
                 .as_ref()
                 .map_or_else(String::new, |p| format!(" {}", p.display()));
             format!(
-                "cannot restore spent snapshot{file}: {e} (do not delete it; move it aside only \
-                 if you accept reopening budgets for up to two epochs)"
+                "cannot restore spent snapshot{file}: {e} (do not delete spent state; move the \
+                 snapshot and its .wal aside together only after two full epochs offline)"
             )
         })?;
         Ok(set)
@@ -466,8 +470,8 @@ impl SpentSet {
 
     // Snapshot         absent WAL      empty WAL         WAL with frames
     // absent           fresh           reject            reject
-    // legacy           load            resume upgrade    reject
-    // wal or through   reject          load              replay past through
+    // v1               load            resume upgrade    reject
+    // v2               reject          load              replay past through
     // First publish an empty legacy baseline so even an empty orphan WAL is
     // unambiguously missing its snapshot. No frame precedes the durable marker.
     fn load(&self, sync: impl FnMut(&File) -> io::Result<()>) -> Result<(), String> {
@@ -483,7 +487,7 @@ impl SpentSet {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
                     Snapshot {
                         wal: false,
-                        through: 0,
+                        through: None,
                         version: 1,
                         entries: vec![],
                         envs: vec![],
@@ -493,9 +497,12 @@ impl SpentSet {
                 Err(e) => return Err(e.to_string()),
             };
 
-        if snapshot.version != 1 {
-            return Err("unsupported snapshot".into());
-        }
+        // Reject contradictory metadata before recovery can alter the journal.
+        let (wal_required, through) = match (snapshot.version, snapshot.wal, snapshot.through) {
+            (1, false, None | Some(0)) => (false, 0),
+            (WAL_VERSION, true, Some(through)) => (true, through),
+            _ => return Err("unsupported snapshot version or WAL metadata".into()),
+        };
         let cutoff = self.cutoff();
         // The limit applies to live entries: expired ones are dropped, not counted.
         if snapshot.entries.iter().filter(|e| e.at >= cutoff).count() > self.limit
@@ -581,12 +588,11 @@ impl SpentSet {
         }
         inner.expiry = index;
         let mut disk = self.disk.lock().unwrap();
-        disk.sequence = snapshot.through;
+        disk.sequence = through;
         let replay = Replay {
             limit: self.limit,
             cutoff,
         };
-        let wal_required = snapshot.wal || snapshot.through > 0;
         // Without a marked snapshot no valid journal holds even a partial frame. Refuse before
         // recovery could repair (truncate) the tail, so the original bytes are preserved.
         if !wal_required {
@@ -743,6 +749,7 @@ impl SpentSet {
             .map(|snapshot| snapshot.encode(limit))
             .transpose()?
         {
+            // The empty WAL is durable. Publish v2 before writing even the first frame.
             write_private(path, &body, File::sync_all, disk)?;
             disk.upgrade = None;
         }
@@ -809,7 +816,7 @@ impl SpentSet {
             Self::append(path, &mut disk, self.limit, cutoff)?;
         }
         self.durable.fetch_max(taken, Ordering::AcqRel);
-        snapshot.through = disk.sequence;
+        snapshot.through = Some(disk.sequence);
         let body = snapshot.encode(self.limit)?;
         // Validate even an empty journal before replacing its snapshot.
         let file = open_regular(&wal(path), File::options().write(true))?;
@@ -1287,6 +1294,68 @@ mod tests {
     const LEGACY: &str = r#"{"version":1,"entries":[{"n":"9","xs":["1"],"first":{"x":"1","y":"9"},"slashed":false,"at":10000}],"envs":[["9|1|",10000]]}"#;
 
     #[test]
+    fn v1_upgrade_fences_snapshot_only_readers_before_compaction() {
+        // The old Rust reader ignored unknown fields and checked the version and sizes.
+        #[derive(Deserialize)]
+        struct V1 {
+            version: u32,
+            entries: Vec<Entry>,
+            envs: Vec<(String, u64)>,
+        }
+        let rejects = |text: &str| {
+            let s: V1 = serde_json::from_str(text).unwrap();
+            s.version != 1 || s.entries.len() > 1_000_000 || s.envs.len() > 1_000_000
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spent");
+        let clock = Arc::new(ManualClock::new(10_000));
+        assert!(!rejects(LEGACY));
+        std::fs::write(&path, LEGACY).unwrap();
+        let set = Arc::new(limited(&path, &clock, 2).unwrap());
+        assert_eq!(set.admit("1", share("1"), None), Admission::First);
+        runtime().block_on(set.commit()).unwrap();
+        drop(set);
+
+        // The gateway selftest loads these exact bytes. Only the WAL contains "1".
+        let snapshot = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            snapshot,
+            include_str!("../../../testdata/spent-v2.json").trim_end()
+        );
+        assert!(rejects(&snapshot));
+        assert!(wal(&path).metadata().unwrap().len() > 0);
+        let reopened = limited(&path, &clock, 2).unwrap();
+        for n in ["9", "1"] {
+            assert_eq!(reopened.admit(n, share("1"), None), Admission::Replay);
+        }
+    }
+
+    #[test]
+    fn inconsistent_snapshot_metadata_is_rejected_before_wal_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spent");
+        let clock = Arc::new(ManualClock::new(10_000));
+        let torn = b"\x1e[1,";
+        std::fs::write(wal(&path), torn).unwrap();
+        for header in [
+            r#""version":1,"wal":true,"through":0"#,
+            r#""version":1,"through":1"#,
+            r#""version":2,"through":0"#,
+            r#""version":2,"wal":false,"through":1"#,
+            r#""version":2,"wal":true"#,
+            r#""version":3,"wal":true,"through":0"#,
+        ] {
+            let body = format!(r#"{{{header},"entries":[],"envs":[]}}"#);
+            std::fs::write(&path, body).unwrap();
+            assert!(
+                refused(&path, &clock, 2).contains("unsupported snapshot"),
+                "{header}"
+            );
+            assert_eq!(std::fs::read(wal(&path)).unwrap(), torn);
+        }
+    }
+
+    #[test]
     fn restart_at_each_publication_boundary() {
         use Stop::*;
         let publication = [TempWritten, TempSynced, Renamed, Published];
@@ -1331,6 +1400,15 @@ mod tests {
                     "{stop:?}"
                 );
                 drop(set);
+                if legacy {
+                    let snapshot: Snapshot =
+                        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    let upgraded = matches!(stop, Renamed | Published | Appended);
+                    assert_eq!(snapshot.version, if upgraded { 2 } else { 1 }, "{stop:?}");
+                    if upgraded {
+                        assert!(wal(&path).exists());
+                    }
+                }
                 let set = limited(&path, &clock, 3).unwrap();
                 assert_eq!(set.is_known("9"), legacy || compact, "{stop:?}");
                 assert_eq!(set.is_known("1"), compact || stop == Appended, "{stop:?}");
@@ -1527,8 +1605,9 @@ mod tests {
             drop(set);
             let snapshot: Snapshot =
                 serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(snapshot.version, 2);
             assert!(snapshot.wal);
-            assert_eq!(snapshot.through > 0, compact);
+            assert_eq!(snapshot.through.unwrap() > 0, compact);
             std::fs::remove_file(wal(&path)).unwrap();
             assert!(refused(&path, &clock, 2).contains("spent WAL missing"));
         }
@@ -2190,7 +2269,7 @@ mod tests {
         std::fs::remove_dir(&path).unwrap();
         let _ = set.compact();
         let snapshot: Snapshot = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(snapshot.version, 1);
+        assert_eq!(snapshot.version, 2);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -2210,7 +2289,7 @@ mod tests {
         ));
         let _ = set.compact();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.starts_with("{\"version\":1,\"entries\":[{\"n\":\"11\",\"xs\":[\"1\"],\"first\":{\"x\":\"1\",\"y\":\"9\"},\"slashed\":false,\"at\":"));
+        assert!(text.starts_with("{\"version\":2,\"entries\":[{\"n\":\"11\",\"xs\":[\"1\"],\"first\":{\"x\":\"1\",\"y\":\"9\"},\"slashed\":false,\"at\":"));
         assert!(text.contains("\"envs\":[[\"11|1|a\","));
 
         std::fs::write(&path, text.replace("\"11", "\"0x0b")).unwrap();
