@@ -795,6 +795,26 @@ pub(crate) mod tests {
         assert!(registry.record(&g2.onion).is_none());
     }
 
+    /// Found while checking the onion parser (issue #477, `docs/FORMAL.md`): the address check
+    /// ignores case but the registry keys on the string as sent, so one onion key can hold several
+    /// entries, each past the per-onion re-announce limit. Pins today's behaviour; a fix changes it.
+    #[tokio::test]
+    async fn known_edge_one_key_holds_an_entry_per_spelling_of_its_onion() {
+        let now = 1_000_000;
+        let registry = make(mock(None), false, 900, 10_000, 60, now);
+        let lower = Node::new(1);
+        let upper = Node {
+            seed: lower.seed,
+            onion: format!("{}.onion", lower.onion[..56].to_uppercase()),
+        };
+        for (node, nonce) in [(&lower, "aa"), (&upper, "ab")] {
+            let announce = raw(&node.announce(100, now, nonce, None, None));
+            assert_eq!(reason(registry.announce(&announce, now).await), "accepted");
+        }
+        assert_eq!(registry.size(), 2);
+        assert_eq!(onion_to_pubkey(&lower.onion), onion_to_pubkey(&upper.onion));
+    }
+
     #[tokio::test]
     async fn stake_mode_requires_a_live_authorized_bond() {
         let now = 1_000_000;

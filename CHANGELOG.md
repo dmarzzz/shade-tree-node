@@ -4,6 +4,17 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### Scoped proofs and exhaustive checks (#477)
+
+No contract source, wire format or node behaviour changes. `docs/FORMAL.md` lists what is covered,
+the assumptions, and the edge cases found.
+
+- `npm run test:symbolic` proves the stake accounting of `StakedReputationSet` and `GatewayRegistry`
+  with Halmos. `node scripts/symbolic.mjs --mutants` checks that the proofs catch broken contracts.
+- `test/formal/StakedReputationSet.lifecycle.t.sol` fuzzes the staked set against a reference model.
+- Exhaustive small-domain tests of the spent set, ticket books, payload budget, envelope reader and
+  wire parsers.
+
 ### The member lifecycle on a fork of mainnet, in CI (#478 MN1, the last exit criterion)
 
 No contract source and no deployed bytecode changes. Nothing is sent to mainnet by anything here.

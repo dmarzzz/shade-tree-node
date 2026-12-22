@@ -87,6 +87,7 @@ A browsable HTML build of all of this: `node docs-site/build.mjs` ([`docs-site/`
 | [`THREAT-MODEL.md`](THREAT-MODEL.md) | Assets, adversaries, trust per party, every property and where it is enforced, residual risks |
 | [`AUDIT.md`](AUDIT.md) | Trust boundaries, test inventory, suggested review order |
 | [`CONTRACTS-AUDIT.md`](CONTRACTS-AUDIT.md) | Contract invariants and the Foundry evidence |
+| [`FORMAL.md`](FORMAL.md) | What is proved, exhaustively checked or sampled, over what domain, and what is not |
 | [`CEREMONY.md`](CEREMONY.md) | The trusted-setup ceremony runbook and kit ([`ceremony/`](ceremony/EVENT.md)) |
 | [`MUTATION-TESTING.md`](MUTATION-TESTING.md) | Mutation-testing setup and surviving mutants |
 

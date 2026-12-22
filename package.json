@@ -60,6 +60,7 @@
     "test:site:browser": "playwright test --config=playwright.config.mjs",
     "test:site:production": "node scripts/site-smoke.mjs",
     "test:contracts": "forge test && npm run test:bytecode-manifest",
+    "test:symbolic": "node scripts/symbolic.mjs",
     "test:bytecode-manifest": "node deploy/v4/check-bytecode-manifest.mjs --build",
     "site:serve": "node scripts/serve-site.mjs",
     "site:build:stake": "node scripts/build-stake-site.mjs",
