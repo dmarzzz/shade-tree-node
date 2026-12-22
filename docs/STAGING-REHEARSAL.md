@@ -353,3 +353,15 @@ research-v2]`.
 next release tag is the one to pin. The orbital-one client still runs the v0.7.0 release (no
 tag carries #229 yet), so its one-shots pay a Tor bootstrap each. The deploy wrapper's e2e
 should wait for the onion descriptors after a roll (#254).
+
+**Follow-up on #254 (not yet exercised by a fleet roll).** The descriptors were republished because
+`bootstrap.sh` restarted Tor on every run, code roll or not; socket activation only covers the
+gateway process. `bootstrap.sh` now restarts Tor only when the torrc or an onion key changed, the
+playbook rolls one host at a time, and a node whose Tor must restart drains first and until
+`scripts/onion-ready.mjs` passes. To check on the next roll:
+
+- `systemctl show tor@default --property=InvocationID --value` on each host is the same before and
+  after a code-only roll.
+- The agent-devops wrapper has its own playbook: it needs `serial: 1`, Elders before nodes.
+- Before the fleet e2e, the wrapper should run `scripts/onion-ready.mjs` from the Lab with
+  `--elder <onion>=<signer>` for each Elder and `--expect-nodes 3`.

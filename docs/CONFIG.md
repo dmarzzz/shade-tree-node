@@ -334,6 +334,7 @@ Read only by the one-command droplet bring-up (not by any `shade-tree` process).
 | Env var | Default | Controls |
 |---|---|---|
 | `SHADE_TREE_ENABLE_POW` | `0` | `HiddenServicePoWDefensesEnabled` on every onion this box publishes (per-HS line, right after `HiddenServicePort`). Off by default: a client tor without the `pow` module (Homebrew, `pow: no`) could not connect to a PoW onion; matches the agent-devops role default. |
+| `SHADE_TREE_TOR_DRAIN_SECONDS` | `0` (the Ansible role passes `420`) | When a re-run on a serving node must restart Tor because the torrc or an onion key changed, set the drain flag and wait this many seconds (0 to 3600) first. The caller clears the flag once the onion answers again. A re-run that changes neither leaves Tor running. |
 | `SHADE_TREE_BOOTNODE_ONION` | (unset = this box runs its own bootnode) | Gateway-only mode: install tor + gateway + heartbeat only, heartbeat announces to this remote bootnode. |
 | `SHADE_TREE_BOOTNODE_ONIONS` | (unset; the `SHADENET_NETWORK` preset fills it from the record's `elders[]`) | Gateway-only: every Elder Tree of the canopy, comma-separated; written into the heartbeat unit so the gateway announces to each (ADR 0012). Needs `SHADE_TREE_BOOTNODE_ONION` as well. |
 | `SHADE_TREE_BOOTNODE_SIGNER` | (unset) | Gateway-only: remote bootnode's pinned signer, echoed into the printed client command. |

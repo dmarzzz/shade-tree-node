@@ -4,6 +4,20 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### A code roll no longer restarts Tor (#254)
+
+- `bootstrap.sh` restarted Tor on every run, so each fleet roll made the hosts republish their onion
+  descriptors and clients failed to connect for 2 to 5 minutes, socket activation or not. It now
+  restarts Tor only when the rendered torrc or an onion key changed, when `tor@default` is not
+  running, or when an earlier run stopped before its restart.
+- `SHADE_TREE_TOR_DRAIN_SECONDS` (default 0; the `shade_tree_v4` role passes 420): when a serving
+  node's Tor must restart, it announces `draining` and waits first. The role ends that drain only
+  after `onion-ready.mjs` passes, so clients keep the node as last resort until it is reachable.
+  A drain flag set by the operator or the canary is left alone.
+- `deploy/v4/ansible/playbook.yml` rolls one host at a time (`serial: 1`) and stops at the first
+  failure. List Elders before nodes in the inventory.
+- Clients are unchanged: they already try a draining node last.
+
 ### The member lifecycle on a fork of mainnet, in CI (#478 MN1, the last exit criterion)
 
 No contract source and no deployed bytecode changes. Nothing is sent to mainnet by anything here.

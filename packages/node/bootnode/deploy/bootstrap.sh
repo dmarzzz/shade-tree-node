@@ -29,6 +29,10 @@
 #                    (HiddenServicePoWDefensesEnabled) on every HS block this box publishes.
 #   SHADE_TREE_SESSION_TICKETS 1 | 0          (default: 0) session-ticket books (ADR 0011), rendered into
 #                    the gateway AND heartbeat units so the signed session cap matches enforcement.
+#   SHADE_TREE_TOR_DRAIN_SECONDS 0..3600      (default: 0 = off) when a re-run on a serving node must
+#                    restart Tor (torrc or onion key changed), set the drain flag and wait this long
+#                    first. The caller removes the flag when the onion answers again; by hand that
+#                    is `shade-tree-node drain off`. An unchanged Tor is never restarted.
 #   SHADE_TREE_HS_MAX_STREAMS  per-circuit stream cap on every HS block (default 32; OPS-10).
 #                    Default OFF: a client tor built without the pow module (e.g. the Homebrew
 #                    bottle, `tor --list-modules` -> `pow: no`) could NOT reach a PoW-enabled
@@ -280,6 +284,7 @@ SHADE_TREE_SESSION_TICKETS="${SHADE_TREE_SESSION_TICKETS:-0}"
 # gateway, so Tor's local connects queue in the kernel while the process restarts instead of
 # being refused for the 4-6 s a cold start takes. Off by default so the golden units are unchanged.
 SHADE_TREE_SOCKET_ACTIVATION="${SHADE_TREE_SOCKET_ACTIVATION:-0}"
+SHADE_TREE_TOR_DRAIN_SECONDS="${SHADE_TREE_TOR_DRAIN_SECONDS:-0}"
 # Webhook alerts without Prometheus (packages/node/lib/alerts.mjs): rendered into the gateway and
 # heartbeat units only when set.
 SHADE_TREE_ALERT_WEBHOOK="${SHADE_TREE_ALERT_WEBHOOK:-${SHADENET_ALERT_WEBHOOK:-}}"
@@ -374,6 +379,8 @@ case "$SHADE_TREE_SESSION_TICKETS" in
   0|false|no|off)  SHADE_TREE_SESSION_TICKETS=0 ;;
   *) die "SHADE_TREE_SESSION_TICKETS must be 1 or 0 (got '$SHADE_TREE_SESSION_TICKETS')" ;;
 esac
+[[ "$SHADE_TREE_TOR_DRAIN_SECONDS" =~ ^(0|[1-9][0-9]{0,3})$ ]] && [ "$SHADE_TREE_TOR_DRAIN_SECONDS" -le 3600 ] \
+  || die "SHADE_TREE_TOR_DRAIN_SECONDS must be an integer from 0 to 3600 (got '$SHADE_TREE_TOR_DRAIN_SECONDS')"
 case "$SHADE_TREE_SOCKET_ACTIVATION" in
   1|true|yes|on)   SHADE_TREE_SOCKET_ACTIVATION=1 ;;
   0|false|no|off)  SHADE_TREE_SOCKET_ACTIVATION=0 ;;
@@ -1030,6 +1037,95 @@ EOF
   } > "$1"
 }
 
+# --- tor apply (begin): bootstrap-tor.selftest.mjs runs this block against stubs ---
+# Restarting Tor makes every onion on the box pick new introduction points and publish a new
+# descriptor, and clients cannot connect for minutes (issue #254). A code roll changes neither the
+# torrc nor the keys, so Tor is restarted only when an input it read at start has changed.
+TOR_ETC=/etc/tor
+TOR_LIB=/var/lib/tor
+# Written BEFORE the first input changes and removed only after Tor restarted, so a run that dies in
+# between cannot leave the next one comparing equal files against a Tor that never loaded them.
+TOR_PENDING="$TOR_ETC/.shade-tree-restart-pending"
+
+install_tor_key() {  # $1 = minted file, $2 = Tor's copy
+  if cmp -s "$1" "$2"; then
+    chown debian-tor:debian-tor "$2"; chmod 0600 "$2"
+  else
+    : > "$TOR_PENDING"
+    install -o debian-tor -g debian-tor -m 0600 "$1" "$2"
+  fi
+}
+
+# Clients drop a draining node to last resort at their next directory refresh, so announce it first
+# and wait. Only a node that is serving now has clients to move. The caller that set the wait ends
+# the drain once the onion answers again (the v4 role does); "roll" marks the flag as its own.
+# link(2) fails if the flag exists, so a flag somebody else sets at the same moment is never
+# overwritten, and a crash cannot leave a flag without its owner mark.
+drain_before_tor_restart() {
+  local flag="$SHADE_TREE_DIR/deploy-state/draining" tmp
+  [ "$SHADE_TREE_TOR_DRAIN_SECONDS" -gt 0 ] && [ "$WITH_GATEWAY" = "1" ] || return 0
+  systemctl is-active --quiet tor@default && systemctl is-active --quiet shade-tree-heartbeat || return 0
+  tmp="$(mktemp "$flag.XXXXXX")"
+  echo roll > "$tmp"
+  chmod 0644 "$tmp"
+  if ! ln "$tmp" "$flag" 2>/dev/null && [ ! -e "$flag" ]; then
+    rm -f "$tmp"
+    echo "tor: could not create the drain flag $flag; Tor not restarted" >&2
+    return 1
+  fi
+  rm -f "$tmp"
+  echo "tor: must restart; announcing draining and waiting ${SHADE_TREE_TOR_DRAIN_SECONDS}s for clients to move"
+  sleep "$SHADE_TREE_TOR_DRAIN_SECONDS"
+}
+
+# True when torrc has an active %include of our file. A comment or another path does not count; the
+# path is compared as a string, so its dots are not wildcards.
+torrc_includes_shade_tree() {
+  INCLUDE_PATH="$TOR_ETC/torrc.d-shade-tree" awk '
+    { sub(/#.*/, "") }
+    $1 == "%include" { path = $2; gsub(/^"|"$/, "", path); if (path == ENVIRON["INCLUDE_PATH"]) found = 1 }
+    END { exit !found }
+  ' "$TOR_ETC/torrc"
+}
+
+apply_tor_config() {  # $@ = <minted hs dir>:<name under $TOR_LIB>
+  local pair src dst staged
+  for pair in "$@"; do
+    src="${pair%%:*}"; dst="$TOR_LIB/${pair##*:}"
+    install -d -o debian-tor -g debian-tor -m 0700 "$dst"
+    install_tor_key "$src/hs_ed25519_secret_key" "$dst/hs_ed25519_secret_key"
+    install_tor_key "$src/hs_ed25519_public_key" "$dst/hs_ed25519_public_key"
+    # Derived from the key, and Tor writes it itself: never a reason to restart.
+    install -o debian-tor -g debian-tor -m 0600 "$src/hostname" "$dst/hostname"
+  done
+
+  staged="$(mktemp)"
+  render_torrc "$staged"
+  if ! cmp -s "$staged" "$TOR_ETC/torrc.d-shade-tree"; then
+    : > "$TOR_PENDING"
+    install -m 0644 "$staged" "$TOR_ETC/torrc.d-shade-tree"
+  fi
+  rm -f "$staged"
+  if ! torrc_includes_shade_tree; then
+    : > "$TOR_PENDING"
+    # Without a final newline the directive would be glued to the last line.
+    [ -z "$(tail -c 1 "$TOR_ETC/torrc")" ] || echo >> "$TOR_ETC/torrc"
+    echo "%include $TOR_ETC/torrc.d-shade-tree" >> "$TOR_ETC/torrc"
+  fi
+
+  systemctl enable tor >/dev/null 2>&1 || true
+  # tor.service is an empty wrapper that stays active without a daemon; tor@default is the daemon.
+  if [ ! -e "$TOR_PENDING" ] && systemctl is-active --quiet tor@default; then
+    echo "tor: configuration and onion keys unchanged; left running (descriptors stay valid)"
+    return 0
+  fi
+  drain_before_tor_restart
+  echo "tor: restarting; its onions publish new descriptors, allow a few minutes"
+  systemctl restart tor
+  rm -f "$TOR_PENDING"
+}
+# --- tor apply (end) ---
+
 BN_HS="$SHADE_TREE_DIR/deploy-state/bootnode-hs"
 GW_HS="$SHADE_TREE_DIR/deploy-state/gateway-hs"
 
@@ -1179,19 +1275,9 @@ if [ "$WITH_BOOTNODE" = "1" ]; then REG_ONION="$BN_ONION"; else REG_ONION="$GW_O
 if [ "$WITH_GATEWAY" = "0" ]; then log "tor config (dedicated Elder hidden service only, pow=${SHADE_TREE_ENABLE_POW})"; elif [ "$WITH_BOOTNODE" = "1" ]; then log "tor config (two hidden services, pow=${SHADE_TREE_ENABLE_POW})"; else log "tor config (gateway hidden service only, pow=${SHADE_TREE_ENABLE_POW})"; fi
 # Tor owns the HS dirs; copy the minted keys into tor's own dirs (Tor is strict about perms).
 HS_PAIRS=()
-[ "$WITH_BOOTNODE" = "1" ] && HS_PAIRS+=("$BN_HS:/var/lib/tor/shade-tree-bootnode")
-[ "$WITH_GATEWAY" = "1" ] && HS_PAIRS+=("$GW_HS:/var/lib/tor/shade-tree-gateway")
-for pair in "${HS_PAIRS[@]}"; do
-  src="${pair%%:*}"; dst="${pair##*:}"
-  install -d -o debian-tor -g debian-tor -m 0700 "$dst"
-  install -o debian-tor -g debian-tor -m 0600 "$src/hs_ed25519_secret_key" "$dst/"
-  install -o debian-tor -g debian-tor -m 0600 "$src/hs_ed25519_public_key" "$dst/"
-  install -o debian-tor -g debian-tor -m 0600 "$src/hostname" "$dst/"
-done
-render_torrc /etc/tor/torrc.d-shade-tree
-grep -q "torrc.d-shade-tree" /etc/tor/torrc || echo "%include /etc/tor/torrc.d-shade-tree" >> /etc/tor/torrc
-systemctl enable tor >/dev/null 2>&1 || true
-systemctl restart tor
+[ "$WITH_BOOTNODE" = "1" ] && HS_PAIRS+=("$BN_HS:shade-tree-bootnode")
+[ "$WITH_GATEWAY" = "1" ] && HS_PAIRS+=("$GW_HS:shade-tree-gateway")
+apply_tor_config "${HS_PAIRS[@]}"
 
 if [ "$SHADE_TREE_HELIOS" = "1" ]; then
   log "helios ${SHADE_TREE_HELIOS_VERSION} light-client sidecar (sha256-pinned release binary)"

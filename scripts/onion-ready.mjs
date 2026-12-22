@@ -1,7 +1,7 @@
 // Wait until a rolled host is reachable again before the roll is called done (issue #254).
 //
-// A reconcile restarts Tor on the host (bootstrap.sh), so its onion service picks new
-// introduction points and publishes a new descriptor. For the next few minutes clients that hold
+// When a reconcile has to restart Tor on the host (bootstrap.sh, only if the torrc or an onion key
+// changed), its onion service picks new introduction points and publishes a new descriptor. For the next few minutes clients that hold
 // the old descriptor, or that ask a directory that does not have the new one yet, cannot connect:
 // a fleet e2e or a one-shot fetch started right after the roll times out although every unit is
 // active. This script is the gate between "units are active" and "clients can reach this host".

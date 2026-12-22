@@ -351,6 +351,25 @@ Then a code roll or a config change is just `systemctl restart shade-tree-gatewa
 role (`deploy/v4`) sets `shade_tree_socket_activation: true` for the fleet. The in-flight tunnels
 of the old process still drain for `SHADE_TREE_SHUTDOWN_TIMEOUT_MS` (10 s) before it exits.
 
+Re-running `bootstrap.sh` (which is what a fleet roll does) also leaves Tor running, unless the
+rendered torrc or an onion key changed. It used to restart Tor every time, and clients then failed
+to connect for 2 to 5 minutes while the onion descriptor was republished (#254). The run prints
+which of the two happened (`tor: configuration and onion keys unchanged; left running`, or
+`tor: restarting`). To restart Tor on purpose, run `systemctl restart tor`.
+
+For a change that does need the restart (a port, PoW, a new onion key), set
+`SHADE_TREE_TOR_DRAIN_SECONDS=420` on the bootstrap line: a serving node announces `draining` and
+waits that long, so clients with a refreshed directory have moved before Tor goes down. Then wait
+until the onion answers and end the drain:
+
+```bash
+node scripts/onion-ready.mjs --onion <this-node>.onion \
+  --heartbeat-metrics http://127.0.0.1:9103/metrics --since <unix time of the restart>
+shade-tree-node drain off
+```
+
+The Ansible role does all of this itself, one host at a time.
+
 ### Drain for maintenance
 
 For anything longer than a restart (kernel upgrade, moving the box), announce it first so clients

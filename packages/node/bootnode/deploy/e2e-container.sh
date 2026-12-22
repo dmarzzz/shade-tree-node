@@ -136,6 +136,12 @@ docker exec \
   ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"} \
   "$CONTAINER" bash /mnt/src/packages/node/bootnode/deploy/bootstrap.sh
 
+# Issue #254: a re-run with the same torrc and keys must not restart Tor. systemd gives a unit a new
+# InvocationID on every start, so an unchanged id means the same daemon kept running.
+tor_invocation() { docker exec "$CONTAINER" systemctl show tor@default --property=InvocationID --value; }
+TOR_BEFORE="$(tor_invocation)"
+[ -n "$TOR_BEFORE" ] || fail "tor@default has no InvocationID after the first bootstrap"
+
 log "re-run bootstrap from its root-owned canonical members copy"
 docker exec \
   -e SHADE_TREE_REPO="file:///mnt/src" \
@@ -146,6 +152,9 @@ docker exec \
   -e SHADE_TREE_GATEWAY_PORT="$GATEWAY_PORT" \
   ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"} \
   "$CONTAINER" bash /mnt/src/packages/node/bootnode/deploy/bootstrap.sh
+
+[ "$(tor_invocation)" = "$TOR_BEFORE" ] || fail "the unchanged bootstrap re-run restarted Tor (issue #254)"
+echo "tor kept running across the re-run"
 
 if [ "$MODE" = "gateway-only" ]; then
 log "assert gateway-only: tor + gateway up, NO bootnode unit/HS, heartbeat -> remote onion"
