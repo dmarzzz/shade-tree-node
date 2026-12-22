@@ -81,7 +81,7 @@ arguments. Prefer a hidden shell read into `SHADE_TREE_SECRET` as shown in the
 
 | Flag | Env var | Group |
 |---|---|---|
-| `--network` | `SHADE_TREE_NETWORK` | global (fills unset vars from `network/<name>/`; see `docs/CONFIG.md`) |
+| `--network` | `SHADE_TREE_NETWORK` | global (fills unset vars from `network/<name>/`; client commands also take a path to a `deployment.json`; with `--onion` it supplies the member set and rate policy; see `docs/CONFIG.md`) |
 | `--rpc-url` | `SHADE_TREE_RPC_URL` | global |
 | `--tor-host` | `SHADE_TREE_TOR_HOST` | global |
 | `--tor-port` | `SHADE_TREE_TOR_PORT` | global |
@@ -99,6 +99,8 @@ arguments. Prefer a hidden shell read into `SHADE_TREE_SECRET` as shown in the
 | `--gateway-registry` | `SHADE_TREE_GATEWAY_REGISTRY` | bootnode |
 | `--stake-allowlist` | `SHADE_TREE_STAKE_ALLOWLIST` | bootnode |
 | `--group-contract` | `SHADE_TREE_GROUP_CONTRACT` | gateway (comma list allowed, T-FEAT-7) / client leaf discovery |
+| `--contract` | `SHADE_TREE_GROUP_CONTRACT` | proxy / register-member: the Rust client's spelling of `--group-contract`; pass only one. `leaves` and `record-deploy` parse their own `--contract` |
+| `--from-block`, `--deploy-block` | `SHADE_TREE_FROM_BLOCK` | proxy: start block of the member-set scan, for every contract (decimal or 0x-hex); replaces an exported `SHADE_TREE_FROM_BLOCKS`; pass only one. `leaves` parses its own `--from-block` |
 | `--paid-access-contract` | `SHADE_TREE_PAID_ACCESS_CONTRACT` | gateway / client / `leaves` (T-FEAT-7) |
 | `--admit` | `SHADE_TREE_ADMIT` | gateway (`invited[,staked][,paid]`; default `invited` = max-anon; T-FEAT-9) |
 | `--roots` | `SHADE_TREE_ROOTS` | gateway (`static,onchain`; T-FEAT-7 spelling, DEPRECATED alias of `--admit`) |
@@ -130,4 +132,4 @@ level to `warn` unless `--log-level` is explicit, `--banner` sets
 never mixed into JSON logs. `auto` output uses pretty logs and one ASCII tree on
 an interactive TTY, then JSON with no tree in systemd, CI, pipes, and files.
 
-Some env vars have no mapped module flag and must be set directly: `SHADE_TREE_SLASH_RECEIVER`, `SHADE_TREE_MEMBERS_FILE`, `SHADE_TREE_PAID_MIN_LEAVES`, `SHADE_TREE_CONFIRMATIONS`, `SHADE_TREE_STAKE_CACHE_MS`, `SHADE_TREE_FRESHNESS_ROOTS`, `SHADE_TREE_FROM_BLOCK`, `SHADE_TREE_FROM_BLOCKS`, `SHADE_TREE_LOGS_CHUNK`, `SHADE_TREE_DIRECTORY_CACHE`, `SHADE_TREE_DIRECTORY_REFRESH_MS`, `SHADE_TREE_SOCKS_ISOLATION`, `SHADE_TREE_PAY_HTTP_TIMEOUT_MS`, `SHADE_TREE_SLOTS`, and `SHADE_TREE_RLN_IDENTIFIER`. `shade-tree-node run` also reads `SHADE_TREE_PROXY_URL`, `SHADE_TREE_NO_PROXY`, and `SHADE_TREE_PROXY_CHECK_TIMEOUT_MS`; its equivalent flags are handled by the runner's narrow parser. See `docs/CONFIG.md`.
+Some env vars have no mapped module flag and must be set directly: `SHADE_TREE_SLASH_RECEIVER`, `SHADE_TREE_MEMBERS_FILE`, `SHADE_TREE_PAID_MIN_LEAVES`, `SHADE_TREE_CONFIRMATIONS`, `SHADE_TREE_STAKE_CACHE_MS`, `SHADE_TREE_FRESHNESS_ROOTS`, `SHADE_TREE_FROM_BLOCKS`, `SHADE_TREE_LOGS_CHUNK`, `SHADE_TREE_DIRECTORY_CACHE`, `SHADE_TREE_DIRECTORY_REFRESH_MS`, `SHADE_TREE_SOCKS_ISOLATION`, `SHADE_TREE_PAY_HTTP_TIMEOUT_MS`, `SHADE_TREE_SLOTS`, and `SHADE_TREE_RLN_IDENTIFIER`. `shade-tree-node run` also reads `SHADE_TREE_PROXY_URL`, `SHADE_TREE_NO_PROXY`, and `SHADE_TREE_PROXY_CHECK_TIMEOUT_MS`; its equivalent flags are handled by the runner's narrow parser. See `docs/CONFIG.md`.

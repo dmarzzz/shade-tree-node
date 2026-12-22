@@ -30,7 +30,7 @@
 // and never IPs, keys, or operator identities beyond an EOA address. validate* rejects a record
 // that smuggles an IP into a discovery field.
 
-import { readFileSync, existsSync, readdirSync } from "node:fs";
+import { readFileSync, existsSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, resolve, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isOnion, isEd25519PubHex, isEthAddress, isUrl } from "./config.mjs";
@@ -439,6 +439,8 @@ export function networkDir(name, root = NETWORK_ROOT) {
   return join(root, name);
 }
 
+const isRecordPath = (v) => typeof v === "string" && v.trim() !== "" && (/[/\\]/.test(v) || v.startsWith(".") || v.endsWith(".json"));
+
 function readJsonIfExists(path) {
   if (!existsSync(path)) return null;
   const raw = readFileSync(path, "utf8");
@@ -453,7 +455,28 @@ function throwIfInvalid(path, res) {
 
 // { name, dir, deployment: rec|null, contracts: rec|null, bootnode: rec|null }. A missing file is null (no defaults
 // from it); a present-but-invalid file THROWS (never silently ignore a broken record).
-export function loadNetworkRecords(name, { root = NETWORK_ROOT } = {}) {
+//
+// `allowPath` (clients only) also accepts a path to a deployment record, or to a directory holding
+// deployment.json, as the Rust client's --network does. It is opt-in because the other callers
+// treat the value as a label under network/ (record-deploy writes there), so they keep refusing
+// anything with a separator or a dot. A valid name is always a name: write ./name for a directory.
+// Only path syntax (a separator, a leading dot, or a .json suffix) is a path, so a mistyped name is
+// reported as a bad name and never looked up in the working directory.
+// Only the deployment record is read from a path; files next to it were not named by the caller.
+export function loadNetworkRecords(name, { root = NETWORK_ROOT, allowPath = false } = {}) {
+  if (allowPath && isRecordPath(name)) {
+    const given = resolve(name);
+    const stat = (path) => statSync(path, { throwIfNoEntry: false });
+    const path = stat(given)?.isDirectory() ? join(given, "deployment.json") : given;
+    const found = stat(path);
+    // Checked before the synchronous read: opening a FIFO would block until something writes to it.
+    if (found && !found.isFile()) throw new Error(`SHADE_TREE_NETWORK=${name}: ${path} is not a regular file`);
+    const deployment = found ? readJsonIfExists(path) : null;
+    // null covers both an absent file and a file holding the JSON value null.
+    if (deployment === null) throw new Error(`SHADE_TREE_NETWORK=${name}: no deployment record at ${path}`);
+    throwIfInvalid(path, validateDeploymentRecord(deployment));
+    return { name, dir: dirname(path), deployment, contracts: null, bootnode: null };
+  }
   const dir = networkDir(name, root);
   if (!existsSync(dir)) throw new Error(`SHADE_TREE_NETWORK=${name}: no such network record directory ${dir}`);
   const deploymentPath = join(dir, "deployment.json");
@@ -569,46 +592,126 @@ export function envDefaultsFromRecords({ dir, deployment, contracts, bootnode })
   return out;
 }
 
-export function networkEnvDefaults(name, opts = {}) {
-  const { allowRetired = false, ...loadOpts } = opts;
+// The records of `name`, refusing a network whose every record is retired.
+function loadCurrentRecords(name, { allowRetired = false, ...loadOpts } = {}) {
   const records = loadNetworkRecords(name, loadOpts);
   const present = [records.deployment, records.contracts, records.bootnode].filter(Boolean);
   if (!allowRetired && present.length > 0 && present.every((record) => record.status === "retired")) {
     throw new Error(`SHADE_TREE_NETWORK=${name}: retired deployment record; select a current v4 network, or unset SHADE_TREE_NETWORK and configure explicit endpoints`);
   }
-  return envDefaultsFromRecords(records);
+  return records;
+}
+
+export function networkEnvDefaults(name, opts = {}) {
+  return envDefaultsFromRecords(loadCurrentRecords(name, opts));
+}
+
+const isSet = (env, key) => env[key] !== undefined && env[key] !== null && String(env[key]).trim() !== "";
+
+// Copy `defaults` into `env` for every key not already set; returns the keys it filled.
+function fillUnset(env, defaults) {
+  const applied = [];
+  // An explicit SHADE_TREE_FROM_BLOCK is the start for every contract, so neither variable is filled
+  // then (a derived per-contract map would silently out-rank it). An explicit SHADE_TREE_FROM_BLOCKS
+  // speaks only for the contracts it names: its entries stay, and the record adds the ones it lacks.
+  // Resolved before anything is written, so a malformed map throws with `env` untouched.
+  const oneStart = isSet(env, "SHADE_TREE_FROM_BLOCK");
+  const ownMap = isSet(env, "SHADE_TREE_FROM_BLOCKS");
+  const merged = ownMap && !oneStart ? addFromBlocks(env.SHADE_TREE_FROM_BLOCKS, defaults.SHADE_TREE_FROM_BLOCKS) : null;
+  for (const [k, v] of Object.entries(defaults)) {
+    if ((oneStart || ownMap) && (k === "SHADE_TREE_FROM_BLOCK" || k === "SHADE_TREE_FROM_BLOCKS")) continue;
+    if (!isSet(env, k)) { env[k] = v; applied.push(k); }
+  }
+  if (merged !== null) { env.SHADE_TREE_FROM_BLOCKS = merged; applied.push("SHADE_TREE_FROM_BLOCKS"); }
+  return applied;
+}
+
+// `own` plus the entries of `extra` for contracts `own` does not name; null when there are none.
+function addFromBlocks(own, extra) {
+  const named = parseFromBlocks(own);
+  const added = [...parseFromBlocks(extra)].filter(([addr]) => !named.has(addr));
+  return added.length ? formatFromBlocks(Object.fromEntries([...named, ...added])) : null;
+}
+
+const pick = (defaults, keys) => Object.fromEntries(keys.filter((k) => k in defaults).map((k) => [k, defaults[k]]));
+
+// What a record supplies behind a pinned onion. These are allowlists: the record's Elder Trees,
+// signers and static directory must never reach a client whose caller already chose the node.
+// SHADE_TREE_LIMIT is left out on purpose: the leaf commits to its tier, and the Rust client does
+// not re-tier a pinned client either. SHADE_TREE_SESSION_TICKETS is left out because it links
+// tunnels at the node and has nothing to do with finding the member set. SHADE_TREE_FROM_BLOCK is
+// left out because it applies to every contract, including one the record does not name; the
+// per-contract SHADE_TREE_FROM_BLOCKS covers the record's own sets.
+const RATE_KEYS = ["SHADE_TREE_EPOCH_SECONDS", "SHADE_TREE_ROOT_FRESHNESS_SECONDS", "SHADE_TREE_TUNNEL_MAX_PAYLOAD_BYTES"];
+const MEMBER_KEYS = [
+  "SHADE_TREE_GROUP_CONTRACT", "SHADE_TREE_PAID_ACCESS_CONTRACT", "SHADE_TREE_RPC_URL", "SHADE_TREE_CHAIN_ID",
+  "SHADE_TREE_STAKE_PROFILE", "SHADE_TREE_FROM_BLOCKS", "SHADE_TREE_LEAF_SOURCE",
+];
+
+// `--onion <addr> --network <record>` (#250): the caller pinned the node and named the record, so
+// the record supplies the member set, and the epoch the proof must use, without any discovery.
+// The rules follow the Rust client's Config::record_staking_profile:
+//   - an invited leaf, or a members file with no contract, is a member source of its own: nothing
+//     comes from the record;
+//   - an explicit contract that is not the record's gets the signed rate policy only. The record's
+//     RPC, chain, profile and deploy block describe another set and would misread this one;
+//   - otherwise the record's own set is meant and it must be usable. A missing contract, RPC or
+//     deploy block throws here, because the client would otherwise fall back to members.json, to
+//     http://127.0.0.1:8545 or to a scan from block 0 without saying so.
+function applyPinnedNetworkEnv(env, { root, leafSource }) {
+  const source = String(leafSource ?? env.SHADE_TREE_LEAF_SOURCE ?? "").trim().toLowerCase();
+  const name = String(env.SHADE_TREE_NETWORK).trim();
+  const records = loadCurrentRecords(name, { allowPath: true, ...(root ? { root } : {}) });
+  // With no leaf source named, a paid contract given alone is what the caller means to prove from.
+  const paid = source === "paid" || (source !== "staked" && !isSet(env, "SHADE_TREE_GROUP_CONTRACT") && isSet(env, "SHADE_TREE_PAID_ACCESS_CONTRACT"));
+  const contractKey = paid ? "SHADE_TREE_PAID_ACCESS_CONTRACT" : "SHADE_TREE_GROUP_CONTRACT";
+  const explicit = isSet(env, contractKey) ? String(env[contractKey]).trim().toLowerCase() : null;
+  const ownMembers = isSet(env, "SHADE_TREE_MEMBERS_FILE") && explicit === null && source !== "staked" && source !== "paid";
+  if (source === "invited" || ownMembers) return [];
+
+  const defaults = envDefaultsFromRecords(records);
+  if (explicit !== null && explicit !== defaults[contractKey]?.toLowerCase()) return fillUnset(env, pick(defaults, RATE_KEYS));
+
+  const missing = [];
+  if (!defaults[contractKey]) missing.push(paid ? "a paid access contract" : "a staked contract");
+  if (!defaults.SHADE_TREE_RPC_URL && !isSet(env, "SHADE_TREE_RPC_URL")) missing.push("an RPC URL");
+  // An explicit map counts only when it names this contract: any other entry leaves it at block 0.
+  const hasBlock = [defaults.SHADE_TREE_FROM_BLOCKS, env.SHADE_TREE_FROM_BLOCKS].some((map) => parseFromBlocks(map).has(defaults[contractKey]?.toLowerCase()));
+  if (!hasBlock && !isSet(env, "SHADE_TREE_FROM_BLOCK")) missing.push("a deploy block");
+  if (missing.length) {
+    const status = records.deployment && records.deployment.status !== "live" ? ` (its status is ${records.deployment.status})` : "";
+    throw new Error(`no member source: network record ${name} does not give ${missing.join(", ")}${status}; fix the record, or name the set with ${paid ? "--paid-access-contract" : "--group-contract"}, or use an invited leaf with --leaf-source invited`);
+  }
+  // The record's default path (staked) is a default for a caller who named no set. It must not pin
+  // the search away from a members file or a paid contract the caller did name.
+  const named = paid || isSet(env, "SHADE_TREE_MEMBERS_FILE") || isSet(env, "SHADE_TREE_PAID_ACCESS_CONTRACT");
+  const memberKeys = MEMBER_KEYS.filter((k) => !(named && k === "SHADE_TREE_LEAF_SOURCE") && !(paid && k === "SHADE_TREE_GROUP_CONTRACT"));
+  return fillUnset(env, pick(defaults, [...memberKeys, ...RATE_KEYS]));
 }
 
 // Client-only convenience: explicit discovery always wins; an explicit group contract without an
 // explicit network is a custom deployment and must not inherit the bundled Grove's Sepolia chain,
-// staking profile, RPC, or scan start. An explicit SHADE_TREE_NETWORK selects that record;
-// otherwise use the bundled current v4 research Grove. Keeping this separate from applyNetworkEnv
-// means nodes/Elders never silently inherit a public client endpoint.
-export function applyClientNetworkEnv(env = process.env, { root, defaultNetwork = DEFAULT_CLIENT_NETWORK } = {}) {
-  const set = (key) => env[key] !== undefined && env[key] !== null && String(env[key]).trim() !== "";
-  if (set("SHADE_TREE_ONION") || set("SHADE_TREE_BOOTNODE_ONION") || set("SHADE_TREE_DIRECTORY")) return [];
-  if (set("SHADE_TREE_NETWORK")) return applyNetworkEnv(env, { ...(root ? { root } : {}) });
-  if (set("SHADE_TREE_GROUP_CONTRACT")) return [];
+// staking profile, RPC, or scan start. An explicit SHADE_TREE_NETWORK selects that record (a name
+// or a path); otherwise use the bundled current v4 research Grove. A pinned onion with an explicit
+// network takes the member set from the record and nothing else about discovery (#250). A foreign
+// Elder or directory still takes nothing: its nodes do not read the record's set.
+// Keeping this separate from applyNetworkEnv means nodes/Elders never silently inherit a public
+// client endpoint. `leafSource` is the SDK option, which outranks SHADE_TREE_LEAF_SOURCE.
+export function applyClientNetworkEnv(env = process.env, { root, defaultNetwork = DEFAULT_CLIENT_NETWORK, leafSource } = {}) {
+  const named = isSet(env, "SHADE_TREE_NETWORK");
+  if (isSet(env, "SHADE_TREE_ONION")) return named ? applyPinnedNetworkEnv(env, { root, leafSource }) : [];
+  if (isSet(env, "SHADE_TREE_BOOTNODE_ONION") || isSet(env, "SHADE_TREE_DIRECTORY")) return [];
+  if (named) return applyNetworkEnv(env, { name: String(env.SHADE_TREE_NETWORK).trim(), allowPath: true, ...(root ? { root } : {}) });
+  if (isSet(env, "SHADE_TREE_GROUP_CONTRACT")) return [];
   return applyNetworkEnv(env, { name: defaultNetwork, ...(root ? { root } : {}) });
 }
 
 // Copy the network defaults into `env` for every key NOT already set (empty string counts as
 // unset). Returns the list of keys it filled. No-op (returns []) when SHADE_TREE_NETWORK is unset.
-// Throws on a bad/invalid record — the caller decides whether that is fatal (shade-tree: yes).
-export function applyNetworkEnv(env = process.env, { name = env.SHADE_TREE_NETWORK, root, allowRetired = false } = {}) {
+// Throws on a bad/invalid record: the caller decides whether that is fatal (shade-tree: yes).
+export function applyNetworkEnv(env = process.env, { name = env.SHADE_TREE_NETWORK, root, allowRetired = false, allowPath = false } = {}) {
   if (!name) return [];
-  const defaults = networkEnvDefaults(name, { ...(root ? { root } : {}), allowRetired });
-  const applied = [];
-  const unset = (k) => env[k] === undefined || env[k] === null || String(env[k]).trim() === "";
-  // SHADE_TREE_FROM_BLOCK / SHADE_TREE_FROM_BLOCKS are ONE setting with two spellings: an operator who pins
-  // either explicitly has decided where scans start, so neither is filled from the record then
-  // (otherwise a derived per-contract map would silently out-rank an explicit SHADE_TREE_FROM_BLOCK).
-  const fromPinned = !unset("SHADE_TREE_FROM_BLOCK") || !unset("SHADE_TREE_FROM_BLOCKS");
-  for (const [k, v] of Object.entries(defaults)) {
-    if (fromPinned && (k === "SHADE_TREE_FROM_BLOCK" || k === "SHADE_TREE_FROM_BLOCKS")) continue;
-    if (unset(k)) { env[k] = v; applied.push(k); }
-  }
-  return applied;
+  return fillUnset(env, networkEnvDefaults(name, { ...(root ? { root } : {}), allowRetired, allowPath }));
 }
 
 // deployBlockForContract(address, { name, env, root }) -> block number | null. Best-effort, never

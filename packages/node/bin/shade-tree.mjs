@@ -14,7 +14,7 @@ import { createConnection } from "node:net";
 import { fileURLToPath } from "node:url";
 import { delimiter, dirname, join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
-import { validateConfig, formatErrors } from "../lib/config.mjs";
+import { validateConfig, formatErrors, isEthAddressList } from "../lib/config.mjs";
 import { applyClientNetworkEnv, applyNetworkEnv, DEFAULT_CLIENT_NETWORK } from "../lib/network-record.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -138,6 +138,22 @@ const CLIENT_FLAG_ENV = {
   identity: "SHADE_TREE_IDENTITY",
 };
 
+// The member set, in the spellings the Rust client and `leaves` use. Not in FLAG_ENV: `leaves`
+// parses --contract and --from-block itself, and record-deploy's --contract names a record slot.
+// register-member scans no logs, so the block flags are accepted there and change nothing.
+const MEMBER_SET_FLAG_ENV = {
+  contract: "SHADE_TREE_GROUP_CONTRACT",
+  "from-block": "SHADE_TREE_FROM_BLOCK",
+  "deploy-block": "SHADE_TREE_FROM_BLOCK",
+};
+
+function flagEnvKey(cmd, flag) {
+  const role = COMMAND_ROLE[cmd];
+  if (role === "client" && Object.hasOwn(CLIENT_FLAG_ENV, flag)) return CLIENT_FLAG_ENV[flag];
+  if ((role === "client" || role === "member-enroll") && Object.hasOwn(MEMBER_SET_FLAG_ENV, flag)) return MEMBER_SET_FLAG_ENV[flag];
+  return Object.hasOwn(FLAG_ENV, flag) ? FLAG_ENV[flag] : undefined;
+}
+
 function parse(argv) {
   const flags = {}, positionals = [];
   for (let i = 0; i < argv.length; i++) {
@@ -163,6 +179,7 @@ function topHelp() {
   console.log(`admission (T-FEAT-9): node --admit invited[,staked][,paid] (default invited); proxy --leaf-source auto|invited|staked|paid, --max-anon`);
   console.log(`every --flag maps to an SHADE_TREE_* env var (see docs/CLI.md); flags override the environment.`);
   console.log(`--network <name> (SHADE_TREE_NETWORK) fills unset vars from network/<name> records; clients default to ${DEFAULT_CLIENT_NETWORK}.`);
+  console.log("Client commands also take a path to a deployment.json (or its directory) as --network.");
 }
 
 function runHelp() {
@@ -179,7 +196,7 @@ function runHelp() {
 function proxyHelp(command = "proxy") {
   console.log(`shade-tree ${command}: run the loopback HTTP-CONNECT Proxy for one or more local agents\n`);
   console.log("usage: shade-tree proxy [--bootnode ONION --dir-signer HEX] [--limit N] [--tor-port N]");
-  console.log("   or: shade-tree proxy --onion NODE_ONION [--limit N] [--tor-port N]\n");
+  console.log("   or: shade-tree proxy --onion NODE_ONION [--network NAME|PATH] [--limit N] [--tor-port N]\n");
   console.log("Load the member secret without putting it in shell history or process arguments:");
   console.log("  read -s SHADE_TREE_SECRET && export SHADE_TREE_SECRET");
   console.log("or use the identity file `shadenet init` wrote (the tier comes from the file):");
@@ -189,6 +206,8 @@ function proxyHelp(command = "proxy") {
   console.log("  shade-tree run -- your-agent\n");
   console.log(`Discovery defaults to the bundled current v4 ${DEFAULT_CLIENT_NETWORK} Elder and refreshes its signed Canopy about every five minutes.`);
   console.log("An explicit --bootnode/--dir-signer, --directory/--dir-signer, or --onion overrides discovery.");
+  console.log("With --onion, --network supplies the member contract, RPC, deploy block and rate policy from that record.");
+  console.log("--contract (--group-contract), --rpc-url and --from-block (--deploy-block) override the record.");
   console.log("New tunnels rotate smoothly across healthy weighted gateways by default; --no-rotation-spread restores weighted-random first picks.");
   console.log("The bundled staking contract/RPC/tier/rate policy need no flags; alternate canopies do.");
   console.log("Guide: https://github.com/dmarzzz/shade-tree-node/blob/main/docs/AGENT.md");
@@ -452,10 +471,24 @@ async function main() {
     if (Object.hasOwn(flags, "identity")) delete env.SHADE_TREE_SECRET;
     if (Object.hasOwn(flags, "secret")) delete env.SHADE_TREE_IDENTITY;
   }
+  const usage = (problem) => { console.error(`shade-tree ${cmd}: ${problem}`); process.exit(2); };
+  const setBy = new Map(); // env var -> the flag that set it: two spellings of one setting must not race
   for (const [flag, val] of Object.entries(flags)) {
-    const envKey = (COMMAND_ROLE[cmd] === "client" && CLIENT_FLAG_ENV[flag]) || FLAG_ENV[flag];
-    if (envKey) env[envKey] = val;
-    else { passthrough.push(`--${flag}`); if (val !== "true") passthrough.push(val); }
+    const envKey = flagEnvKey(cmd, flag);
+    if (envKey) {
+      if (setBy.has(envKey)) usage(`pass only one of --${setBy.get(envKey)} and --${flag}`);
+      setBy.set(envKey, flag);
+      // An empty value counts as unset, so a default or the network record would silently win over
+      // the flag. A flag given without a value parses as "true".
+      if (envKey === "SHADE_TREE_NETWORK" && (!val.trim() || val === "true")) usage(`--${flag} needs a network name or record path`);
+      if (envKey === "SHADE_TREE_GROUP_CONTRACT" && !isEthAddressList(val)) usage(`--${flag} needs an address (0x and 40 hex digits), or a comma-separated list of them`);
+      if (envKey === "SHADE_TREE_FROM_BLOCK") {
+        if (!/^(0x[0-9a-fA-F]+|\d+)$/.test(val)) usage(`--${flag} needs a block number (decimal or 0x-hex)`);
+        // A per-contract map exported in the shell would outrank the flag.
+        delete env.SHADE_TREE_FROM_BLOCKS;
+      }
+      env[envKey] = val;
+    } else { passthrough.push(`--${flag}`); if (val !== "true") passthrough.push(val); }
   }
 
   // Named network records fill unset values. Client commands additionally use the bundled current

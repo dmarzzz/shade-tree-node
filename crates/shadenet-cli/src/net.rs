@@ -559,6 +559,92 @@ mod tests {
     }
 
     #[test]
+    fn a_record_path_fails_closed_and_yields_to_explicit_flags() {
+        // #250: what `--network <path>` does when the record is incomplete, overridden, or read
+        // without `--onion`.
+        clear_network_env();
+        let dir = std::env::temp_dir().join(format!("shadenet-net-record-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("deployment.json");
+        let ctx = Context {
+            network: Some(path.display().to_string()),
+            file: ConfigFile::default(),
+        };
+        let pinned = || NetArgs {
+            onion: Some("a".repeat(56)),
+            ..NetArgs::default()
+        };
+        let good: serde_json::Value =
+            serde_json::from_str(shadenet::profile::SEPOLIA_DEPLOYMENT).unwrap();
+        let write_staked = |edit: &dyn Fn(&mut serde_json::Map<String, serde_json::Value>)| {
+            let mut record = good.clone();
+            edit(
+                record["admission"]["roots"]["staked"]
+                    .as_object_mut()
+                    .unwrap(),
+            );
+            std::fs::write(&path, record.to_string()).unwrap();
+        };
+
+        // Unreadable as a record: refused while the configuration is built.
+        for field in ["contract", "rpcUrl"] {
+            write_staked(&|staked| {
+                staked.remove(field);
+            });
+            assert!(
+                pinned().to_config(&ctx, false).is_err(),
+                "a record without {field}"
+            );
+        }
+        write_staked(&|staked| {
+            staked.insert("deployBlock".into(), "12".into());
+        });
+        let error = pinned().to_config(&ctx, false).unwrap_err();
+        assert!(error.contains("deployBlock"), "{error}");
+        std::fs::write(&path, "{not json").unwrap();
+        let error = pinned().to_config(&ctx, false).unwrap_err();
+        assert!(error.contains("not JSON"), "{error}");
+
+        // Readable but not a usable member source: the record's own reason, never a default.
+        write_staked(&|staked| {
+            staked.remove("deployBlock");
+        });
+        let config = pinned().to_config(&ctx, false).unwrap();
+        let error = config.record_staking_profile().unwrap_err().to_string();
+        assert!(error.contains("deployBlock"), "{error}");
+        write_staked(&|staked| {
+            staked.insert("contract".into(), "0x1234".into());
+        });
+        let config = pinned().to_config(&ctx, false).unwrap();
+        let error = config.record_staking_profile().unwrap_err().to_string();
+        assert!(error.contains("invalid contract address"), "{error}");
+
+        // Explicit flags reach the configuration; another contract takes nothing from the record.
+        write_staked(&|_| {});
+        let args = NetArgs {
+            rpc_url: Some("https://rpc.example".into()),
+            from_block: Some("0x10".into()),
+            ..pinned()
+        };
+        let config = args.to_config(&ctx, false).unwrap();
+        assert_eq!(config.rpc_url.as_deref(), Some("https://rpc.example"));
+        assert_eq!(config.from_block, Some(16));
+        assert!(config.record_staking_profile().unwrap().is_some());
+        let args = NetArgs {
+            contract: Some("0x1111111111111111111111111111111111111111".into()),
+            ..pinned()
+        };
+        let config = args.to_config(&ctx, false).unwrap();
+        assert!(config.record_staking_profile().unwrap().is_none());
+
+        // Without `--onion` the same path is the whole public profile, discovery included.
+        let config = NetArgs::default().to_config(&ctx, false).unwrap();
+        assert!(config.uses_public_profile());
+        assert_eq!(config.discovery, shadenet::Discovery::Network);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn an_explicit_contract_flag_beats_the_config_files_members() {
         clear_network_env();
         let ctx = Context {

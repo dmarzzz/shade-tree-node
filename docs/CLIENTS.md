@@ -182,7 +182,8 @@ export SHADE_TREE_PROXY_TOKEN
 
 Omit the transport flags to use the bundled current-v4 Elder+signer. Use
 `--directory <file> --signer <hex>` or `--bootnode-onion <onion> --signer <hex>`
-to override signed discovery, or `--onion` to pin a node. Create a new
+to override signed discovery, or `--onion` to pin a node. With `--onion`, `--network <name or deployment.json>`
+is enough to find a staked member set; `--contract` and `--rpc-url` are overrides. Create a new
 `identity.json` with `shade-tree enroll --limit N --out identity.json`, send
 only its printed public leaf through the operator's admission process, and wait
 for the matching root/member input. Identity creation does not itself admit the
