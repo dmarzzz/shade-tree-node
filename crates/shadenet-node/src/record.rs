@@ -583,6 +583,18 @@ pub(crate) fn derive_env(
         }
         _ => {}
     }
+    for (name, _, value) in knobs.spare.fields() {
+        if !value.is_empty() {
+            put(&mut out, &format!("SHADE_TREE_{name}"), value.to_string());
+        }
+    }
+    if knobs.spare.is_on() {
+        put(
+            &mut out,
+            "SHADE_TREE_SPARE_STATE_FILE",
+            state.join("spare-usage.local.json").display().to_string(),
+        );
+    }
     if let Some(file) = &knobs.deny_file {
         put(&mut out, "SHADE_TREE_EGRESS_DENY_FILE", file.clone());
     }
@@ -700,7 +712,8 @@ mod tests {
                 && !env.contains_key("SHADE_TREE_BANDWIDTH_BYTES_PER_SECOND")
                 && !env.contains_key("SHADE_TREE_EGRESS_JITTER_MS")
                 && !env.contains_key("SHADE_TREE_EGRESS_DENY_FILE")
-                && !env.contains_key("SHADE_TREE_CANARY"),
+                && !env.contains_key("SHADE_TREE_CANARY")
+                && !env.keys().any(|key| key.starts_with("SHADE_TREE_SPARE")),
             "unset limits leave the node's own defaults alone"
         );
         assert_eq!(env["SHADE_TREE_BANNER"], "never");
@@ -722,6 +735,8 @@ mod tests {
         knobs.bandwidth = "2m".into();
         knobs.deny_file = Some("/etc/shadenet/blocklist.txt".into());
         knobs.canary = "on".into();
+        knobs.spare.enabled = "on".into();
+        knobs.spare.monthly_gb = "200".into();
         knobs.region = "eu".into();
         knobs.operator = Some("0x70997970C51812dc3A010C7d01b50e0d17dc79C8".into());
         knobs.operator_sig = Some(format!("0x{}", "11".repeat(65)));
@@ -764,6 +779,13 @@ mod tests {
             "/etc/shadenet/blocklist.txt"
         );
         assert_eq!(env["SHADE_TREE_CANARY"], "1");
+        assert_eq!(env["SHADE_TREE_SPARE"], "on");
+        assert_eq!(env["SHADE_TREE_SPARE_MONTHLY_GB"], "200");
+        assert_eq!(
+            env["SHADE_TREE_SPARE_STATE_FILE"],
+            "/state/spare-usage.local.json"
+        );
+        assert!(!env.contains_key("SHADE_TREE_SPARE_HOURS"));
         assert_eq!(env["SHADE_TREE_GATEWAY_REGION"], "eu");
         assert_eq!(
             env["SHADE_TREE_GW_OPERATOR"],

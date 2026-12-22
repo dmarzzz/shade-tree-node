@@ -29,6 +29,7 @@ mod record;
 mod roots;
 mod session;
 mod slash;
+mod spare;
 mod spent;
 mod status;
 mod tally;

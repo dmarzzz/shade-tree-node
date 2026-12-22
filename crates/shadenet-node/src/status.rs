@@ -94,6 +94,13 @@ impl Status {
         });
     }
 
+    /// The spare-bandwidth state; present only when the mode is on.
+    pub(crate) fn set_spare(&self, spare: Value) {
+        self.update(|fields| {
+            fields.insert("spare".into(), spare);
+        });
+    }
+
     pub(crate) fn stopped(&self) {
         self.update(|fields| {
             fields.insert(
@@ -179,6 +186,9 @@ mod tests {
         );
         status.set_drift(&[]);
         assert!(read(&dir).unwrap().get("recordDrift").is_none());
+        assert!(read(&dir).unwrap().get("spare").is_none());
+        status.set_spare(json!({"state": "busy", "admitting": false}));
+        assert_eq!(read(&dir).unwrap()["spare"]["state"], "busy");
         status.set_pid("tor", None);
         status.stopped();
         let value = read(&dir).unwrap();

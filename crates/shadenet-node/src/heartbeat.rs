@@ -297,6 +297,8 @@ pub(crate) struct Heartbeat {
     operator: Option<(String, String)>,
     registry: Arc<Registry>,
     drain: Arc<drain::Flag>,
+    /// The spare-bandwidth pause, announced as `draining` like the operator's flag.
+    paused: Option<watch::Receiver<bool>>,
 }
 
 impl Heartbeat {
@@ -306,6 +308,7 @@ impl Heartbeat {
         signer: Arc<Signer>,
         registry: Arc<Registry>,
         drain: Arc<drain::Flag>,
+        paused: Option<watch::Receiver<bool>>,
     ) -> Result<Self, String> {
         let operator = resolve_operator(&signer.onion(), &settings.auth)?;
         let bootnodes = &settings.bootnodes;
@@ -401,7 +404,14 @@ impl Heartbeat {
             operator,
             registry,
             drain,
+            paused,
         })
+    }
+
+    /// Clients route around a draining node and still use it as the last resort, which is what
+    /// a pause needs too. The announce does not say which of the two it is.
+    fn announces_draining(&self) -> bool {
+        self.drain.is_set() || self.paused.as_ref().is_some_and(|paused| *paused.borrow())
     }
 
     pub(crate) fn bootnodes(&self) -> usize {
@@ -411,6 +421,7 @@ impl Heartbeat {
     /// Announce until `retire` turns true. A drain transition announces at once.
     pub(crate) async fn run(self: Arc<Self>, mut retire: watch::Receiver<bool>) {
         let mut draining = self.drain.watch(self.settings.drain_poll);
+        let mut paused = self.paused.clone();
         self.registry.gauge(
             "shade_tree_heartbeat_draining",
             &[],
@@ -450,6 +461,19 @@ impl Heartbeat {
                     }
                     self.beat().await;
                 }
+                changed = async {
+                    match &mut paused {
+                        Some(paused) => paused.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    // the draining gauge stays the operator flag's: its alert is about a node
+                    // someone took down, not one that works as configured
+                    self.beat().await;
+                }
                 changed = retire.changed() => {
                     if changed.is_err() || *retire.borrow() {
                         tracing::info!("heartbeat stopped; this node leaves every Elder Tree's directory within the TTL");
@@ -483,7 +507,7 @@ impl Heartbeat {
                 return Beat::Skipped;
             }
         }
-        let caps = build_caps(&self.settings.caps, self.drain.is_set());
+        let caps = build_caps(&self.settings.caps, self.announces_draining());
         // one announce per elder tree, in parallel, each classified and logged on its own
         let mut announces = tokio::task::JoinSet::new();
         for elder in &self.settings.bootnodes {

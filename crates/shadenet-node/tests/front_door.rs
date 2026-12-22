@@ -160,6 +160,8 @@ fn the_front_door_commands_behave_like_the_javascript_ones() {
         "SHADENET_EGRESS_JITTER_MS",
         "SHADENET_DENY_FILE",
         "SHADENET_CANARY",
+        "SHADENET_SPARE",
+        "SHADENET_SPARE_MONTHLY_GB",
     ] {
         assert!(help.out.contains(knob), "{knob} missing from help");
     }
@@ -342,6 +344,24 @@ fn the_front_door_commands_behave_like_the_javascript_ones() {
         ],
     );
     assert!(human.out.contains("(profile home)"), "{}", human.out);
+
+    // the spare-bandwidth mode is explained, and a signal that cannot be read is a warning
+    let spare = cli(
+        state,
+        &["check", "--json"],
+        &[
+            ("SHADENET_RECORD", &record_arg),
+            ("SHADENET_SPARE", "on"),
+            ("SHADENET_SPARE_SIGNAL", "file:/nonexistent/wan.json"),
+            ("SHADENET_SPARE_HOURS", "23:00-07:00"),
+        ],
+    );
+    let spare: Value = serde_json::from_str(&spare.out).unwrap();
+    let text = findings_text(&spare);
+    assert!(text.contains("quiet hours 23:00-07:00"), "{text}");
+    assert!(text.contains("warn spare_signal: not readable"), "{text}");
+    assert_eq!(spare["env"]["SHADE_TREE_SPARE"], "on");
+    assert!(spare["env"]["SHADE_TREE_SPARE_STATE_FILE"].is_string());
 
     // the human report names the plan and says ready or not
     let human = cli(state, &["check"], &[("SHADENET_RECORD", &record_arg)]);

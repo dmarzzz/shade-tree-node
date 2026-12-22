@@ -14,7 +14,7 @@ pub(crate) const DEFINITIONS: &[Definition] = &[
     ("shade_tree_gateway_slashes_total", Kind::Counter, "Members slashed for an RLN over-spend (2nd distinct signal on a nullifier)."),
     ("shade_tree_gateway_verify_seconds", Kind::Histogram, "verifyEnvelope() latency in seconds (cheap-first checks + Groth16)."),
     ("shade_tree_gateway_upstream_connect_seconds", Kind::Histogram, "Node-to-destination TCP connect latency in seconds. No destination labels are recorded."),
-    ("shade_tree_gateway_tunnel_closes_total", Kind::Counter, "Established tunnels closed by the gateway, by reason (idle-timeout|payload-limit|upstream-error)."),
+    ("shade_tree_gateway_tunnel_closes_total", Kind::Counter, "Established tunnels closed by the gateway, by reason (idle-timeout|payload-limit|upstream-error|data-cap)."),
     ("shade_tree_gateway_trusted_roots", Kind::Gauge, "Trusted admission roots right now, by bounded source=invited|staked|paid."),
     ("shade_tree_gateway_root_source_degraded", Kind::Gauge, "1 = this bounded root source failed its last refresh; 0 = healthy."),
     ("shade_tree_gateway_paid_access_leaves", Kind::Gauge, "Live leaves in the PaidAccessSet; no contract label is exposed."),
@@ -34,6 +34,14 @@ pub(crate) const DEFINITIONS: &[Definition] = &[
     ("shade_tree_canary_challenged", Kind::Gauge, "1 when the latest canary round met a block or a challenge."),
     ("shade_tree_canary_drained", Kind::Gauge, "1 while the canary holds the drain flag."),
     ("shade_tree_gateway_blocklist_hosts", Kind::Gauge, "Hosts loaded from SHADE_TREE_EGRESS_DENY_FILE."),
+    ("shade_tree_spare_admitting", Kind::Gauge, "1 while the spare-bandwidth mode admits new sessions, 0 while it is paused."),
+    ("shade_tree_spare_state", Kind::Gauge, "1 for the current spare-bandwidth state=quiet|quiet-hours|busy|settling|signal-missing|outside-hours|data-cap."),
+    ("shade_tree_spare_transitions_total", Kind::Counter, "Spare-bandwidth changes by to=admitting|paused."),
+    ("shade_tree_spare_refusals_total", Kind::Counter, "Requests refused while paused, by work=tunnel|session|ticket."),
+    ("shade_tree_spare_signal_up", Kind::Gauge, "1 while the household bandwidth signal is fresh, 0 when missing or stale."),
+    ("shade_tree_spare_household_bytes_per_second", Kind::Gauge, "Household rate in the busier direction without this node's relay traffic; 0 without a fresh signal."),
+    ("shade_tree_spare_month_used_bytes", Kind::Gauge, "Estimated line bytes this node relayed this UTC month, both crossings."),
+    ("shade_tree_spare_month_limit_bytes", Kind::Gauge, "The monthly data cap (SHADE_TREE_SPARE_MONTHLY_GB) in bytes."),
     ("shade_tree_alert_webhook_total", Kind::Counter, "Alert webhook deliveries by result=sent|failed."),
 ];
 

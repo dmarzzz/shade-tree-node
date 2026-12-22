@@ -94,6 +94,10 @@ docker run -d --name shadenet-node --restart unless-stopped \
 Metrics, when on, bind to loopback inside the container; read them with
 `docker exec shadenet-node curl -s 127.0.0.1:9101/metrics`. Nothing needs a published port.
 
+To take new sessions only while the household is not using the line, add the opt-in
+[spare-bandwidth mode](OPERATOR.md#spare-bandwidth-mode). It needs a usage feed from your router or
+a quiet-hours schedule, and it can hold the node to a monthly data cap.
+
 ## The reputation canary
 
 The thing a home operator most wants to know is whether their IP has started being scored, and

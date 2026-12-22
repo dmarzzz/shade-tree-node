@@ -4,6 +4,21 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### Spare-bandwidth mode for nodes on a shared connection, off by default (#475)
+
+- `SHADENET_SPARE=on` (`SHADE_TREE_SPARE`) on the Rust node takes new sessions only while the
+  household connection is quiet. Usage comes from a JSON file a router hook rewrites, or from a host
+  interface named explicitly; the node's own relay traffic is subtracted. New work starts after a
+  quiet window and stops at the first busy reading, with a lower and a higher threshold.
+- With no fresh signal the node stays paused, or follows local quiet hours at a conservative rate
+  when `SHADENET_SPARE_HOURS` is set. Open tunnels survive a pause.
+- `SHADENET_SPARE_MONTHLY_GB` caps the estimated line volume per UTC month across restarts. It is the
+  one limit that closes open tunnels. Bytes are charged before they are forwarded, from an allowance
+  already on disk; when the usage file cannot be written the node stops relaying.
+- A paused node announces `draining` and refuses with `upstream:relay-paused`. The Rust client then
+  tries one other node; the JavaScript client does so for plain tunnels, not for a new session book.
+  The state is in `status` and `shade_tree_spare_*`, and `check` prints the plan.
+
 ### The member lifecycle on a fork of mainnet, in CI (#478 MN1, the last exit criterion)
 
 No contract source and no deployed bytecode changes. Nothing is sent to mainnet by anything here.

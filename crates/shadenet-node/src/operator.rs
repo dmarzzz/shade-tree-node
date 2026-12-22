@@ -214,6 +214,7 @@ fn check(probe: bool, as_json: bool) -> Result<bool, Error> {
     if let Some(path) = &resolved.toml_path {
         findings.ok(format!("node.toml read from {}", path.display()));
     }
+    check_spare(knobs, &mut findings);
     let hs_dir = knobs.hs_dir();
     let mut record: Option<Record> = None;
     let mut env: BTreeMap<String, String> = BTreeMap::new();
@@ -442,6 +443,30 @@ fn check(probe: bool, as_json: bool) -> Result<bool, Error> {
         );
     }
     Ok(!failed)
+}
+
+/// The spare-bandwidth mode: what it will do, and what would keep it paused for good. Its
+/// setting errors are already among the knob errors.
+fn check_spare(knobs: &Knobs, findings: &mut Findings) {
+    let ignored = knobs.spare.ignored();
+    if !ignored.is_empty() {
+        findings.warn(format!(
+            "{} set but spare is off, so nothing enforces it",
+            ignored.join(", ")
+        ));
+    }
+    let Ok(Some(spare)) = knobs.spare.parse() else {
+        return;
+    };
+    findings.ok(format!("spare bandwidth: {}", spare.describe()));
+    if spare.never_admits() {
+        findings.warn("spare bandwidth: neither spare_signal nor spare_hours is set, so this node stays paused");
+    }
+    if let Some(Err(e)) = spare.source.as_ref().map(|source| source.probe()) {
+        findings.warn(format!(
+            "spare_signal: not readable now ({e}); the node treats it as missing"
+        ));
+    }
 }
 
 fn explicit_vars() -> BTreeMap<String, String> {
