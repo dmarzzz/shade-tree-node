@@ -4,6 +4,43 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### The four contract creations survive a lost RPC answer (#517)
+
+No contract source and no deployed bytecode changes.
+
+- `scripts/deploy-contracts.mjs --broadcast` signs the four creations itself, as the library stage
+  does, and writes each one (hash, nonce, address, signed bytes) to
+  `network/<net>/contracts-checkpoint.json` before it is submitted. Running the same command again
+  adopts what was mined, submits the same bytes again if the chain never got them, and signs only
+  what has no entry. Before, `forge script` sent them and recorded a hash only when the node
+  answered, so after a lost answer the next run created all four again.
+- A checkpoint is refused, with nothing sent, when its bytes are not the ones this run would sign
+  (another build, library pair or `economics.json`), when the key is not the one that started the
+  deploy, or for any reason the library checkpoint is refused.
+- The checkpoint carries a digest of `economics.json` from the first creation on, and a run under
+  other economics is refused. Only the fourth creation holds those values, so a change made after
+  the third would have gone into it unnoticed.
+- `--broadcast` is refused when `deployment.json` already names a deployed set, so the same command
+  after a finished deploy cannot pay for a second one. `--redeploy <address of that set>` replaces
+  it, once. `scripts/staging-up.sh` takes the same option.
+- A `--broadcast` or `--from-broadcast` run holds an exclusive `flock` on the network's directory
+  from before it reads its state until the process ends. A second run is refused. `flock` must be on
+  `PATH`.
+- No program the script starts inherits the deployer key.
+- Either checkpoint is refused when it is a symbolic link, not a regular file, or has a mode other
+  than 0600.
+- The audit file and the record are written through the atomic writer, in that order, and the
+  checkpoint is removed last. A resumed deploy says so in the audit file's `note`.
+- `--from-broadcast` still records a deploy that `forge script DeployRegistry.s.sol` sent. It is
+  refused while a contract checkpoint is on disk. `--broadcast` no longer writes a forge broadcast
+  file.
+- Neither stage signs with a nonce its checkpoint already holds, so an RPC that is a block behind
+  cannot cause one to be used twice.
+- Tests: the chain id 1 Anvil selftest drops the answer to each of the four creations in turn,
+  loses submissions, and kills the run before a submission and at each step of finishing. Each
+  case ends with four creations, four nonces and the gas of four paid. It also holds the signed
+  creations equal to the ones `forge script` sends.
+
 ### The member lifecycle on a fork of mainnet, in CI (#478 MN1, the last exit criterion)
 
 No contract source and no deployed bytecode changes. Nothing is sent to mainnet by anything here.
@@ -300,8 +337,8 @@ Sepolia; it takes the chain from the network and holds it to one allowlist.
   creation is never signed for a library that has an entry, and fees are never raised. A
   checkpoint that does not verify is a refusal with nothing sent. A rerun saves the checkpoint
   again itself before it submits saved bytes or waits for them, so nothing is submitted on top of
-  a file an earlier run could not make durable. The four contracts still go through `forge
-  script` and do not have this protection (see the runbook).
+  a file an earlier run could not make durable. The four contracts got the same protection later
+  (#517, above).
 - **The library stage's files are durable.** The checkpoint, `libraries-deploy.json` and the
   manifest are written through one writer: a temp file created exclusively, every byte written,
   fsync, rename, then an fsync of the directory, which must succeed (only win32 skips it). A

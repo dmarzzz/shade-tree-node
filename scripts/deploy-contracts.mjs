@@ -16,11 +16,19 @@
 //       fork is stopped when it ends. The exit code is the command's. Nothing is written under
 //       network/ or into the bytecode manifest. scripts/fork-lifecycle.mjs is the caller.
 //   node scripts/deploy-contracts.mjs --network sepolia-staging --broadcast [--verify]
-//       deploy for real; writes network/<net>/deployment.json and network/<net>/contracts-deploy.json
+//       deploy for real; writes network/<net>/deployment.json and network/<net>/contracts-deploy.json.
+//       Every creation is signed here and written to network/<net>/contracts-checkpoint.json (hash,
+//       nonce, address and signed bytes) before it is submitted. A run that stopped anywhere after
+//       that is finished by running the same command again: it adopts what was mined, submits the
+//       same bytes again if the chain never got them, and creates only what was never signed.
+//       A network whose deployment.json already names a deployed set is refused, so the same command
+//       after a finished deploy never pays for a second set; --redeploy (below) replaces one.
 //   node scripts/deploy-contracts.mjs --network sepolia-staging --from-broadcast <run-latest.json> [--verify]
-//       the creations are already on chain (a broadcast that stopped before the record was written):
-//       send nothing, take addresses and hashes from forge's broadcast file, then read back, write
-//       the record and verify exactly as --broadcast does
+//       the creations are already on chain, sent by `forge script DeployRegistry.s.sol` (by hand, or
+//       by this script before it signed them itself): send nothing, take addresses and hashes from
+//       forge's broadcast file, then read back, write the record and verify exactly as --broadcast
+//       does. Refused while a contracts-checkpoint.json is on disk: that deploy is finished first,
+//       with --broadcast
 //   node scripts/deploy-contracts.mjs --network <net> --deploy-libraries --fork | --broadcast [--verify]
 //       a chain the bytecode manifest pins no Poseidon libraries for: create PoseidonT2 and
 //       PoseidonT3 there, hold their runtime to the manifest's hashes and report the gas. With
@@ -79,6 +87,11 @@
 //                            command as well. A name that can carry an endpoint, a key or a
 //                            network selector is refused (forkEnvProblem). For a value of the
 //                            command's own, write it in the command: -- env NAME=value <command>.
+//   --redeploy <0x>          with --broadcast, on a network whose deployment.json names a deployed set:
+//                            create a new set in its place. The value is the address of the set
+//                            being replaced, as the record has it now. Once the new set is recorded
+//                            that address no longer matches, so the same command run again is
+//                            refused and does not create a third.
 //   --deploy-libraries       deploy the two Poseidon libraries (with --fork or --broadcast)
 //   --verify                 after --broadcast or --from-broadcast: source-verify on Sourcify, and
 //                            on Etherscan when ETHERSCAN_API_KEY is set
@@ -103,15 +116,19 @@
 //
 // The deployer key comes from SHADE_TREE_DEPLOYER_KEY (hex) or, with --key-from-sops <file>, from
 // the sops-encrypted vault_shadenet_deployer_key (agent-devops secrets/shadenet/deployer.sops.yml;
-// SOPS_AGE_KEY_FILE must be set). It is passed to forge through the environment, never argv.
+// SOPS_AGE_KEY_FILE must be set). Creations are signed in this process: the key is put in no
+// other program's argv or environment (childEnv), and forge only builds.
+//
+// One run at a time: --broadcast and --from-broadcast hold an exclusive lock on the network's
+// directory from before they read its state until they exit (lockNetwork). It needs flock(1): util-linux, or `brew install flock` on macOS.
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeSync } from "node:fs";
 import { createServer } from "node:net";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Interface, JsonRpcProvider, Transaction, Wallet, getAddress } from "ethers";
+import { AbiCoder, Interface, JsonRpcProvider, Transaction, Wallet, getAddress, getCreateAddress } from "ethers";
 import { validateDeploymentRecord as validateClientRecord } from "../packages/node/lib/network-record.mjs";
 import { jsonRpcCall, rpcOrigin } from "../packages/node/lib/rpc-safety.mjs";
 import {
@@ -135,9 +152,8 @@ const LIBRARY_NAMES = ["PoseidonT2", "PoseidonT3"];
 // PUBLIC_RPCS above are Sepolia endpoints, so they are the default for that chain id and no
 // other. A chain without an entry has no default: the operator names the endpoint.
 const DEFAULT_RPCS = { 11155111: PUBLIC_RPCS };
-// forge reads these two from the environment; read its output from wherever it wrote it.
+// forge reads this from the environment; read its output from wherever it wrote it.
 const OUT_DIR = resolve(ROOT, process.env.FOUNDRY_OUT || "out");
-const BROADCAST_DIR = resolve(ROOT, process.env.FOUNDRY_BROADCAST || "broadcast");
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 // A path as a message shows it: relative inside the repository, absolute outside it.
 const shown = (path) => { const rel = relative(ROOT, path); return rel.startsWith("..") ? path : rel; };
@@ -147,12 +163,23 @@ const nonEmpty = (v) => typeof v === "string" && v.trim() !== "";
 let activeFork = null;
 const fail = (message) => { activeFork?.stop(); console.error(`deploy-contracts: ${message}`); process.exit(1); };
 
+// The environment of every program this script starts, apart from the command of a --fork-out run,
+// which gets a shorter one (forkCommandEnv). Creations are signed in this process, so no child
+// needs the deployer key. Removed are the two names this repository exports it under
+// (scripts/staging-up.sh sets both) and any other variable that holds the same key.
+const DEPLOYER_KEY_NAMES = ["SHADE_TREE_DEPLOYER_KEY", "SHADE_TREE_SMOKE_KEY"];
+export function childEnv(env = process.env) {
+  const bare = (value) => String(value ?? "").trim().replace(/^0x/i, "").toLowerCase();
+  const keys = new Set(DEPLOYER_KEY_NAMES.map((name) => bare(env[name])).filter(Boolean));
+  return Object.fromEntries(Object.entries(env).filter(([name, value]) => !DEPLOYER_KEY_NAMES.includes(name) && !keys.has(bare(value))));
+}
+
 export function parseArgs(argv, env = process.env) {
   const opts = {
     network: null, chainId: null, rpcUrls: env.SHADE_TREE_RPC_URL ? rpcList(env.SHADE_TREE_RPC_URL) : null, recordRpcUrls: null,
     recordTemplate: null, gatewayRegistry: null, deployLibraries: false, fork: false, broadcast: false, fromBroadcast: null,
     verify: false, keyFromSops: null, networkRoot: join(ROOT, "network"), manifestPath: join(ROOT, "deploy/v4/public-stake-v1-bytecode.json"),
-    forkOut: null, forkCommand: null, forkEnv: [],
+    forkOut: null, forkCommand: null, forkEnv: [], redeploy: null,
   };
   // Everything after a bare "--" is the command a --fork-out run keeps the fork up for.
   const split = argv.indexOf("--");
@@ -175,12 +202,15 @@ export function parseArgs(argv, env = process.env) {
     else if (arg === "--fork-env") opts.forkEnv.push(value());
     else if (arg === "--broadcast") opts.broadcast = true;
     else if (arg === "--from-broadcast") opts.fromBroadcast = value();
+    else if (arg === "--redeploy") opts.redeploy = value();
     else if (arg === "--verify") opts.verify = true;
     else throw new Error(`unknown argument ${arg}`);
   }
   if (!opts.network || !/^[a-z0-9-]+$/.test(opts.network)) throw new Error("--network <name> is required");
   if ([opts.fork, opts.broadcast, opts.fromBroadcast !== null].filter(Boolean).length !== 1) throw new Error("pass exactly one of --fork, --broadcast or --from-broadcast <file>");
   if (opts.verify && opts.fork) throw new Error("--verify only applies to --broadcast and --from-broadcast");
+  if (opts.redeploy !== null && (!opts.broadcast || opts.deployLibraries)) throw new Error("--redeploy applies to a --broadcast of the four contracts only");
+  if (opts.redeploy !== null && !/^0x[0-9a-fA-F]{40}$/.test(opts.redeploy)) throw new Error("--redeploy needs the address of the deployed set it replaces");
   if (opts.deployLibraries && opts.fromBroadcast !== null) throw new Error("--deploy-libraries runs with --fork or --broadcast");
   // The fork-out mode exists on a fork only. With --broadcast or --from-broadcast these flags are
   // a usage error, so nothing here is a second way to send to a chain.
@@ -226,6 +256,15 @@ export function validateEconomics(econ, network) {
   if (typeof econ?.sessionTickets !== "boolean") bad("sessionTickets", "must be true or false");
   return errors;
 }
+
+// SHA-256 of the whole economics config in one canonical form: keys sorted at every level, no
+// white space, arrays in their order. Reformatting the file does not change it, any value does.
+const canonicalJson = (value) => {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (!isObject(value)) return JSON.stringify(value);
+  return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+};
+export const economicsDigest = (econ) => createHash("sha256").update(canonicalJson(econ)).digest("hex");
 
 // Which chain a network is on. Its economics.json says so ("chainId"), or --chain-id does; when
 // both do they must agree, and when neither does nothing is assumed. The result is on the
@@ -313,34 +352,34 @@ export function launchGate(opts, chainId, approval, file = `network/${opts.netwo
   return `${head}, and ${file} does not give one: ${problem}. Nothing was sent.`;
 }
 
-export function deployEnv(econ, { gatewayRegistry, deployOut, rpcUrl, chainId }) {
-  if (!stakeProfileAllowsChain(PROFILE, chainId)) throw new Error(`deployEnv: chain id ${JSON.stringify(chainId)} is not allowed for ${PROFILE}`);
+// The four contracts in the order they are created, each with its entry in the bytecode manifest.
+// The order is DeployRegistry.s.sol's: a contract comes after the ones its constructor names.
+const CONTRACT_ROLES = Object.freeze({ RateCommitmentHasher: "hasher", WithdrawGroth16Verifier: "groth16", WithdrawVerifier: "withdrawVerifier", StakedReputationSet: "staking" });
+const CREATED = Object.freeze(Object.keys(CONTRACT_ROLES));
+
+// The ABI-encoded constructor arguments of one of the four contracts, "0x" when it takes none.
+// `at(name)` is the address of a contract created before it. This is what DeployRegistry.s.sol
+// passes under the public-stake-v1 profile, from the same economics: tier 8 is the bond, every
+// other tier goes into the extra table, and F+E+C is the profile's fixed floor. The Anvil
+// selftest holds the creation bytes equal to the ones forge sends.
+export function constructorArgs(name, econ, at) {
+  const encode = (types, values) => AbiCoder.defaultAbiCoder().encode(types, values);
+  if (name === "RateCommitmentHasher" || name === "WithdrawGroth16Verifier") return "0x";
+  if (name === "WithdrawVerifier") return encode(["address"], [at("WithdrawGroth16Verifier")]);
+  if (name !== "StakedReputationSet") throw new Error(`${name} is not a contract of this deploy`);
   const tier8 = econ.tiers.find((tier) => tier.limit === 8);
   const extra = econ.tiers.filter((tier) => tier.limit !== 8);
-  return {
-    SHADE_TREE_PUBLIC_STAKE_PROFILE: "1",
-    // DeployRegistry.s.sol refuses to broadcast unless the chain it is on equals this.
-    SHADE_TREE_EXPECTED_CHAIN_ID: String(chainId),
-    SHADE_TREE_DEPLOY_STAKED: "1",
-    SHADE_TREE_DEPLOY_REGISTRY: "0",
-    SHADE_TREE_GATEWAY_REGISTRY: gatewayRegistry,
-    SHADE_TREE_DEPLOY_REAL_VERIFIER: "1",
-    SHADE_TREE_BOND_WEI: tier8.bondWei,
-    SHADE_TREE_TIER_LIMITS: extra.map((tier) => tier.limit).join(","),
-    SHADE_TREE_TIER_BONDS_WEI: extra.map((tier) => tier.bondWei).join(","),
-    SHADE_TREE_UNBONDING: String(econ.unbondingSeconds),
-    SHADE_TREE_MIN_UNBONDING: String(MIN_UNBONDING),
-    SHADE_TREE_SLASH_REWARD_DIVISOR: String(econ.slash.rewardDivisor),
-    SHADE_TREE_DEPLOY_OUT: deployOut,
-    SHADE_TREE_RPC_URL: rpcUrl,
-  };
+  return encode(["uint256", "uint256", "uint256", "address", "address", "uint256[]", "uint256[]", "uint256"], [
+    tier8.bondWei, econ.unbondingSeconds, MIN_UNBONDING, at("WithdrawVerifier"), at("RateCommitmentHasher"),
+    extra.map((tier) => tier.limit), extra.map((tier) => tier.bondWei), econ.slash.rewardDivisor,
+  ]);
 }
 
 // The 2026-09-30 production deploy stopped after three of four contract creations: the deployer
 // held 0.007 ETH and the gas price doubled mid-run, so the set had to be finished by hand. A
 // broadcast now starts only when the deployer can pay for every creation it leads to at several
 // times the current gas price.
-export const DEPLOY_GAS = 5_000_000n; // the four CREATE gas limits forge sets sum to 4,853,545 (fork run, 2026-10-05)
+export const DEPLOY_GAS = 5_000_000n; // the four CREATE gas limits, 1.3x the estimate each, sum to 4,853,545 (fork run, 2026-10-05)
 // The two Poseidon libraries a chain needs once, before the four contracts: PoseidonT2 2,323,240
 // and PoseidonT3 3,612,854 gas used, 5,936,094 together (chain id 1 Anvil and a mainnet fork,
 // 2026-12-11), 7,716,923 with the 1.3x limit this script sets. The four contracts used 3,733,497
@@ -374,10 +413,18 @@ export function libraryDeployGas(estimates = []) {
   const estimated = estimates.reduce((sum, gas) => sum + (BigInt(gas) * 13n) / 10n, 0n);
   return (estimated > LIBRARY_GAS ? estimated : LIBRARY_GAS) + DEPLOY_GAS;
 }
+// What the contract stage still has to pay for: the node's estimate of every creation not signed
+// yet, with the 1.3x margin its limit gets, plus the fixed gas limit of a saved creation that is
+// submitted again. A run that starts from nothing is held to the measured constant as well. A
+// resumed run is not: asking for the gas of creations already mined would refuse a deployer that
+// can pay for everything that is left.
+export function contractDeployGas(estimates, { resubmitted = 0n } = {}) {
+  const needed = estimates.reduce((sum, gas) => sum + (BigInt(gas) * 13n) / 10n, 0n) + BigInt(resubmitted);
+  return estimates.length === CREATED.length && needed < DEPLOY_GAS ? DEPLOY_GAS : needed;
+}
 
-// What DeployRegistry.s.sol writes to SHADE_TREE_DEPLOY_OUT, rebuilt from forge's broadcast file:
-// the way back when the creations are mined but the run stopped before the record was written.
-const CREATED = ["RateCommitmentHasher", "WithdrawGroth16Verifier", "WithdrawVerifier", "StakedReputationSet"];
+// The addresses of a deploy that `forge script DeployRegistry.s.sol` sent, from forge's broadcast
+// file. This script no longer sends that way; the file is how a deploy that did is recorded.
 export function deployedFromBroadcast(run, chainId) {
   if (!stakeProfileAllowsChain(PROFILE, chainId)) throw new Error(`chain id ${JSON.stringify(chainId)} is not allowed for ${PROFILE}`);
   // forge writes `chain` as a JSON number; a file from another chain (an allowed one included)
@@ -688,7 +735,7 @@ export async function gatewayRegistryProblem(address, { call }) {
   return problem ? `${what} ${problem}` : null;
 }
 
-// ---- the library checkpoint -----------------------------------------------------------------
+// ---- the checkpoints ------------------------------------------------------------------------
 
 // network/<net>/libraries-checkpoint.json: every library creation this stage has signed. The
 // pair is only pinned in the manifest once both creations are confirmed, so without this a run
@@ -711,6 +758,32 @@ export async function gatewayRegistryProblem(address, { call }) {
 // exactly what is broadcast, so it is no secret, and it is why the file is not edited by hand.
 export const libraryCheckpointPath = (netDir) => join(netDir, "libraries-checkpoint.json");
 
+// network/<net>/contracts-checkpoint.json: the same for the four contracts, by the same rules and
+// through the same code. forge used to send them (`forge script --broadcast --slow`). It signs at
+// submission and records a hash only when the node answers, so a creation whose answer was lost
+// was in no file by hash, and running the deploy again created all four a second time (#517).
+// Three things differ from the library file:
+//   - an entry carries its address from the moment it is signed. The address follows from the
+//     deployer and the nonce, and the constructors of later contracts name it;
+//   - "commit" is the checkout the first creation was signed from. Every entry must carry exactly
+//     the bytes this run would sign (creation code, linked libraries, constructor arguments), so
+//     a set is never put together from two builds or two economics files, and the refusal can
+//     say which commit to go back to;
+//   - "economicsDigest" is the digest of the economics the first creation was signed under
+//     (economicsDigest above). Only the last creation carries economics in its bytes, so without
+//     this a file changed after the first three would go into the fourth unnoticed.
+export const contractCheckpointPath = (netDir) => join(netDir, "contracts-checkpoint.json");
+
+// What the shared checkpoint code has to know about each stage.
+const LIBRARY_STAGE = Object.freeze({
+  names: LIBRARY_NAMES, plural: "libraries", deploy: "library deploy", again: "create both libraries again",
+  label: (name) => `library ${name}`, specOf: (manifest, name) => manifest.libraries?.[name], addressAtSigning: false,
+});
+const CONTRACT_STAGE = Object.freeze({
+  names: CREATED, plural: "contracts", deploy: "contract deploy", again: "create all four contracts again",
+  label: (name) => name, specOf: (manifest, name) => manifest.contracts?.[CONTRACT_ROLES[name]], addressAtSigning: true,
+});
+
 // Why `creation.raw` is not the signed creation the entry describes, or null when it is.
 function signedCreationProblem(creation, chainId) {
   if (typeof creation.raw !== "string" || !/^0x([0-9a-fA-F]{2})+$/.test(creation.raw)) return "must be the signed transaction, as hex";
@@ -725,33 +798,46 @@ function signedCreationProblem(creation, chainId) {
   return null;
 }
 
-export function libraryCheckpointProblems(checkpoint, { network, chainId }) {
+export const libraryCheckpointProblems = (checkpoint, where) => checkpointProblems(checkpoint, where, LIBRARY_STAGE);
+export const contractCheckpointProblems = (checkpoint, where) => checkpointProblems(checkpoint, where, CONTRACT_STAGE);
+function checkpointProblems(checkpoint, { network, chainId }, stage) {
   if (!isObject(checkpoint)) return ["must be a JSON object"];
   const problems = [];
   if (checkpoint.schemaVersion !== 1) problems.push("schemaVersion must be 1");
   if (checkpoint.network !== network) problems.push(`network must be "${network}" (it says ${JSON.stringify(checkpoint.network) ?? "nothing"})`);
   if (checkpoint.chainId !== chainId) problems.push(`chainId must be ${chainId}, this network's chain (it says ${JSON.stringify(checkpoint.chainId) ?? "nothing"})`);
+  if (stage.addressAtSigning && checkpoint.commit !== null && !(typeof checkpoint.commit === "string" && /^[0-9a-f]{40}$/.test(checkpoint.commit))) problems.push("commit must be the commit the creations were signed from, or null");
+  if (stage.addressAtSigning && !(typeof checkpoint.economicsDigest === "string" && /^[0-9a-f]{64}$/.test(checkpoint.economicsDigest))) problems.push("economicsDigest must be the SHA-256 digest of the economics the deploy was started under");
   const creations = checkpoint.creations;
-  if (!Array.isArray(creations) || creations.length === 0 || creations.length > LIBRARY_NAMES.length) {
-    return [...problems, `creations must list ${LIBRARY_NAMES.join(" then ")}, as far as they were signed`];
+  if (!Array.isArray(creations) || creations.length === 0 || creations.length > stage.names.length) {
+    return [...problems, `creations must list ${stage.names.join(" then ")}, as far as they were signed`];
   }
   if (problems.length) return problems;
   creations.forEach((creation, i) => {
     const at = `creations[${i}]`;
-    if (!isObject(creation) || creation.name !== LIBRARY_NAMES[i]) { problems.push(`${at} must be ${LIBRARY_NAMES[i]}: the libraries are created in that order`); return; }
+    if (!isObject(creation) || creation.name !== stage.names[i]) { problems.push(`${at} must be ${stage.names[i]}: the ${stage.plural} are created in that order`); return; }
     const before = problems.length;
     const confirmed = creation.status === "confirmed";
     if (!confirmed && creation.status !== "signed") problems.push(`${at}.status must be "signed" or "confirmed"`);
     if (typeof creation.hash !== "string" || !/^0x[0-9a-f]{64}$/.test(creation.hash)) problems.push(`${at}.hash must be a transaction hash, in lower case`);
     if (typeof creation.deployer !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(creation.deployer)) problems.push(`${at}.deployer must be a 20-byte hex address`);
     if (!Number.isSafeInteger(creation.nonce) || creation.nonce < 0) problems.push(`${at}.nonce must be the transaction's nonce`);
-    if (confirmed && (typeof creation.address !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(creation.address))) problems.push(`${at}.address must be a 20-byte hex address`);
+    const addressed = confirmed || stage.addressAtSigning;
+    if (addressed && (typeof creation.address !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(creation.address))) problems.push(`${at}.address must be a 20-byte hex address`);
     if (confirmed && (!Number.isSafeInteger(creation.block) || creation.block < 0)) problems.push(`${at}.block must be a block number`);
-    if (!confirmed && (creation.address != null || creation.block != null)) problems.push(`${at} is not confirmed, so it has no address or block yet`);
+    if (!addressed && (creation.address != null || creation.block != null)) problems.push(`${at} is not confirmed, so it has no address or block yet`);
+    if (addressed && !confirmed && creation.block != null) problems.push(`${at} is not confirmed, so it has no block yet`);
     if (!confirmed && i < creations.length - 1) problems.push(`${at} is not confirmed, yet a later creation follows it`);
     if (problems.length > before) return;
     const signed = signedCreationProblem(creation, chainId);
-    if (signed) problems.push(`${at}.raw ${signed}`);
+    if (signed) { problems.push(`${at}.raw ${signed}`); return; }
+    if (!stage.addressAtSigning) return;
+    const address = getCreateAddress({ from: creation.deployer, nonce: creation.nonce });
+    if (creation.address.toLowerCase() !== address.toLowerCase()) problems.push(`${at}.address must be ${address}, where this deployer and nonce create`);
+    // One deploy is one deployer's, one creation after the other.
+    const previous = i > 0 ? creations[i - 1] : null;
+    if (isObject(previous) && String(previous.deployer).toLowerCase() !== creation.deployer.toLowerCase()) problems.push(`${at}.deployer is not the deployer of the creation before it`);
+    if (isObject(previous) && !(creation.nonce > previous.nonce)) problems.push(`${at}.nonce must be higher than the nonce of the creation before it`);
   });
   return problems;
 }
@@ -769,7 +855,7 @@ export async function outstandingCreation(creation, { call, creationOf }) {
   const latest = Number(BigInt(await call("eth_getTransactionCount", [deployer, "latest"])));
   const pending = Number(BigInt(await call("eth_getTransactionCount", [deployer, "pending"])));
   if (latest > nonce) {
-    return { problem: `transaction ${hash} was signed with nonce ${nonce} and has no receipt, and ${deployer} has since used that nonce for another transaction (its nonce is now ${latest}). The saved transaction can never be mined, and no new creation is signed while the checkpoint names it. Look up what used nonce ${nonce}. If that was not a creation of ${name}, delete this one entry from the checkpoint, keeping the entries before it, and run again: ${name} is then signed afresh` };
+    return { problem: `transaction ${hash} was signed with nonce ${nonce} and has no receipt, and ${deployer} has since used that nonce for another transaction (its nonce is now ${latest}). The saved transaction can never be mined, and no new creation is signed while the checkpoint names it. Look up what used nonce ${nonce}. If that was not a creation of ${name}, delete this one entry from the checkpoint, keeping the entries before it (when it is the only entry, remove the file), and run again: ${name} is then signed afresh` };
   }
   if (latest < nonce) {
     return { problem: `transaction ${hash} was signed with nonce ${nonce}, but ${deployer}'s nonce on this chain is ${latest}: a transaction before it is missing (the RPC may be behind, or a block was reorganized away). Run again when the chain shows nonce ${nonce}` };
@@ -786,19 +872,26 @@ export async function outstandingCreation(creation, { call, creationOf }) {
 
 // Every entry of a well-formed checkpoint held to the chain. An entry with a receipt must have
 // succeeded and created a contract, at the address and block the entry names when it names
-// them, and the code there must normalize to the manifest's hash for that library; then it is
+// them, and the code there must normalize to the manifest's hash for that contract; then it is
 // adopted, whether the checkpoint saw it confirmed or only signed. A confirmed entry with no
 // receipt is a problem. A signed entry with no receipt goes to outstandingCreation. `call(method,
 // params)` is the deploy RPC, already held to the network's chain. Returns what verified, every
 // problem, and the one creation that is still outstanding (with what to do about it), if any;
 // the caller goes on only when there is no problem.
-export async function adoptLibraryCheckpoint(checkpoint, { call, manifest, creationOf = () => null }) {
+export const adoptLibraryCheckpoint = (checkpoint, options) => adoptCheckpoint(checkpoint, options, LIBRARY_STAGE);
+// The contract stage also passes `mismatch(creation)`: why the entry's signed bytes are not the
+// ones this run would sign, or null. The runtime hash alone does not say it: constructor values
+// and library links are zeroed before hashing, so a set with another bond has the same hash.
+export const adoptContractCheckpoint = (checkpoint, options) => adoptCheckpoint(checkpoint, options, CONTRACT_STAGE);
+async function adoptCheckpoint(checkpoint, { call, manifest, creationOf = () => null, mismatch = () => null }, stage) {
   const adopted = [];
   const problems = [];
   let outstanding = null;
   for (const creation of checkpoint.creations) {
     const { name, hash } = creation;
     const confirmed = creation.status === "confirmed";
+    const other = mismatch(creation);
+    if (other) { problems.push(`${name}: ${other}`); continue; }
     try {
       const receipt = await call("eth_getTransactionReceipt", [hash]);
       if (!receipt) {
@@ -812,9 +905,9 @@ export async function adoptLibraryCheckpoint(checkpoint, { call, manifest, creat
       if (receipt.to != null || !/^0x[0-9a-fA-F]{40}$/.test(receipt.contractAddress || "")) { problems.push(`${name}: transaction ${hash} created no contract`); continue; }
       const address = getAddress(receipt.contractAddress);
       const block = Number(BigInt(receipt.blockNumber));
-      if (confirmed && creation.address.toLowerCase() !== address.toLowerCase()) { problems.push(`${name}: the checkpoint names ${creation.address}, but ${hash} created ${address}`); continue; }
+      if (creation.address != null && creation.address.toLowerCase() !== address.toLowerCase()) { problems.push(`${name}: the checkpoint names ${creation.address}, but ${hash} created ${address}`); continue; }
       if (confirmed && creation.block !== block) { problems.push(`${name}: the checkpoint names block ${creation.block}, but ${hash} is in block ${block}`); continue; }
-      try { normalizedRuntime(await call("eth_getCode", [address, "latest"]), manifest.libraries[name]); } catch (error) { problems.push(`${name}: the code at ${address} ${error.message}`); continue; }
+      try { normalizedRuntime(await call("eth_getCode", [address, "latest"]), stage.specOf(manifest, name)); } catch (error) { problems.push(`${name}: the code at ${address} ${error.message}`); continue; }
       adopted.push({ name, address, hash, block, gasUsed: BigInt(receipt.gasUsed), deployer: receipt.from ? getAddress(receipt.from) : null, wasConfirmed: confirmed });
     } catch (error) {
       problems.push(`${name}: ${String(error?.message || error).split("\n")[0]}`);
@@ -823,8 +916,16 @@ export async function adoptLibraryCheckpoint(checkpoint, { call, manifest, creat
   return { adopted, problems, outstanding };
 }
 
-// Every file the library stage writes (the checkpoint, the audit file, the manifest) and every
-// file of a fork run (the three in --fork-out, and the template scripts/fork-lifecycle.mjs
+// The nonce of the next creation. The node's pending count is not enough on its own: a pooled
+// public RPC can be a block behind, and right after a creation was settled it would hand out that
+// creation's nonce again. The signed entry would then name a used nonce, which only a person can
+// clear. A nonce the checkpoint already holds for this deployer is never used twice.
+export function nextNonce(pendingCount, entries, deployer) {
+  return entries.reduce((next, entry) => (entry.deployer.toLowerCase() === deployer.toLowerCase() && entry.nonce >= next ? entry.nonce + 1 : next), pendingCount);
+}
+
+// Every file a real deploy writes (both checkpoints, both audit files, the manifest, the record)
+// and every file of a fork run (the three in --fork-out, and the template scripts/fork-lifecycle.mjs
 // writes into its work directory) goes through this writer, so what is on disk is always a whole
 // file and nothing is ever written through a name that already exists: the rename replaces the
 // directory entry, and what a symbolic link or a hard link at that name pointed at is untouched. The text goes to a temp file beside the
@@ -864,21 +965,92 @@ export function writeFileAtomic(path, text, { mode = 0o644, io = DISK, platform 
 
 // The checkpoint is written owner-only. Before its transaction is submitted, a signed creation
 // is a spend authorization: whoever can read the file can submit it at a time of their choosing,
-// and whoever can write it can swap what a rerun submits. A checkpoint found readable or
-// writable by group or others is therefore refused, not repaired: this script never writes one
-// that way, so it was copied, restored or opened up by hand. win32 has no such mode bits.
+// and whoever can write it can swap what a rerun submits. A checkpoint found with any other mode
+// is therefore refused, not repaired, and so is anything at that name that is not a regular file
+// (a symbolic link is not followed): this script never writes one that way, so it was copied,
+// restored or changed by hand. win32 has no such mode bits.
 export const CHECKPOINT_MODE = 0o600;
 export function checkpointModeProblem(mode, platform = process.platform) {
-  if (platform === "win32" || (mode & 0o077) === 0) return null;
-  return `is accessible to group or others (mode ${(mode & 0o777).toString(8).padStart(4, "0")}). It holds signed transactions, which anyone who can read it could submit and anyone who can write it could replace. This script writes it owner-only (0600); if you copied or restored it, check where it has been, then chmod 600 it and run again`;
+  if (platform === "win32" || (mode & 0o7777) === CHECKPOINT_MODE) return null;
+  const found = `mode ${(mode & 0o7777).toString(8).padStart(4, "0")}`;
+  return `${(mode & 0o077) === 0 ? `has ${found}` : `is accessible to group or others (${found})`}. It holds signed transactions, which anyone who can read it could submit and anyone who can write it could replace. This script writes it owner-only (0600); if you copied or restored it, check where it has been, then chmod 600 it and run again`;
 }
 
-// The order in which a library creation is written down and submitted, in one place. `record`
+// `stat` is lstat's answer about the checkpoint's own name, so a link is seen as a link.
+export function checkpointFileProblem(stat, platform = process.platform) {
+  if (stat.isSymbolicLink()) return "is a symbolic link. This script writes the checkpoint as a regular file and follows no link to one; find out where it leads and who made it";
+  if (!stat.isFile()) return "is not a regular file";
+  return checkpointModeProblem(stat.mode, platform);
+}
+// lstat, or null when nothing is at that name. existsSync follows links and says no for one that
+// leads nowhere, and a checkpoint that cannot be read must not pass for no checkpoint.
+const entryAt = (path) => lstatSync(path, { throwIfNoEntry: false }) ?? null;
+
+// The order in which a creation is written down and submitted, in one place. `record`
 // (the checkpoint write, when there is one) has returned before `submit` is called; if it throws,
 // for a failed write or a failed directory sync, nothing is submitted.
 export async function recordThenSubmit(signed, { record, submit }) {
   if (record) record(signed);
   return submit(signed);
+}
+
+// What an earlier run of a stage left behind, or null. A file that is not a well-formed checkpoint
+// of this network and stage, or that is not this script's own owner-only file, ends the run.
+function readCheckpoint(file, { network, chainId, stage }) {
+  const stat = entryAt(file);
+  if (!stat) return null;
+  const unsafe = checkpointFileProblem(stat);
+  if (unsafe) fail(`${shown(file)} ${unsafe}. Nothing was sent.`);
+  let checkpoint;
+  try { checkpoint = JSON.parse(readFileSync(file, "utf8")); } catch (error) { fail(`${shown(file)}: ${error.message}. It records creations an earlier run sent; nothing was sent now`); }
+  const malformed = checkpointProblems(checkpoint, { network, chainId }, stage);
+  if (malformed.length) fail(`${shown(file)} is not a checkpoint of this network's ${stage.deploy}, so nothing was sent:\n  ${malformed.join("\n  ")}`);
+  return checkpoint;
+}
+
+// The checkpoint as this run keeps it: the entries it found, then the ones it signs. The file is
+// rewritten whole at every step: when a creation is signed, before it is submitted, and again
+// when it is confirmed. A fork keeps the entries in memory and writes nothing.
+function keepCheckpoint(file, { network, chainId, stage, found, fork, commit = null, economics = null }) {
+  const entries = found ? found.creations.map((creation) => ({ ...creation })) : [];
+  const head = { schemaVersion: 1, network, chainId, ...(stage.addressAtSigning ? { commit: found ? found.commit : commit, economicsDigest: found ? found.economicsDigest : economics } : {}) };
+  const save = () => {
+    if (fork) return;
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileAtomic(file, JSON.stringify({ ...head, creations: entries }, null, 2) + "\n", { mode: CHECKPOINT_MODE });
+  };
+  const signed = ({ name, deployer, nonce, hash, raw }) => {
+    entries.push({ name, status: "signed", deployer, nonce, hash, raw, address: stage.addressAtSigning ? getCreateAddress({ from: deployer, nonce }) : null, block: null });
+    save();
+  };
+  const confirmed = ({ name, address, block }) => {
+    Object.assign(entries.find((entry) => entry.name === name), { status: "confirmed", address, block });
+    save();
+  };
+  return { entries, recorded: !fork, save, signed, confirmed };
+}
+
+// ---- one run at a time ----------------------------------------------------------------------
+
+// Two overlapping runs would both find no checkpoint, sign two sets and overwrite each other's
+// file. So a run that sends or records takes an exclusive flock(2) on the network's directory
+// before it reads any of its state, and holds it until the process is gone. The lock belongs to
+// the open descriptor, and the kernel drops it when this process ends in any way, SIGKILL
+// included: there is no lock file to go stale or to clean up. Node has no flock call, so a helper
+// takes the lock on the descriptor it inherits; the helper exits and the lock stays with this
+// process. Node opens descriptors close-on-exec, so no other child (a forge that outlives a
+// killed run) holds it. Without flock(1) the run is refused: it cannot know that it is alone.
+// The lock covers one directory on one machine, not a second checkout or another host.
+// { fd } when this process now holds the lock, else { problem }.
+const LOCK_HELD = 75; // the exit code asked of flock for "somebody else has it", apart from its own errors
+export function lockNetwork(dir, { tool = "flock" } = {}) {
+  const fd = openSync(dir, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0));
+  const refuse = (problem) => { closeSync(fd); return { problem }; };
+  const r = spawnSync(tool, ["-x", "-n", "-E", String(LOCK_HELD), "3"], { stdio: ["ignore", "ignore", "pipe", fd], encoding: "utf8", env: childEnv() });
+  if (r.status === 0) return { fd };
+  if (r.status === LOCK_HELD) return refuse("another deploy-contracts run of this network is in progress. Wait for it to end, then look at what it wrote before you run anything again");
+  if (r.error?.code === "ENOENT") return refuse(`the network directory cannot be locked: ${tool} is not on PATH (util-linux has it; on macOS, brew install flock), and without a lock two runs could each pay for a set`);
+  return refuse(`the network directory could not be locked with ${tool} (${r.error?.message || r.stderr?.trim() || `exit ${r.status ?? r.signal}`})`);
 }
 
 // ---- chain helpers --------------------------------------------------------------------------
@@ -897,7 +1069,7 @@ async function freePort() {
 async function startFork(forkUrl) {
   const port = await freePort();
   const url = `http://127.0.0.1:${port}`;
-  const anvil = spawn("anvil", ["--fork-url", forkUrl, "--host", "127.0.0.1", "--port", String(port), "--silent"], { stdio: "ignore" });
+  const anvil = spawn("anvil", ["--fork-url", forkUrl, "--host", "127.0.0.1", "--port", String(port), "--silent"], { stdio: "ignore", env: childEnv() });
   // A signal must not leave the fork running either. While the fork is up, SIGINT and SIGTERM
   // stop it (and the command it is kept up for, when one is running) and end this process.
   const onSignal = (signal) => { fork.child?.kill(signal); fork.stop(); process.exit(signal === "SIGINT" ? 130 : 143); };
@@ -918,7 +1090,7 @@ async function startFork(forkUrl) {
 function deployerKey(opts) {
   if (opts.fork) return ANVIL_KEY_0;
   if (opts.keyFromSops) {
-    const r = spawnSync("sops", ["-d", "--extract", '["vault_shadenet_deployer_key"]', opts.keyFromSops], { encoding: "utf8" });
+    const r = spawnSync("sops", ["-d", "--extract", '["vault_shadenet_deployer_key"]', opts.keyFromSops], { encoding: "utf8", env: childEnv() });
     if (r.status !== 0) fail("could not decrypt the deployer key (is SOPS_AGE_KEY_FILE set?)");
     return "0x" + r.stdout.trim().replace(/^0x/, "");
   }
@@ -936,24 +1108,38 @@ async function requireChain(url, chainId) {
   if (reported !== BigInt(chainId)) fail(`the RPC reports chain id ${reported}; this network is on chain ${chainId}`);
 }
 
-// Code at `address` that normalizes to the manifest's hash for that library. A pooled public RPC
+// Code at `address` that normalizes to the manifest's hash for that contract. A pooled public RPC
 // can serve state from before a creation for a few seconds, so a fresh address is asked again.
-async function requireLibraryCode(url, name, address, spec, { attempts = 1 } = {}) {
+async function requirePinnedCode(url, label, address, spec, { attempts = 1 } = {}) {
   let problem = null;
   for (let attempt = 0; attempt < attempts; attempt++) {
     if (attempt) await new Promise((r) => setTimeout(r, 3000));
     try { normalizedRuntime(await rpc(url, "eth_getCode", [address, "latest"]), spec); return; } catch (error) { problem = error.message; }
   }
-  fail(`library ${name} at ${address}: ${problem}`);
+  fail(`${label} at ${address}: ${problem}`);
 }
 
 // ---- the Poseidon libraries -----------------------------------------------------------------
 
+// Not spawnSync: the contract stage builds between two RPC calls, and a build can take longer than
+// a server keeps an idle connection open. A blocked process does not see the connection close and
+// sends its next call into it ("fetch failed").
+async function forgeBuild(args = []) {
+  const built = await new Promise((done) => {
+    const child = spawn("forge", ["build", ...args], { cwd: ROOT, env: childEnv(), stdio: ["ignore", "pipe", "pipe"], timeout: 900_000 });
+    let [stdout, stderr] = ["", ""];
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.once("error", (error) => done({ status: null, stdout, stderr: error.message }));
+    child.once("close", (status) => done({ status, stdout, stderr }));
+  });
+  if (built.status !== 0) fail(`forge build failed:\n${built.stdout.split("\n").slice(-25).join("\n")}\n${built.stderr}`);
+}
+
 // The creation bytecode of both libraries, from a build made now and held to the manifest's
 // runtime hashes before a byte of it is sent: a stale or edited out/ is refused here.
-function libraryArtifacts(manifest) {
-  const built = spawnSync("forge", ["build"], { cwd: ROOT, encoding: "utf8", timeout: 900_000, maxBuffer: 64 << 20 });
-  if (built.status !== 0) fail(`forge build failed:\n${(built.stdout || "").split("\n").slice(-25).join("\n")}\n${built.stderr || ""}`);
+async function libraryArtifacts(manifest) {
+  await forgeBuild();
   return LIBRARY_NAMES.map((name) => {
     const spec = manifest.libraries?.[name];
     const artifact = JSON.parse(readFileSync(join(OUT_DIR, spec.artifact), "utf8"));
@@ -965,7 +1151,7 @@ function libraryArtifacts(manifest) {
 }
 
 // How long a creation is waited for before the run stops and leaves it to the next run.
-const LIBRARY_WAIT = Object.freeze({ timeoutMs: 600_000, intervalMs: 1000 });
+const CREATION_WAIT = Object.freeze({ timeoutMs: 600_000, intervalMs: 1000 });
 
 // Hand signed bytes to the node. An error here does not mean the node did not take them: the
 // answer may have been lost on the way back. `recorded` says whether the checkpoint holds them.
@@ -982,45 +1168,85 @@ async function submitCreation(url, { name, hash, raw }, { recorded }) {
 
 // Wait for a submitted creation and return what it created. A failed read is asked again.
 async function awaitCreation(url, { name, hash, nonce }, { recorded }) {
-  const deadline = Date.now() + LIBRARY_WAIT.timeoutMs;
+  const deadline = Date.now() + CREATION_WAIT.timeoutMs;
   let receipt = null;
   for (;;) {
     try { receipt = await rpc(url, "eth_getTransactionReceipt", [hash]); } catch { receipt = null; }
     if (receipt) break;
     if (Date.now() > deadline) {
-      fail(`${name}: ${hash} is not mined after ${LIBRARY_WAIT.timeoutMs / 1000} s.${recorded ? ` It is in the checkpoint: run the same command again to go on waiting for it. No other creation of ${name} is signed while it is outstanding, and its fees are not raised for you. If it is stuck on its fee, replacing it is your decision: send your own transaction from the deployer with nonce ${nonce}; the next run then reports that nonce as used and says how to go on` : ""}`);
+      fail(`${name}: ${hash} is not mined after ${CREATION_WAIT.timeoutMs / 1000} s.${recorded ? ` It is in the checkpoint: run the same command again to go on waiting for it. No other creation of ${name} is signed while it is outstanding, and its fees are not raised for you. If it is stuck on its fee, replacing it is your decision: send your own transaction from the deployer with nonce ${nonce}; the next run then reports that nonce as used and says how to go on` : ""}`);
     }
-    await new Promise((r) => setTimeout(r, LIBRARY_WAIT.intervalMs));
+    await new Promise((r) => setTimeout(r, CREATION_WAIT.intervalMs));
   }
   if (BigInt(receipt.status ?? 0) !== 1n || !receipt.contractAddress) fail(`${name}: creation ${hash} was mined and failed`);
   return { name, hash, address: getAddress(receipt.contractAddress), block: Number(BigInt(receipt.blockNumber)), gasUsed: BigInt(receipt.gasUsed), deployer: getAddress(receipt.from) };
 }
 
-// Create the libraries in `artifacts` from `key`, one after the other, and hold the code that
-// landed to the manifest. Each creation is signed here, not by the node and not inside a send
-// call: nonce, gas limit, fees and chain id are fixed first, the signed bytes and their hash
-// exist before anything is submitted, and `onSigned` (how a real deploy writes its checkpoint)
-// runs between the signature and the submission. `onConfirmed` runs as soon as the receipt is
-// in, before anything else is checked or sent.
-async function createLibraries(url, key, manifest, artifacts, { fresh, chainId, onSigned = null, onConfirmed = null }) {
+// Hold a checkpoint to the chain before anything is signed or sent. It is adopted whole or not at
+// all. One that does not verify is a refusal, never a reason to create a contract again: the
+// earlier creation was paid for and may be there. Returns what was adopted and the one creation
+// that is still outstanding, if any.
+async function resumeCheckpoint(url, file, checkpoint, keeper, { stage, chainId, manifest, creationOf, mismatch }) {
+  const read = await adoptCheckpoint(checkpoint, { call: (method, params) => rpc(url, method, params), manifest, creationOf, mismatch }, stage);
+  if (read.problems.length) fail(`${shown(file)} does not verify on chain ${chainId}, so nothing was signed or sent:\n  ${read.problems.join("\n  ")}\n  The file records creations an earlier run signed. Look them up before touching it: removing it makes the next run ${stage.again}.`);
+  for (const done of read.adopted) {
+    console.log(`  ${done.name} adopted from ${shown(file)}: ${done.address} (tx ${done.hash}, block ${done.block}), code matches the pinned manifest${done.wasConfirmed ? "" : "; the earlier run signed it and never saw it mined"}`);
+    if (!done.wasConfirmed) keeper.confirmed(done);
+  }
+  return read;
+}
+
+// A creation an earlier run signed and the chain has no receipt for is settled first, from the
+// saved bytes: nothing new is signed for that contract. The entry was read from a file this
+// process did not write, and the run that wrote it may have stopped exactly because the file
+// could not be made durable (the rename showed it, the directory sync failed). So the checkpoint
+// is saved again, through the same writer, before those bytes are submitted or waited for; if
+// that save fails, nothing is submitted. The rule for both stages: no eth_sendRawTransaction of a
+// real deploy leaves this process unless this process, in this run, made the entry for exactly
+// those bytes durable first.
+async function settleOutstanding(url, outstanding, keeper, { stage, manifest, fresh }) {
+  const { name, hash, nonce } = outstanding;
+  const { recorded } = keeper;
+  const resubmit = outstanding.action === "submit";
+  console.log(resubmit
+    ? `  ${name}: the chain never got ${hash} (nonce ${nonce} of ${outstanding.deployer} is unused and the node does not know the transaction); submitting the same signed bytes again`
+    : `  ${name}: ${hash} is pending; waiting for it`);
+  await recordThenSubmit(outstanding, { record: keeper.save, submit: resubmit ? (tx) => submitCreation(url, tx, { recorded }) : async () => null });
+  const done = await awaitCreation(url, outstanding, { recorded });
+  keeper.confirmed(done);
+  console.log(`  ${name} created at ${done.address} (tx ${done.hash}, ${done.gasUsed} gas)`);
+  await requirePinnedCode(url, stage.label(name), done.address, stage.specOf(manifest, name), { attempts: fresh ? 6 : 1 });
+  return done;
+}
+
+// Create `names` from `key`, one after the other, and hold the code that landed to the manifest.
+// Each creation is signed here, not by the node and not inside a send call: nonce, gas limit,
+// fees and chain id are fixed first, the signed bytes and their hash exist before anything is
+// submitted, and `keeper.signed` (how a real deploy writes its checkpoint) runs between the
+// signature and the submission. `keeper.confirmed` runs as soon as the receipt is in, before
+// anything else is checked or sent. `creationOf(name)` is asked when its turn comes, because a
+// constructor may name a contract created just before.
+async function createInOrder(url, key, names, { stage, manifest, creationOf, fresh, chainId, keeper = null }) {
   const provider = new JsonRpcProvider(url);
+  const recorded = Boolean(keeper?.recorded);
   try {
     const wallet = new Wallet(key, provider);
     // The nonce is counted here, not asked for per transaction: the provider caches
     // eth_getTransactionCount for a moment, and a chain that mines at once (Anvil) answers the
     // second creation with the first one's nonce.
-    let nonce = Number(BigInt(await rpc(url, "eth_getTransactionCount", [wallet.address, "pending"])));
+    let nonce = nextNonce(Number(BigInt(await rpc(url, "eth_getTransactionCount", [wallet.address, "pending"]))), keeper?.entries ?? [], wallet.address);
     const created = [];
-    for (const { name, creation } of artifacts) {
-      const gasLimit = ((await provider.estimateGas({ from: wallet.address, data: creation })) * 13n) / 10n;
-      const raw = await wallet.signTransaction(await wallet.populateTransaction({ data: creation, gasLimit, nonce, chainId }));
+    for (const name of names) {
+      const data = creationOf(name);
+      const gasLimit = ((await provider.estimateGas({ from: wallet.address, data })) * 13n) / 10n;
+      const raw = await wallet.signTransaction(await wallet.populateTransaction({ data, gasLimit, nonce, chainId }));
       const signed = { name, deployer: wallet.address, nonce, hash: Transaction.from(raw).hash, raw };
       nonce++;
-      await recordThenSubmit(signed, { record: onSigned, submit: (tx) => submitCreation(url, tx, { recorded: Boolean(onSigned) }) });
-      const done = await awaitCreation(url, signed, { recorded: Boolean(onSigned) });
-      onConfirmed?.(done);
+      await recordThenSubmit(signed, { record: keeper?.signed, submit: (tx) => submitCreation(url, tx, { recorded }) });
+      const done = await awaitCreation(url, signed, { recorded });
+      keeper?.confirmed(done);
       console.log(`  ${name} created at ${done.address} (tx ${done.hash}, ${done.gasUsed} gas)`);
-      await requireLibraryCode(url, name, done.address, manifest.libraries[name], { attempts: fresh ? 6 : 1 });
+      await requirePinnedCode(url, stage.label(name), done.address, stage.specOf(manifest, name), { attempts: fresh ? 6 : 1 });
       created.push(done);
     }
     return created;
@@ -1029,28 +1255,25 @@ async function createLibraries(url, key, manifest, artifacts, { fresh, chainId, 
   }
 }
 
+const createLibraries = (url, key, manifest, artifacts, { fresh, chainId, keeper = null }) => createInOrder(url, key, artifacts.map(({ name }) => name), {
+  stage: LIBRARY_STAGE, manifest, creationOf: (name) => artifacts.find((artifact) => artifact.name === name).creation, fresh, chainId, keeper,
+});
+
 const pairOf = (created) => Object.fromEntries(created.map(({ name, address }) => [name, address]));
 
 async function deployLibraries({ opts, econ, lock, chainId, manifest, rpcUrls, netDir, econPath, launchApproval }) {
   const checkpointFile = libraryCheckpointPath(netDir);
   const auditFile = join(netDir, "libraries-deploy.json");
   const pinnedPair = libraryAddressesFor(manifest, chainId);
-  if (pinnedPair && !existsSync(checkpointFile)) fail(`${shown(opts.manifestPath)} already pins the Poseidon libraries for chain ${chainId}; there is nothing to deploy`);
+  if (pinnedPair && !entryAt(checkpointFile)) fail(`${shown(opts.manifestPath)} already pins the Poseidon libraries for chain ${chainId}; there is nothing to deploy`);
   // What an earlier run of this stage left behind, read before anything is built or asked.
-  let checkpoint = null;
-  if (existsSync(checkpointFile)) {
-    const loose = checkpointModeProblem(statSync(checkpointFile).mode);
-    if (loose) fail(`${shown(checkpointFile)} ${loose}. Nothing was sent.`);
-    try { checkpoint = JSON.parse(readFileSync(checkpointFile, "utf8")); } catch (error) { fail(`${shown(checkpointFile)}: ${error.message}. It records creations an earlier run sent; nothing was sent now`); }
-    const malformed = libraryCheckpointProblems(checkpoint, { network: opts.network, chainId });
-    if (malformed.length) fail(`${shown(checkpointFile)} is not a checkpoint of this network's library deploy, so nothing was sent:\n  ${malformed.join("\n  ")}`);
-  }
+  const checkpoint = readCheckpoint(checkpointFile, { network: opts.network, chainId, stage: LIBRARY_STAGE });
   // What the audit file says about a pair, from the creations as the chain has them.
   const auditOf = (created, deployer, note) => ({
     network: opts.network,
     chainId,
     deployedAt: new Date().toISOString(),
-    commit: spawnSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" }).stdout.trim(),
+    commit: spawnSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8", env: childEnv() }).stdout.trim(),
     economicsSha256: sha256File(econPath),
     economicsStatus: econ.status,
     artifactsLockSha256: sha256File(join(ROOT, "testdata/zk-artifacts.lock.json")),
@@ -1097,31 +1320,17 @@ async function deployLibraries({ opts, econ, lock, chainId, manifest, rpcUrls, n
       fork?.stop();
     }
   }
-  const artifacts = libraryArtifacts(manifest);
+  const artifacts = await libraryArtifacts(manifest);
   const fork = opts.fork ? await startFork(rpcUrls[0]) : null;
   const url = fork ? fork.url : rpcUrls[0];
   try {
     await requireChain(url, chainId);
-    // A checkpoint is adopted whole or not at all. One that does not verify is a refusal, never
-    // a reason to create the library again: the earlier creation was paid for and may be there.
+    const keeper = keepCheckpoint(checkpointFile, { network: opts.network, chainId, stage: LIBRARY_STAGE, found: checkpoint, fork: Boolean(fork) });
+    const { entries } = keeper;
     let adopted = [];
     let outstanding = null;
-    // The checkpoint as this run keeps it: the entries it found, then the ones it signs.
-    const entries = checkpoint ? checkpoint.creations.map((creation) => ({ ...creation })) : [];
-    const save = () => {
-      mkdirSync(netDir, { recursive: true });
-      writeFileAtomic(checkpointFile, JSON.stringify({ schemaVersion: 1, network: opts.network, chainId, creations: entries }, null, 2) + "\n", { mode: CHECKPOINT_MODE });
-    };
-    const confirm = ({ name, address, block }) => Object.assign(entries.find((entry) => entry.name === name), { status: "confirmed", address, block });
     if (checkpoint) {
-      const read = await adoptLibraryCheckpoint(checkpoint, { call: (method, params) => rpc(url, method, params), manifest, creationOf: (name) => artifacts.find((artifact) => artifact.name === name)?.creation });
-      if (read.problems.length) fail(`${shown(checkpointFile)} does not verify on chain ${chainId}, so nothing was signed or sent:\n  ${read.problems.join("\n  ")}\n  The file records creations an earlier run signed. Look them up before touching it: removing it makes the next run create both libraries again.`);
-      ({ adopted, outstanding } = read);
-      for (const done of adopted) {
-        console.log(`  ${done.name} adopted from ${shown(checkpointFile)}: ${done.address} (tx ${done.hash}, block ${done.block}), code matches the pinned manifest${done.wasConfirmed ? "" : "; the earlier run signed it and never saw it mined"}`);
-        confirm(done);
-      }
-      if (!fork && adopted.some((done) => !done.wasConfirmed)) save();
+      ({ adopted, outstanding } = await resumeCheckpoint(url, checkpointFile, checkpoint, keeper, { stage: LIBRARY_STAGE, chainId, manifest, creationOf: (name) => artifacts.find((artifact) => artifact.name === name)?.creation }));
     }
     const remaining = artifacts.filter(({ name }) => !entries.some((entry) => entry.name === name));
     const key = deployerKey(opts);
@@ -1139,35 +1348,8 @@ async function deployLibraries({ opts, econ, lock, chainId, manifest, rpcUrls, n
       console.log(`  deployer ${deployer} holds ${ethString(balanceWei)} ETH; gas price ${gasPriceWei} wei`);
     }
     console.log(`deploy-contracts: ${opts.network}: the Poseidon libraries on ${fork ? `an anvil fork of chain ${chainId}` : `chain ${chainId}`}`);
-    // A creation an earlier run signed and the chain has no receipt for is settled first, from
-    // the saved bytes: nothing new is signed for that library. The entry was read from a file
-    // this process did not write, and the run that wrote it may have stopped exactly because the
-    // file could not be made durable (the rename showed it, the directory sync failed). So the
-    // checkpoint is saved again, through the same writer, before those bytes are submitted or
-    // waited for; if that save fails, nothing is submitted. The rule for the whole stage: no
-    // eth_sendRawTransaction leaves this process unless this process, in this run, made the
-    // entry for exactly those bytes durable first.
-    if (outstanding) {
-      const { name, hash, nonce } = outstanding;
-      const resubmit = outstanding.action === "submit";
-      console.log(resubmit
-        ? `  ${name}: the chain never got ${hash} (nonce ${nonce} of ${outstanding.deployer} is unused and the node does not know the transaction); submitting the same signed bytes again`
-        : `  ${name}: ${hash} is pending; waiting for it`);
-      await recordThenSubmit(outstanding, { record: fork ? null : save, submit: resubmit ? (tx) => submitCreation(url, tx, { recorded: !fork }) : async () => null });
-      const done = await awaitCreation(url, outstanding, { recorded: !fork });
-      confirm(done);
-      if (!fork) save();
-      console.log(`  ${name} created at ${done.address} (tx ${done.hash}, ${done.gasUsed} gas)`);
-      await requireLibraryCode(url, name, done.address, manifest.libraries[name], { attempts: fork ? 1 : 6 });
-      adopted = [...adopted, done];
-    }
-    // The checkpoint is rewritten whole at every step: an entry when its creation is signed,
-    // before it is submitted, and again when it is confirmed. A fork writes nothing.
-    const hooks = fork ? {} : {
-      onSigned: ({ name, deployer, nonce, hash, raw }) => { entries.push({ name, status: "signed", deployer, nonce, hash, raw, address: null, block: null }); save(); },
-      onConfirmed: (done) => { confirm(done); save(); },
-    };
-    const created = [...adopted, ...await createLibraries(url, key, manifest, remaining, { fresh: !fork, chainId, ...hooks })];
+    if (outstanding) adopted = [...adopted, await settleOutstanding(url, outstanding, keeper, { stage: LIBRARY_STAGE, manifest, fresh: !fork })];
+    const created = [...adopted, ...await createLibraries(url, key, manifest, remaining, { fresh: !fork, chainId, keeper })];
     console.log(`  both libraries match the pinned manifest; ${created.reduce((sum, { gasUsed }) => sum + gasUsed, 0n)} gas in total`);
     if (fork) { console.log("deploy-contracts: library fork rehearsal passed; nothing written"); return; }
 
@@ -1191,6 +1373,123 @@ async function deployLibraries({ opts, econ, lock, chainId, manifest, rpcUrls, n
     fork?.stop();
   }
 }
+
+// ---- the four contracts ---------------------------------------------------------------------
+
+// The creation code of the four contracts, from a build made now with the chain's library pair
+// linked in, and held to the manifest before a byte of it is sent. The manifest pins runtime code
+// with links and immutables zeroed, so the links are compared with the pair on their own, and the
+// creation code must carry exactly the runtime that was checked.
+async function contractArtifacts(manifest, pair) {
+  await forgeBuild(forgeLibraryArgs(pair));
+  return Object.fromEntries(CREATED.map((name) => {
+    const spec = CONTRACT_STAGE.specOf(manifest, name);
+    const artifact = JSON.parse(readFileSync(join(OUT_DIR, spec.artifact), "utf8"));
+    const problem = contractArtifactProblem(artifact, spec, pair);
+    if (problem) fail(`${name}: the built artifact ${problem}. Nothing was signed or sent.`);
+    return [name, artifact.bytecode.object.toLowerCase()];
+  }));
+}
+export function contractArtifactProblem(artifact, spec, pair) {
+  let runtime;
+  try { runtime = normalizedRuntime(artifact?.deployedBytecode?.object, spec); } catch (error) { return error.message; }
+  for (const [library, ranges] of Object.entries(spec.links || {})) {
+    const address = String(pair[library]).slice(2).toLowerCase();
+    if (!ranges.length || ranges.some(({ start, length }) => runtime.slice(start * 2, (start + length) * 2) !== address)) return `does not link ${library} at ${pair[library]}`;
+  }
+  const creation = artifact.bytecode?.object;
+  if (typeof creation !== "string" || !/^0x([0-9a-f]{2})+$/i.test(creation)) return "has no fully linked creation bytecode";
+  if (!creation.toLowerCase().includes(runtime)) return "has creation bytecode that does not carry its runtime";
+  return null;
+}
+
+// Why a saved creation is not the one this run would sign, or null when it is, byte for byte.
+export function contractMismatch(creation, { code, args, commit }) {
+  const data = Transaction.from(creation.raw).data.toLowerCase();
+  if (data === code + args.slice(2)) return null;
+  if (data.startsWith(code)) return `transaction ${creation.hash} was signed with other constructor arguments than this run would use: economics.json is not the one it was signed under. Restore that file and run again`;
+  return `transaction ${creation.hash} does not carry this build's creation code. Check out ${commit ? `commit ${commit}` : "the commit it was signed from"}, with the library pair and the Foundry version it was built with, and run again`;
+}
+
+// Create the four contracts, or finish what an earlier run started. Returns the creations in
+// order and how many of them an earlier run had signed.
+async function deployContracts({ opts, econ, chainId, manifest, pair, url, fork, key, checkpointFile, checkpoint, commit }) {
+  const codes = await contractArtifacts(manifest, pair);
+  const keeper = keepCheckpoint(checkpointFile, { network: opts.network, chainId, stage: CONTRACT_STAGE, found: checkpoint, fork: Boolean(fork), commit, economics: economicsDigest(econ) });
+  const { entries } = keeper;
+  const signedBefore = entries.length;
+  const deployer = new Wallet(key).address;
+  // One deploy is one deployer's: the audit file names one, and another key here is most likely
+  // the wrong key. A fork signs with Anvil's key, whoever signed what it adopts.
+  if (!fork && signedBefore && entries[0].deployer.toLowerCase() !== deployer.toLowerCase()) {
+    fail(`${shown(checkpointFile)} holds creations signed by ${entries[0].deployer}, and the key given is ${deployer}'s. Run again with the key that started this deploy. Nothing was signed or sent.`);
+  }
+  const at = (name) => entries.find((entry) => entry.name === name).address;
+  const creationWith = (address) => (name) => codes[name] + constructorArgs(name, econ, address).slice(2);
+  const creationOf = creationWith(at);
+  let adopted = [];
+  let outstanding = null;
+  if (checkpoint) {
+    ({ adopted, outstanding } = await resumeCheckpoint(url, checkpointFile, checkpoint, keeper, {
+      stage: CONTRACT_STAGE, chainId, manifest, creationOf,
+      mismatch: (creation) => contractMismatch(creation, { code: codes[creation.name], args: constructorArgs(creation.name, econ, at), commit: checkpoint.commit }),
+    }));
+  }
+  const remaining = CREATED.slice(signedBefore);
+  const resubmitted = outstanding?.action === "submit" ? Transaction.from(outstanding.raw).gasLimit : 0n;
+  if (!fork && (remaining.length || resubmitted)) {
+    // The addresses the remaining creations will get, so what is estimated is what will be signed.
+    const base = nextNonce(Number(BigInt(await rpc(url, "eth_getTransactionCount", [deployer, "pending"]))), entries, deployer);
+    const planned = creationWith((name) => (remaining.includes(name) ? getCreateAddress({ from: deployer, nonce: base + remaining.indexOf(name) }) : at(name)));
+    const estimates = [];
+    for (const name of remaining) estimates.push(BigInt(await rpc(url, "eth_estimateGas", [{ from: deployer, data: planned(name) }])));
+    const [balanceWei, gasPriceWei] = [BigInt(await rpc(url, "eth_getBalance", [deployer, "latest"])), BigInt(await rpc(url, "eth_gasPrice"))];
+    const left = [...(resubmitted ? [outstanding.name] : []), ...remaining];
+    const short = gasGate({ balanceWei, gasPriceWei, gas: contractDeployGas(estimates, { resubmitted }), ...(left.length < CREATED.length ? { creations: `the creations that are left (${left.join(", ")})` } : {}) });
+    if (short) fail(short);
+    console.log(`  deployer ${deployer} holds ${ethString(balanceWei)} ETH; gas price ${gasPriceWei} wei`);
+  }
+  if (outstanding) adopted = [...adopted, await settleOutstanding(url, outstanding, keeper, { stage: CONTRACT_STAGE, manifest, fresh: !fork })];
+  const created = [...adopted, ...await createInOrder(url, key, remaining, { stage: CONTRACT_STAGE, manifest, creationOf, fresh: !fork, chainId, keeper })];
+  console.log(`  the four contracts match the pinned manifest; ${created.reduce((sum, { gasUsed }) => sum + gasUsed, 0n)} gas in total`);
+  return { created, signedBefore };
+}
+
+// Whether the network's record and audit file already describe the checkpoint's four creations:
+// a run that wrote both and stopped before it removed the checkpoint.
+export function deployIsRecorded(checkpoint, { record, audit }) {
+  const { creations, chainId } = checkpoint;
+  if (creations.length !== CREATED.length) return false;
+  const same = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
+  const set = creations[CREATED.length - 1];
+  const staked = record?.admission?.roots?.staked;
+  return staked?.chainId === chainId && same(staked.contract, set.address) && same(staked.deployTx, set.hash)
+    && audit?.chainId === chainId && Array.isArray(audit.transactions) && audit.transactions.length === creations.length
+    && creations.every(({ name, hash, address }, i) => audit.transactions[i]?.contract === name && same(audit.transactions[i].hash, hash) && same(audit.transactions[i].address, address));
+}
+
+// Why a --broadcast with no unfinished deploy on disk may not create a set, or null when it may.
+// `record` is the network's deployment.json, null when there is none. Once a deploy is recorded
+// its checkpoint is gone, and the record it wrote is also what a redeploy builds on: without this
+// the same command run again (after a kill during --verify, say) would pay for a second set.
+// `redeploy` names the set to replace, not just the wish to, so it is used up by the deploy it
+// allowed: from then on the record names the new set.
+export function redeployProblem(record, redeploy) {
+  const staked = record?.admission?.roots?.staked ?? null;
+  if (staked === null) return redeploy === null ? null : `--redeploy ${redeploy} names a set to replace, and the network's record names no deployed set`;
+  const current = `this network is already deployed: its record names the set ${staked.contract} (tx ${staked.deployTx})`;
+  if (redeploy === null) return `${current}. If this is the command that deployed it, the deploy is complete and at most --verify was cut short. To create a new set in its place, pass --redeploy ${staked.contract}`;
+  if (String(staked.contract).toLowerCase() === redeploy.toLowerCase()) return null;
+  return `${current}, not ${redeploy}, which --redeploy says to replace. If this is the command that replaced ${redeploy}, that deploy is complete`;
+}
+
+// Why an unfinished deploy may not go on under these economics, or null when it may.
+export function economicsProblem(checkpoint, econ) {
+  const digest = economicsDigest(econ);
+  if (checkpoint.economicsDigest === digest) return null;
+  return `was started under other economics: economics.json now has digest ${digest}, the deploy was started under ${checkpoint.economicsDigest}. Restore the economics.json it was started under and run again`;
+}
+const jsonOrNull = (path) => { try { return JSON.parse(readFileSync(path, "utf8")); } catch { return null; } };
 
 // ---- main ----------------------------------------------------------------------------------
 
@@ -1241,10 +1540,45 @@ async function main() {
     console.log(`  the ceremony's independent verifier statement is "${lock.ceremony?.independentVerifierStatement?.status ?? "not recorded"}" in testdata/zk-artifacts.lock.json`);
   }
 
+  // Before the manifest, the checkpoints and the record are read, and never given back: the lock
+  // goes with the process, on every way out. A fork writes nothing here and takes none.
+  if (!opts.fork) {
+    const { problem } = lockNetwork(netDir);
+    if (problem) fail(`${shown(netDir)}: ${problem}. Nothing was sent.`);
+  }
   const manifest = JSON.parse(readFileSync(opts.manifestPath, "utf8"));
   const manifestProblems = libraryAddressProblems(manifest);
   if (manifestProblems.length) fail(`${shown(opts.manifestPath)}: ${manifestProblems.join("; ")}`);
   if (opts.deployLibraries) return deployLibraries({ opts, econ, lock, chainId, manifest, rpcUrls, netDir, econPath, launchApproval });
+
+  // What an earlier run of the contract stage left behind, before anything is asked of the chain.
+  const checkpointFile = contractCheckpointPath(netDir);
+  if (opts.fromBroadcast && entryAt(checkpointFile)) fail(`${shown(checkpointFile)} is on disk: a deploy of this network is not finished. Finish it with --broadcast, which adopts what is on chain; a broadcast file is not recorded over it. Nothing was written.`);
+  let checkpoint = readCheckpoint(checkpointFile, { network: opts.network, chainId, stage: CONTRACT_STAGE });
+  if (checkpoint && deployIsRecorded(checkpoint, { record: jsonOrNull(join(netDir, "deployment.json")), audit: jsonOrNull(join(netDir, "contracts-deploy.json")) })) {
+    if (opts.fork) {
+      console.log(`  ${shown(checkpointFile)} was left over from a deploy that is already recorded; a fork run leaves it and rehearses a new deploy`);
+      checkpoint = null;
+    } else {
+      // Before the template is read: with the record written, the same command would be refused
+      // for its --record-template, and one without it must not go on to a second set.
+      await requireChain(rpcUrls[0], chainId);
+      const read = await adoptContractCheckpoint(checkpoint, { call: (method, params) => rpc(rpcUrls[0], method, params), manifest });
+      const disagreements = [...read.problems, ...(read.outstanding ? [`${read.outstanding.name}: ${read.outstanding.hash} is signed and has no receipt`] : [])];
+      if (disagreements.length) fail(`${shown(checkpointFile)} is the checkpoint of the deploy that ${shown(join(netDir, "deployment.json"))} records, and it does not verify on chain ${chainId}, so nothing was changed:\n  ${disagreements.join("\n  ")}`);
+      rmSync(checkpointFile, { force: true });
+      console.log(`deploy-contracts: this deploy is already recorded in ${shown(join(netDir, "deployment.json"))}. ${shown(checkpointFile)} was left over from the run that wrote it; it agrees with the chain and is removed. Nothing was sent${opts.verify ? ", and --verify was not run" : ""}`);
+      return;
+    }
+  }
+
+  if (checkpoint) {
+    const changed = economicsProblem(checkpoint, econ);
+    if (changed) fail(`the deploy in ${shown(checkpointFile)} ${changed}. Nothing was signed or sent.`);
+  } else if (opts.broadcast) {
+    const deployed = redeployProblem(jsonOrNull(join(netDir, "deployment.json")), opts.redeploy);
+    if (deployed) fail(`${deployed}. Nothing was sent.`);
+  }
 
   const template = loadTemplate(opts, netDir);
   const gatewayRegistry = opts.gatewayRegistry || template.elder.gatewayRegistry;
@@ -1259,7 +1593,7 @@ async function main() {
   let pinnedLibraries = libraryAddressesFor(manifest, chainId);
   if (!pinnedLibraries && !opts.fork) fail(`${shown(opts.manifestPath)} pins no Poseidon libraries for chain ${chainId}. Deploy them first: --network ${opts.network} --deploy-libraries --broadcast`);
   // A fork of a chain without the libraries rehearses all six creations, so build them now.
-  const libraryBuild = pinnedLibraries ? null : libraryArtifacts(manifest);
+  const libraryBuild = pinnedLibraries ? null : await libraryArtifacts(manifest);
 
   const fork = opts.fork ? await startFork(rpcUrls[0]) : null;
   const url = fork ? fork.url : rpcUrls[0];
@@ -1290,16 +1624,9 @@ async function main() {
     } else {
       console.log(`  Elder admission is "${template.elder.admission}": registry ${gatewayRegistry} has code; its interface is not checked`);
     }
-    for (const [name, address] of Object.entries(pinnedLibraries ?? {})) await requireLibraryCode(url, name, address, manifest.libraries[name]);
+    for (const [name, address] of Object.entries(pinnedLibraries ?? {})) await requirePinnedCode(url, LIBRARY_STAGE.label(name), address, manifest.libraries[name]);
     const key = opts.fromBroadcast ? null : deployerKey(opts);
-    const deployer = key ? new Wallet(key).address : null;
-    if (fork) await rpc(url, "anvil_setBalance", [deployer, "0x21e19e0c9bab2400000"]);
-    else if (key) {
-      const [balanceWei, gasPriceWei] = [BigInt(await rpc(url, "eth_getBalance", [deployer, "latest"])), BigInt(await rpc(url, "eth_gasPrice"))];
-      const short = gasGate({ balanceWei, gasPriceWei });
-      if (short) fail(short);
-      console.log(`  deployer ${deployer} holds ${ethString(balanceWei)} ETH; gas price ${gasPriceWei} wei`);
-    }
+    if (fork) await rpc(url, "anvil_setBalance", [new Wallet(key).address, "0x21e19e0c9bab2400000"]);
 
     console.log(`deploy-contracts: ${opts.network} (${econ.status} economics) on ${fork ? `an anvil fork of chain ${chainId}` : `chain ${chainId}`}${opts.fromBroadcast ? `, recording ${opts.fromBroadcast} (nothing is sent)` : ""}`);
     for (const tier of econ.tiers) console.log(`  tier ${tier.limit}: ${tier.bondWei} wei`);
@@ -1310,36 +1637,35 @@ async function main() {
     }
     const libs = forgeLibraryArgs(pinnedLibraries);
 
-    const broadcastFile = opts.fromBroadcast || join(BROADCAST_DIR, "DeployRegistry.s.sol", String(chainId), "run-latest.json");
-    let deployed;
+    const commit = spawnSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8", env: childEnv() }).stdout.trim();
+    let created;
+    let sentAt = null;
+    let note = null;
     if (opts.fromBroadcast) {
-      try { deployed = deployedFromBroadcast(JSON.parse(readFileSync(broadcastFile, "utf8")), chainId); } catch (error) { fail(`${broadcastFile}: ${error.message}`); }
+      let run;
+      try { run = JSON.parse(readFileSync(opts.fromBroadcast, "utf8")); deployedFromBroadcast(run, chainId); } catch (error) { fail(`${opts.fromBroadcast}: ${error.message}`); }
+      created = run.transactions.filter((tx) => tx.transactionType === "CREATE").map((tx) => ({ name: tx.contractName, address: getAddress(tx.contractAddress), hash: tx.hash, deployer: tx.transaction?.from ?? null }));
+      const setTx = created.find(({ name }) => name === "StakedReputationSet");
+      // A pooled public RPC can answer a receipt with null; ask again, then fall back to the
+      // receipt forge itself waited for, so a deployed set never ends without its record.
+      let receipt = null;
+      for (let attempt = 0; attempt < 4 && !receipt; attempt++) receipt = await rpc(url, "eth_getTransactionReceipt", [setTx.hash]).catch(() => null);
+      receipt ??= run.receipts.find((r) => r.transactionHash === setTx.hash);
+      setTx.block = Number(BigInt(receipt.blockNumber));
+      if (Number.isFinite(run.timestamp)) sentAt = run.timestamp;
+      note = "recorded with --from-broadcast: the creations were already on chain, sent by forge script, and this run sent nothing";
     } else {
-      mkdirSync(join(ROOT, "cache"), { recursive: true });
-      const deployOut = join(ROOT, "cache", `deploy-${opts.network}-${Date.now()}.local.json`);
-      const forge = spawnSync("forge", ["script", "contracts/script/DeployRegistry.s.sol:DeployRegistry", "--rpc-url", url, "--broadcast", "--slow", ...libs], {
-        cwd: ROOT, encoding: "utf8", timeout: 900_000,
-        env: { ...process.env, ...deployEnv(econ, { gatewayRegistry, deployOut, rpcUrl: rpcUrls[0], chainId }), SHADE_TREE_DEPLOYER_KEY: key },
-      });
-      if (forge.status !== 0) fail(`forge script failed:\n${(forge.stdout || "").split("\n").slice(-25).join("\n")}\n${forge.stderr || ""}`);
-      deployed = JSON.parse(readFileSync(deployOut, "utf8"));
-      rmSync(deployOut, { force: true });
+      const deploy = await deployContracts({ opts, econ, chainId, manifest, pair: pinnedLibraries, url, fork, key, checkpointFile, checkpoint, commit: commit || null });
+      created = deploy.created;
+      if (deploy.signedBefore) note = `${created.slice(0, deploy.signedBefore).map(({ name }) => name).join(", ")} came from an earlier run of this deploy that stopped; this run settled ${deploy.signedBefore === 1 ? "it" : "them"} from contracts-checkpoint.json and signed ${deploy.signedBefore < CREATED.length ? "only what remained" : "nothing new"}`;
     }
-
-    const run = JSON.parse(readFileSync(broadcastFile, "utf8"));
-    const setTx = run.transactions.find((tx) => tx.contractName === "StakedReputationSet" && tx.transactionType === "CREATE");
-    // A pooled public RPC can answer a fresh receipt with null; ask again, then fall back to the
-    // receipt forge itself waited for, so a deployed set never ends without its record.
-    let receipt = null;
-    for (let attempt = 0; attempt < 4 && !receipt; attempt++) receipt = await rpc(url, "eth_getTransactionReceipt", [setTx.hash]).catch(() => null);
-    receipt ??= (run.receipts || []).find((r) => r.transactionHash === setTx.hash);
-    if (!receipt) fail(`no receipt for the set's creation ${setTx.hash}; the contracts are deployed, rebuild the record from broadcast/ before anything else`);
+    const byName = Object.fromEntries(created.map((creation) => [creation.name, creation]));
+    const set = byName.StakedReputationSet;
 
     const staked = stakedRoot(econ, {
-      chainId, recordRpcUrls, contract: deployed.stakedReputationSet, deployTx: setTx.hash,
-      deployBlock: Number(BigInt(receipt.blockNumber)), hasher: deployed.hasher, withdrawVerifier: deployed.verifier,
+      chainId, recordRpcUrls, contract: set.address, deployTx: set.hash,
+      deployBlock: set.block, hasher: byName.RateCommitmentHasher.address, withdrawVerifier: byName.WithdrawVerifier.address,
     });
-    const commit = spawnSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" }).stdout.trim();
     const version = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version;
     const record = withEconomicsFlags(buildRecord(template, { staked, gatewayRegistry, commit, version }), econ);
 
@@ -1353,10 +1679,7 @@ async function main() {
       if (onchain.ok || fork || attempt >= 5) break;
       await new Promise((resolve) => setTimeout(resolve, 6000));
     }
-    // run-latest.json is replaced by the next forge run (a --fork rehearsal included); name the stamped copy.
-    const stampedPath = join(dirname(broadcastFile), `run-${run.timestamp}.json`);
-    const stamped = !opts.fromBroadcast && existsSync(stampedPath) ? stampedPath : broadcastFile;
-    const recover = (extra = "") => (fork ? "" : `\n  The creations are on chain and no record was written. Do not deploy again: rerun with --from-broadcast ${relative(ROOT, stamped)} in place of --broadcast${extra}.`);
+    const recover = (extra = "") => (fork ? "" : `\n  The creations are on chain and no record was written. ${opts.fromBroadcast ? "Do not deploy again: run this command again" : `They are in ${shown(checkpointFile)}, so nothing is paid twice: run the same command again`}${extra}.`);
     if (!onchain.ok) fail(`read-back failed: ${JSON.stringify(onchain.errors)}${recover()}`);
     console.log(`  read back OK: ${staked.contract} (block ${staked.deployBlock}), bytecode matches the pinned manifest`);
     // The same read through every endpoint the record names, before the record exists. A fork's
@@ -1367,26 +1690,25 @@ async function main() {
       console.log(`  read back OK through the record's ${recordRpcUrls.length === 1 ? "endpoint" : `${recordRpcUrls.length} endpoints`}`);
     }
 
-    const creations = run.transactions.filter((tx) => tx.transactionType === "CREATE");
     const audit = {
       network: opts.network,
       chainId,
-      deployedAt: new Date(opts.fromBroadcast && Number.isFinite(run.timestamp) ? run.timestamp : Date.now()).toISOString(),
+      deployedAt: new Date(sentAt ?? Date.now()).toISOString(),
       commit,
       economicsSha256: sha256File(econPath),
       economicsStatus: econ.status,
       artifactsLockSha256: sha256File(join(ROOT, "testdata/zk-artifacts.lock.json")),
       artifactsTrust: lock.trust ?? null,
       ceremonyStatus: lock.ceremony?.status ?? null,
-      deployer: run.transactions[0]?.transaction?.from ?? null,
-      transactions: creations.map((tx) => ({ contract: tx.contractName, address: tx.contractAddress, hash: tx.hash })),
+      deployer: created[0].deployer,
+      transactions: created.map(({ name, address, hash }) => ({ contract: name, address, hash })),
       ...(launchApproval ? { launchApprovalSha256: launchApproval.sha256 } : {}),
-      ...(opts.fromBroadcast ? { note: "recorded with --from-broadcast: the creations were already on chain (the --broadcast run stopped before the record was written) and this run sent nothing" } : {}),
+      ...(note ? { note } : {}),
     };
 
     if (fork) {
       console.log("  fork rehearsal: running the staking smoke (register -> exit -> 24 h -> withdraw -> slash)");
-      const smoke = spawnSync(process.execPath, [join(ROOT, "scripts/smoke-staking.mjs"), "--rpc-url", url, "--contract", staked.contract, "--warp", "--key", ANVIL_KEY_0], { cwd: ROOT, encoding: "utf8", stdio: "inherit", timeout: 900_000 });
+      const smoke = spawnSync(process.execPath, [join(ROOT, "scripts/smoke-staking.mjs"), "--rpc-url", url, "--contract", staked.contract, "--warp", "--key", ANVIL_KEY_0], { cwd: ROOT, env: childEnv(), encoding: "utf8", stdio: "inherit", timeout: 900_000 });
       if (smoke.status !== 0) fail("staking smoke failed on the fork");
       console.log("deploy-contracts: fork rehearsal passed; nothing written under network/");
       if (!opts.forkOut) return;
@@ -1418,7 +1740,7 @@ async function main() {
       const command = await new Promise((done) => {
         const child = spawn(opts.forkCommand[0], opts.forkCommand.slice(1), {
           stdio: "inherit",
-          env: forkCommandEnv(process.env, { passed: opts.forkEnv, dir: opts.forkOut, recordPath, url, chainId }),
+          env: forkCommandEnv(childEnv(), { passed: opts.forkEnv, dir: opts.forkOut, recordPath, url, chainId }),
         });
         fork.child = child;
         child.once("error", (error) => done({ error }));
@@ -1431,31 +1753,26 @@ async function main() {
       return;
     }
 
+    // The audit file, then the record, then the checkpoint's removal, each file written whole.
+    // Stopped before the record, the next run adopts the four creations and writes both again.
+    // Stopped after it, the next run finds the deploy recorded and only removes the checkpoint.
     mkdirSync(netDir, { recursive: true });
-    writeFileSync(join(netDir, "deployment.json"), JSON.stringify(record, null, 2) + "\n");
-    writeFileSync(join(netDir, "contracts-deploy.json"), JSON.stringify(audit, null, 2) + "\n");
+    writeFileAtomic(join(netDir, "contracts-deploy.json"), JSON.stringify(audit, null, 2) + "\n");
+    writeFileAtomic(join(netDir, "deployment.json"), JSON.stringify(record, null, 2) + "\n");
+    rmSync(checkpointFile, { force: true });
     console.log(`  wrote ${shown(join(netDir, "deployment.json"))} and contracts-deploy.json`);
-    if (opts.verify) await verifySources(chainId, verifyTargets(audit, staked, econ), libs);
+    if (opts.verify) await verifySources(chainId, verifyTargets(audit, econ), libs);
   } finally {
     fork?.stop();
   }
 }
 
-function verifyTargets(audit, staked, econ) {
-  const tier8 = econ.tiers.find((tier) => tier.limit === 8);
-  const extra = econ.tiers.filter((tier) => tier.limit !== 8);
-  const byName = Object.fromEntries(audit.transactions.map((tx) => [tx.contract, tx]));
-  const encode = (types, values) => spawnSync("cast", ["abi-encode", `f(${types})`, ...values], { encoding: "utf8" }).stdout.trim();
-  const target = (name, constructorArgs) => ({ name, address: byName[name].address, hash: byName[name].hash, constructorArgs });
-  return [
-    target("RateCommitmentHasher", null),
-    target("WithdrawGroth16Verifier", null),
-    target("WithdrawVerifier", encode("address", [byName.WithdrawGroth16Verifier.address])),
-    target("StakedReputationSet", encode("uint256,uint256,uint256,address,address,uint256[],uint256[],uint256", [
-      tier8.bondWei, String(econ.unbondingSeconds), String(MIN_UNBONDING), staked.withdrawVerifier, staked.hasher,
-      `[${extra.map((tier) => tier.limit).join(",")}]`, `[${extra.map((tier) => tier.bondWei).join(",")}]`, String(econ.slash.rewardDivisor),
-    ])),
-  ];
+function verifyTargets(audit, econ) {
+  const at = (name) => audit.transactions.find((tx) => tx.contract === name).address;
+  return audit.transactions.filter(({ contract }) => CREATED.includes(contract)).map(({ contract: name, address, hash }) => {
+    const args = constructorArgs(name, econ, at);
+    return { name, address, hash, constructorArgs: args === "0x" ? null : args };
+  });
 }
 
 // forge takes a chain id for --chain, so nothing here names a chain.
@@ -1470,7 +1787,7 @@ async function verifySources(chainId, targets, libs) {
         console.log(`  sourcify ${name} ${address}: ${result}`);
         continue;
       }
-      const r = spawnSync("forge", ["verify-contract", address, `contracts/${name}.sol:${name}`, "--chain", String(chainId), "--verifier", verifier, "--watch", ...libs, ...(constructorArgs ? ["--constructor-args", constructorArgs] : []), ...extraArgs], { cwd: ROOT, encoding: "utf8", timeout: 600_000 });
+      const r = spawnSync("forge", ["verify-contract", address, `contracts/${name}.sol:${name}`, "--chain", String(chainId), "--verifier", verifier, "--watch", ...libs, ...(constructorArgs ? ["--constructor-args", constructorArgs] : []), ...extraArgs], { cwd: ROOT, env: childEnv(), encoding: "utf8", timeout: 600_000 });
       console.log(`  ${verifier} ${name} ${address}: ${r.status === 0 ? "verified" : "FAILED\n" + (r.stdout || "") + (r.stderr || "")}`);
     }
   }
@@ -1486,7 +1803,7 @@ export function sourcifyVerifyUrl(chainId, address) {
 }
 export async function verifyOnSourcify(name, address, creationTransactionHash, libs, chainId) {
   const url = sourcifyVerifyUrl(chainId, address);
-  const input = spawnSync("forge", ["verify-contract", address, `contracts/${name}.sol:${name}`, "--chain", String(chainId), ...libs, "--show-standard-json-input"], { cwd: ROOT, encoding: "utf8", maxBuffer: 64 << 20 });
+  const input = spawnSync("forge", ["verify-contract", address, `contracts/${name}.sol:${name}`, "--chain", String(chainId), ...libs, "--show-standard-json-input"], { cwd: ROOT, env: childEnv(), encoding: "utf8", maxBuffer: 64 << 20 });
   if (input.status !== 0) throw new Error(input.stderr || "forge --show-standard-json-input failed");
   const artifact = JSON.parse(readFileSync(join(OUT_DIR, `${name}.sol`, `${name}.json`), "utf8"));
   const response = await fetch(url, {

@@ -114,8 +114,14 @@ the run before any RPC call, and the message says which. No such file is committ
 and signed bytes, written before the transaction is submitted) and then as it was confirmed. The
 next run of the same command settles every entry against the chain, submits saved bytes again
 only when the chain never got them, and removes the file once the pair is pinned. It is written
-owner-only (mode 0600) and refused if group or others can read it, it is not edited by hand, and
+owner-only (mode 0600) and refused with any other mode or as a symbolic link, it is not edited by hand, and
 it is not a record and is not meant to be committed.
+
+`contracts-checkpoint.json` is the same file for the four contracts (`--broadcast`). It is there
+while that deploy is unfinished and is removed once `deployment.json` is written. Finish the
+deploy by running the same command again, with the same key, checkout and `economics.json`.
+Once `deployment.json` names a deployed set, `--broadcast` is refused unless `--redeploy <that set>`
+says to replace it.
 
 Local anvil deploys write `contracts/deployed.local.json` (gitignored) instead — only
 real networks get a committed `network/<name>/` record.

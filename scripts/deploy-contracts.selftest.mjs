@@ -1,7 +1,7 @@
 // scripts/deploy-contracts.mjs unit checks (fast lane, no chain): economics validation, the
-// network's chain id and RPC, the env handed to DeployRegistry.s.sol, argument parsing, the
-// production gate, the launch approval, the record template, the registry's interface, the library
-// checkpoint, the questions asked of the record's own endpoints (against stubs and a loopback
+// network's chain id and RPC, the four contracts' constructor arguments, argument parsing, the
+// production gate, the launch approval, the record template, the registry's interface, the two
+// checkpoints (the libraries' and the four contracts'), the questions asked of the record's own endpoints (against stubs and a loopback
 // HTTP server) and the gas gates. The end-to-end run on a chain id 1
 // Anvil is scripts/deploy-contracts.anvil.selftest.mjs; the `--fork` rehearsal needs an RPC of
 // the network's chain and runs by hand or in the staging workflow.
@@ -9,17 +9,18 @@
 //   node scripts/deploy-contracts.selftest.mjs
 
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Transaction, Wallet } from "ethers";
+import { AbiCoder, Transaction, Wallet, getCreateAddress } from "ethers";
 import {
-  DEPLOY_GAS, GAS_PRICE_HEADROOM, LAUNCH_STAGES, LIBRARY_GAS, RECORD_READ_BACK, REGISTRY_PROBE, adoptLibraryCheckpoint, buildRecord, deployEnv, deployRpcUrls,
+  DEPLOY_GAS, GAS_PRICE_HEADROOM, LAUNCH_STAGES, LIBRARY_GAS, RECORD_READ_BACK, REGISTRY_PROBE, adoptContractCheckpoint, adoptLibraryCheckpoint, buildRecord, constructorArgs, contractArtifactProblem, contractCheckpointProblems, contractDeployGas, contractMismatch, deployIsRecorded, deployRpcUrls, nextNonce,
   deployedFromBroadcast, draftRecordErrors, expectedChainId, gasGate, gatewayRegistryProblem, launchApprovalProblem, launchGate, CHECKPOINT_MODE, checkpointModeProblem, libraryCheckpointProblems, outstandingCreation, recordThenSubmit, writeFileAtomic,
   libraryDeployGas, parseArgs, productionGate, recordEndpointName, recordEndpointProblems, recordEndpointReadBack, recordRpcUrlsFor, registryAnswerProblem,
   sourcifyVerifyUrl, stakedRoot, templateProblems, validateEconomics,
+  checkpointFileProblem, childEnv, economicsDigest, economicsProblem, lockNetwork, redeployProblem,
   FORK_ENV_KEPT, FORK_SUFFIX, forkCommandEnv, forkEnvProblem, forkOutProblem, forkRecordOf, forkRecordShapeErrors, isLoopbackUrl, recordShapeErrors, resolvedPath,
 } from "./deploy-contracts.mjs";
 import { validateDeploymentRecord as preflightRecord } from "../deploy/v4/preflight.mjs";
@@ -83,17 +84,84 @@ ok(/--rpc-url/.test(message(() => deployRpcUrls({ rpcUrls: null }, MAINNET_ID)))
 ok(deployRpcUrls({ rpcUrls: ["http://127.0.0.1:8545"] }, MAINNET_ID)[0] === "http://127.0.0.1:8545" && deployRpcUrls({ rpcUrls: ["https://own.example"] }, SEPOLIA_ID)[0] === "https://own.example", "an explicit RPC is used on any chain");
 ok(/--rpc-url/.test(message(() => deployRpcUrls({ rpcUrls: null }, "__proto__"))) && /--rpc-url/.test(message(() => deployRpcUrls({ rpcUrls: null }, "constructor"))), "a hostile chain key finds no default");
 
-const env = deployEnv(econ, { gatewayRegistry: REGISTRY, deployOut: "/tmp/x.json", rpcUrl: "https://rpc", chainId: SEPOLIA_ID });
-ok(env.SHADE_TREE_EXPECTED_CHAIN_ID === "11155111" && deployEnv(mainnetEcon, { gatewayRegistry: REGISTRY, deployOut: "/tmp/x.json", rpcUrl: "https://rpc", chainId: MAINNET_ID }).SHADE_TREE_EXPECTED_CHAIN_ID === "1", "the forge script is told the one chain this run is for");
-ok(throws(() => deployEnv(econ, { gatewayRegistry: REGISTRY, deployOut: "/tmp/x.json", rpcUrl: "https://rpc" })) && throws(() => deployEnv(econ, { gatewayRegistry: REGISTRY, deployOut: "/tmp/x.json", rpcUrl: "https://rpc", chainId: 31337 })) && throws(() => deployEnv(econ, { gatewayRegistry: REGISTRY, deployOut: "/tmp/x.json", rpcUrl: "https://rpc", chainId: "1" })), "no forge environment is built without an allowed chain id");
-const tier8 = econ.tiers.find((t) => t.limit === 8);
-const extra = econ.tiers.filter((t) => t.limit !== 8);
-ok(env.SHADE_TREE_BOND_WEI === tier8.bondWei && env.SHADE_TREE_TIER_LIMITS === extra.map((t) => t.limit).join(",") && env.SHADE_TREE_TIER_BONDS_WEI === extra.map((t) => t.bondWei).join(","), "tier 8 becomes BOND; the other tiers become the extra table");
-const oneTier = deployEnv({ ...copy(econ), tiers: [{ limit: 8, bondWei: "10000000000000000" }], defaultLimit: 8 }, { gatewayRegistry: REGISTRY, deployOut: "/tmp/x.json", rpcUrl: "https://rpc", chainId: SEPOLIA_ID });
-ok(oneTier.SHADE_TREE_BOND_WEI === "10000000000000000" && oneTier.SHADE_TREE_TIER_LIMITS === "" && oneTier.SHADE_TREE_TIER_BONDS_WEI === "", "a one-tier table deploys with empty extra limits and bonds");
-ok(env.SHADE_TREE_SLASH_REWARD_DIVISOR === "10" && env.SHADE_TREE_UNBONDING === "86400" && env.SHADE_TREE_MIN_UNBONDING === "3720", "slash split, unbonding and the F+E+C floor are passed through");
-ok(env.SHADE_TREE_DEPLOY_REAL_VERIFIER === "1" && env.SHADE_TREE_DEPLOY_REGISTRY === "0" && env.SHADE_TREE_PUBLIC_STAKE_PROFILE === "1", "public profile: real verifier, registry reused");
-ok(!Object.keys(env).some((k) => /KEY/.test(k)), "no key rides in the economics env");
+const CONTRACT_NAMES = ["RateCommitmentHasher", "WithdrawGroth16Verifier", "WithdrawVerifier", "StakedReputationSet"];
+const contractAt = (name) => "0x" + String(CONTRACT_NAMES.indexOf(name) + 1).repeat(40);
+const setArgs = (economics) => AbiCoder.defaultAbiCoder().decode(["uint256", "uint256", "uint256", "address", "address", "uint256[]", "uint256[]", "uint256"], constructorArgs("StakedReputationSet", economics, contractAt));
+const threeTiers = { ...copy(econ), tiers: [{ limit: 1, bondWei: "5" }, { limit: 8, bondWei: "70" }, { limit: 32, bondWei: "900" }] };
+const [bond, unbonding, minUnbonding, withdrawVerifierArg, hasherArg, limits, bonds, divisor] = setArgs(threeTiers);
+ok(bond === 70n && limits.join() === "1,32" && bonds.join() === "5,900", "tier 8 becomes BOND; the other tiers become the extra table, in order");
+const oneTier = setArgs({ ...copy(econ), tiers: [{ limit: 8, bondWei: "10000000000000000" }], defaultLimit: 8 });
+ok(oneTier[0] === 10n ** 16n && oneTier[5].length === 0 && oneTier[6].length === 0, "a one-tier table deploys with empty extra limits and bonds");
+ok(divisor === 10n && unbonding === 86400n && minUnbonding === 3720n, "slash split, unbonding and the F+E+C floor are passed through");
+ok(withdrawVerifierArg === contractAt("WithdrawVerifier") && hasherArg === contractAt("RateCommitmentHasher") && constructorArgs("WithdrawVerifier", econ, contractAt) === "0x" + contractAt("WithdrawGroth16Verifier").slice(2).padStart(64, "0"), "the set names the exit verifier and the hasher, and the exit verifier names the Groth16 one");
+ok(constructorArgs("RateCommitmentHasher", econ, contractAt) === "0x" && constructorArgs("WithdrawGroth16Verifier", econ, contractAt) === "0x" && throws(() => constructorArgs("MockWithdrawVerifier", econ, contractAt)), "the other two take no arguments, and no other contract is known: the mock verifier cannot be deployed here");
+ok(!/spawnSync\("forge", \["script"/.test(SOURCE) && !/SHADE_TREE_DEPLOYER_KEY:/.test(SOURCE), "the script does not send through forge script and hands the deployer key to no other program");
+
+// ---- what a child process inherits ----
+console.log("the deployer key and child processes:");
+{
+  const KEY = "0x" + "a7".repeat(32);
+  const caller = { ...process.env, SHADE_TREE_DEPLOYER_KEY: KEY, SHADE_TREE_SMOKE_KEY: "0x" + "b8".repeat(32), SELFTEST_ALIAS: KEY.slice(2).toUpperCase(), SELFTEST_KEPT: "kept", ETHERSCAN_API_KEY: "selftest" };
+  const seen = JSON.parse(spawnSync(process.execPath, ["-e", "console.log(JSON.stringify(process.env))"], { env: childEnv(caller), encoding: "utf8" }).stdout);
+  ok(!["SHADE_TREE_DEPLOYER_KEY", "SHADE_TREE_SMOKE_KEY", "SELFTEST_ALIAS"].some((name) => name in seen) && !/a7a7a7|b8b8b8/i.test(JSON.stringify(seen)), "a child started with childEnv has neither name of the deployer key, nor another variable that holds the same key");
+  ok(seen.SELFTEST_KEPT === "kept" && seen.PATH === process.env.PATH && seen.ETHERSCAN_API_KEY === "selftest" && caller.SHADE_TREE_DEPLOYER_KEY === KEY, "everything else is passed on, and the caller's own environment is not changed");
+  ok(childEnv({ SHADE_TREE_DEPLOYER_KEY: "", EMPTY: "" }).EMPTY === "", "an empty key variable does not take other empty variables with it");
+  // The script itself, with a forge on PATH that writes down what it was given.
+  const dir = mkdtempSync(join(tmpdir(), "shadenet-child-env-"));
+  try {
+    const dump = join(dir, "forge.env");
+    writeFileSync(join(dir, "forge"), `#!/bin/sh\nenv > '${dump}'\nexit 1\n`);
+    chmodSync(join(dir, "forge"), 0o755);
+    const run = spawnSync(process.execPath, [join(ROOT, "scripts/deploy-contracts.mjs"), "--network", "mainnet", "--deploy-libraries", "--fork", "--rpc-url", "http://127.0.0.1:1"], { cwd: ROOT, encoding: "utf8", timeout: 60_000, env: { ...caller, PATH: `${dir}:${process.env.PATH}` } });
+    const given = existsSync(dump) ? readFileSync(dump, "utf8") : "";
+    ok(/forge build failed/.test(run.stderr) && /^SELFTEST_KEPT=kept$/m.test(given) && !/SHADE_TREE_DEPLOYER_KEY|SHADE_TREE_SMOKE_KEY|SELFTEST_ALIAS|a7a7a7|b8b8b8/i.test(given), `the forge build the script starts does not inherit the key${given ? "" : `\n${run.stdout}${run.stderr}`}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  const spawns = SOURCE.split(/(?=\bspawn(?:Sync)?\()/).slice(1).filter((text) => !/^spawn(?:Sync)?\((?:opts\.forkCommand|\))/.test(text));
+  ok(spawns.length === 9 && spawns.every((text) => /env: childEnv\(\)/.test(text.slice(0, text.indexOf("\n")))), `every other program the script starts gets that environment too (${spawns.length} calls)`);
+}
+
+// ---- one run at a time ----
+console.log("the network lock:");
+{
+  const dir = mkdtempSync(join(tmpdir(), "shadenet-lock-"));
+  try {
+    const absent = lockNetwork(dir, { tool: "shadenet-selftest-no-such-tool" });
+    ok(absent.fd === undefined && /cannot be locked: .* is not on PATH/.test(absent.problem), "with no flock on PATH the run is refused, not let through unlocked");
+    if (spawnSync("flock", ["--version"]).error) {
+      console.log("  skip the lock itself: flock is not on PATH");
+    } else {
+      const first = lockNetwork(dir);
+      const second = lockNetwork(dir);
+      ok(Number.isInteger(first.fd) && second.fd === undefined && /another deploy-contracts run of this network is in progress/.test(second.problem), "the first run has the lock after its helper has exited, and a second is refused");
+      ok(readdirSync(dir).length === 0, "the lock leaves no file behind that could go stale");
+      closeSync(first.fd);
+      const third = lockNetwork(dir);
+      ok(Number.isInteger(third.fd), "once the holder's descriptor is closed, as the kernel does when a process ends, the lock is free");
+      if (third.fd !== undefined) closeSync(third.fd);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  const main = SOURCE.slice(SOURCE.indexOf("async function main()"));
+  const lock = main.indexOf("lockNetwork(netDir)");
+  ok(lock > 0 && ["readFileSync(opts.manifestPath", "return deployLibraries(", "readCheckpoint(checkpointFile", "loadTemplate(opts, netDir)", 'join(netDir, "deployment.json")'].every((needle) => main.indexOf(needle) > lock), "main takes it before the manifest, either checkpoint or the record is read");
+}
+
+// ---- a second set only on request ----
+console.log("a network that is already deployed:");
+{
+  const SET = "0x" + "Ab".repeat(20);
+  const recordWith = (staked) => ({ admission: { roots: { staked } } });
+  const deployed = recordWith({ contract: SET, deployTx: "0x" + "12".repeat(32) });
+  ok(redeployProblem(null, null) === null && redeployProblem(recordWith(null), null) === null, "no record, or a pending one, is a first deploy");
+  ok(new RegExp(`already deployed: its record names the set ${SET}[\\s\\S]*pass --redeploy ${SET}`).test(redeployProblem(deployed, null) || ""), "a record that names a set refuses a broadcast, and says how a redeploy is asked for");
+  ok(redeployProblem(deployed, SET.toLowerCase()) === null, "--redeploy with that set's address allows one");
+  ok(/that deploy is complete/.test(redeployProblem(deployed, "0x" + "cd".repeat(20)) || "") && /names no deployed set/.test(redeployProblem(null, SET) || ""), "with another address, or nothing to replace, it does not: the flag is used up by the redeploy it allowed");
+  ok(parseArgs(["--network", "sepolia", "--broadcast", "--redeploy", SET], {}).redeploy === SET && parseArgs(["--network", "sepolia", "--broadcast"], {}).redeploy === null, "--redeploy parses with --broadcast and is absent by default");
+  ok([["--fork", "--redeploy", SET], ["--from-broadcast", "run.json", "--redeploy", SET], ["--broadcast", "--deploy-libraries", "--redeploy", SET], ["--broadcast", "--redeploy"], ["--broadcast", "--redeploy", "yes"]].every((args) => throws(() => parseArgs(["--network", "sepolia", ...args], {}))), "it needs an address and goes with no other mode");
+}
 
 ok(throws(() => parseArgs(["--network", "sepolia"])), "exactly one of --fork / --broadcast is required");
 ok(throws(() => parseArgs(["--network", "sepolia", "--fork", "--broadcast"])), "--fork and --broadcast are exclusive");
@@ -305,7 +373,7 @@ ok(/isStaked\(address\) answered with no data$/.test(await gatewayRegistryProble
 {
   const mainText = SOURCE.slice(SOURCE.indexOf("async function main()"));
   const at = (needle) => mainText.indexOf(needle);
-  ok(at("await gatewayRegistryProblem(gatewayRegistry") > 0 && at("if (notARegistry) fail(") > at("await gatewayRegistryProblem(gatewayRegistry") && at("if (notARegistry) fail(") < at('spawnSync("forge", ["script"') && /if \(template\.elder\.admission === "stake"\) \{\n\s+const notARegistry = await gatewayRegistryProblem/.test(mainText), "main makes that call for a stake-admission template and stops on a problem before the forge script runs");
+  ok(at("await gatewayRegistryProblem(gatewayRegistry") > 0 && at("if (notARegistry) fail(") > at("await gatewayRegistryProblem(gatewayRegistry") && at("if (notARegistry) fail(") < at("await deployContracts(") && /if \(template\.elder\.admission === "stake"\) \{\n\s+const notARegistry = await gatewayRegistryProblem/.test(mainText), "main makes that call for a stake-admission template and stops on a problem before the contract stage starts");
 }
 ok(liveSepolia.elder.admission === "stake" && JSON.parse(readFileSync(join(ROOT, "network/sepolia-staging/deployment.json"), "utf8")).elder.admission === "stake" && pending.elder.admission === "stake", "the committed records, and this file's mainnet template, admit Elders by stake");
 
@@ -416,26 +484,153 @@ const asked = [];
 const none = await adoptLibraryCheckpoint(checkpointOf(signedOnly(T2)), { call: chainWith({ latest: 8 }, asked), manifest: committedManifest, creationOf });
 ok(none.outstanding === null && none.problems.length === 1 && none.adopted.length === 0 && !asked.includes("eth_sendRawTransaction") && asked[0] === "eth_getTransactionReceipt", "a refused entry leaves nothing outstanding: the receipt is asked for by the saved hash first, and nothing is submitted");
 {
-  const librariesText = SOURCE.slice(SOURCE.indexOf("async function deployLibraries("), SOURCE.indexOf("// ---- main"));
+  const librariesText = SOURCE.slice(SOURCE.indexOf("async function deployLibraries("), SOURCE.indexOf("// ---- the four contracts ---"));
   const at = (needle) => librariesText.indexOf(needle);
-  const settle = 'await recordThenSubmit(outstanding, { record: fork ? null : save, submit: resubmit ? (tx) => submitCreation(url, tx, { recorded: !fork }) : async () => null });';
-  ok(at("await adoptLibraryCheckpoint(checkpoint") > 0 && at("if (read.problems.length) fail(") > at("await adoptLibraryCheckpoint(checkpoint") && at("if (read.problems.length) fail(") < at("await createLibraries(") && at("if (read.problems.length) fail(") < at(settle) && at("if (malformed.length) fail(") < at("await createLibraries(") && at("if (malformed.length) fail(") > 0, "the library stage verifies a checkpoint, and stops on one that does not verify, before it submits or signs anything");
-  ok(/const remaining = artifacts\.filter\(\(\{ name \}\) => !entries\.some\(\(entry\) => entry\.name === name\)\);/.test(librariesText) && at("await createLibraries(url, key, manifest, remaining") > at("const remaining = artifacts.filter(") && at("rmSync(checkpointFile") > at("writeFileSync(opts.manifestPath"), "it signs only the libraries the checkpoint has no entry for, and removes the checkpoint after the pair is pinned");
-  ok(/\n  if \(existsSync\(checkpointFile\)\) \{\n[^\n]*\n[^\n]*\n\s+try \{ checkpoint = JSON\.parse\(readFileSync\(checkpointFile, "utf8"\)\); \}/.test(librariesText) && /\n    if \(checkpoint\) \{\n\s+const read = await adoptLibraryCheckpoint\(/.test(librariesText), "a checkpoint file in the network directory is always read");
-  ok(/\n    if \(outstanding\) \{\n/.test(librariesText) && at(settle) > 0 && at("const done = await awaitCreation(url, outstanding") > at(settle) && at("const done = await awaitCreation(url, outstanding") < at("await createLibraries(url, key, manifest, remaining"), "an outstanding creation is settled from its saved bytes, submitted again or waited for, before anything new is signed");
-  ok(at(settle) > 0 && (librariesText.match(/submitCreation\(/g) || []).length === 1 && (SOURCE.match(/[^n] submitCreation\(url, /g) || []).length === 2 && (SOURCE.match(/await recordThenSubmit\(/g) || []).length === 2, "on a rerun the checkpoint is saved again, by this run, before saved bytes are submitted or waited for: every submission in the script goes through the record-then-submit step");
-  ok(/const hooks = fork \? \{\} : \{\n\s+onSigned: \(\{ name, deployer, nonce, hash, raw \}\) => \{ entries\.push\(\{ name, status: "signed", deployer, nonce, hash, raw, address: null, block: null \}\); save\(\); \},\n\s+onConfirmed: \(done\) => \{ confirm\(done\); save\(\); \},/.test(librariesText) && /await createLibraries\(url, key, manifest, remaining, \{ fresh: !fork, chainId, \.\.\.hooks \}\)/.test(librariesText) && /const save = \(\) => \{\n\s+mkdirSync\(netDir, \{ recursive: true \}\);\n\s+writeFileAtomic\(checkpointFile, /.test(librariesText), "a real library deploy saves the checkpoint, atomically, when a creation is signed and when it is confirmed; a fork saves nothing");
-  const createText = SOURCE.slice(SOURCE.indexOf("async function createLibraries("), SOURCE.indexOf("const pairOf"));
-  const order = ["await wallet.signTransaction(await wallet.populateTransaction({ data: creation, gasLimit, nonce, chainId }))", "Transaction.from(raw).hash", "await recordThenSubmit(signed, { record: onSigned, submit: (tx) => submitCreation(url, tx, { recorded: Boolean(onSigned) }) });", "await awaitCreation(url, signed", "onConfirmed?.(done);", "await requireLibraryCode("].map((needle) => createText.indexOf(needle));
-  ok(order.every((index, i) => index > 0 && (i === 0 || index > order[i - 1])) && !/sendTransaction\(/.test(createText) && !/sendTransaction\(/.test(librariesText), "a creation is signed with its nonce, gas limit and chain id fixed, written down, and only then submitted as those bytes; nothing is handed to a send call that signs and submits in one step");
-  ok(/writeFileAtomic\(checkpointFile, JSON\.stringify\(\{ schemaVersion: 1, network: opts\.network, chainId, creations: entries \}, null, 2\) \+ "\\n", \{ mode: CHECKPOINT_MODE \}\);/.test(librariesText) && CHECKPOINT_MODE === 0o600, "the checkpoint is written owner-only");
-  ok(/const loose = checkpointModeProblem\(statSync\(checkpointFile\)\.mode\);\n\s+if \(loose\) fail\(/.test(librariesText) && at("if (loose) fail(") < at("checkpoint = JSON.parse(") && at("if (loose) fail(") < at("await startFork("), "a checkpoint found on disk is held to that mode before it is read or anything is asked of the chain");
+  // The steps both stages share, each between its own name and the next function's.
+  const textOf = (start, end) => SOURCE.slice(SOURCE.indexOf(start), SOURCE.indexOf(end, SOURCE.indexOf(start)));
+  const readText = textOf("function readCheckpoint(", "\n}\n");
+  const keepText = textOf("function keepCheckpoint(", "\n}\n");
+  const resumeText = textOf("async function resumeCheckpoint(", "\n}\n");
+  const settleText = textOf("async function settleOutstanding(", "\n}\n");
+  const contractsText = textOf("async function deployContracts(", "\n}\n");
+  const settle = "await settleOutstanding(url, outstanding, keeper";
+  const resume = "await resumeCheckpoint(url, checkpointFile, checkpoint, keeper";
+  ok(/await adoptCheckpoint\(checkpoint, [^\n]*\n\s+if \(read\.problems\.length\) fail\(/.test(resumeText) && /if \(malformed\.length\) fail\(/.test(readText), "a checkpoint that is malformed, or that the chain contradicts, ends the run");
+  for (const [stage, text, create] of [["library", librariesText, "await createLibraries("], ["contract", contractsText, "await createInOrder("]]) {
+    ok(text.indexOf(resume) > 0 && text.indexOf(resume) < text.indexOf(settle) && text.indexOf(settle) < text.indexOf(create), `the ${stage} stage verifies a checkpoint, then settles an outstanding creation, and only then signs anything new`);
+  }
+  ok(/const remaining = artifacts\.filter\(\(\{ name \}\) => !entries\.some\(\(entry\) => entry\.name === name\)\);/.test(librariesText) && at("await createLibraries(url, key, manifest, remaining") > at("const remaining = artifacts.filter(") && at("rmSync(checkpointFile") > 0, "it signs only the libraries the checkpoint has no entry for, and removes the checkpoint after the pair is pinned");
+  ok(/\n  const checkpoint = readCheckpoint\(checkpointFile, \{ network: opts\.network, chainId, stage: LIBRARY_STAGE \}\);/.test(librariesText) && /\n  let checkpoint = readCheckpoint\(checkpointFile, \{ network: opts\.network, chainId, stage: CONTRACT_STAGE \}\);/.test(SOURCE) && /\n    if \(checkpoint\) \{\n/.test(librariesText) && /\n  if \(checkpoint\) \{\n/.test(contractsText), "a checkpoint file in the network directory is always read, by either stage");
+  const settling = ["await recordThenSubmit(outstanding, { record: keeper.save, submit: resubmit ? (tx) => submitCreation(url, tx, { recorded }) : async () => null });", "await awaitCreation(url, outstanding", "keeper.confirmed(done);", "await requirePinnedCode("].map((needle) => settleText.indexOf(needle));
+  ok(settling.every((index, i) => index > 0 && (i === 0 || index > settling[i - 1])) && !/signTransaction/.test(settleText), "an outstanding creation is settled from its saved bytes, submitted again or waited for, and settling signs nothing");
+  ok((SOURCE.match(/submitCreation\(url, /g) || []).length === 3 && (SOURCE.match(/=> submitCreation\(url, /g) || []).length === 2 && (SOURCE.match(/await recordThenSubmit\(/g) || []).length === 2, "on a rerun the checkpoint is saved again, by this run, before saved bytes are submitted or waited for: every submission in the script goes through the record-then-submit step");
+  ok(/if \(fork\) return;\n\s+mkdirSync\(dirname\(file\), \{ recursive: true \}\);\n\s+writeFileAtomic\(file, /.test(keepText) && (keepText.match(/\n    save\(\);\n/g) || []).length === 2 && /createLibraries\(url, key, manifest, remaining, \{ fresh: !fork, chainId, keeper \}\)/.test(librariesText) && /createInOrder\(url, key, remaining, \{ stage: CONTRACT_STAGE, manifest, creationOf, fresh: !fork, chainId, keeper \}\)/.test(contractsText), "a real deploy of either stage saves the checkpoint, atomically, when a creation is signed and when it is confirmed; a fork saves nothing");
+  const createText = textOf("async function createInOrder(", "\n}\n");
+  const order = ["await wallet.signTransaction(await wallet.populateTransaction({ data, gasLimit, nonce, chainId }))", "Transaction.from(raw).hash", "await recordThenSubmit(signed, { record: keeper?.signed, submit: (tx) => submitCreation(url, tx, { recorded }) });", "await awaitCreation(url, signed", "keeper?.confirmed(done);", "await requirePinnedCode("].map((needle) => createText.indexOf(needle));
+  ok(order.every((index, i) => index > 0 && (i === 0 || index > order[i - 1])) && !/sendTransaction\(/.test(SOURCE), "a creation is signed with its nonce, gas limit and chain id fixed, written down, and only then submitted as those bytes; nothing is handed to a send call that signs and submits in one step");
+  ok(/writeFileAtomic\(file, JSON\.stringify\(\{ \.\.\.head, creations: entries \}, null, 2\) \+ "\\n", \{ mode: CHECKPOINT_MODE \}\);/.test(keepText) && CHECKPOINT_MODE === 0o600, "the checkpoint is written owner-only");
+  ok(/const stat = entryAt\(file\);\n\s+if \(!stat\) return null;\n\s+const unsafe = checkpointFileProblem\(stat\);\n\s+if \(unsafe\) fail\(/.test(readText) && !/\bstatSync\b/.test(SOURCE) && readText.indexOf("if (unsafe) fail(") < readText.indexOf("checkpoint = JSON.parse(") && at("readCheckpoint(") < at("await startFork("), "a checkpoint found on disk is held to that mode before it is read or anything is asked of the chain");
   const finish = ["writeFileAtomic(auditFile, JSON.stringify(auditOf(created, deployer, note), null, 2)", "writeFileAtomic(opts.manifestPath, manifestText(withLibraryAddresses(manifest, chainId, pairOf(created))));", "rmSync(checkpointFile, { force: true });\n    console.log(`  wrote the chain"].map((needle) => librariesText.indexOf(needle));
   ok(finish.every((index, i) => index > 0 && (i === 0 || index > finish[i - 1])) && !/writeFileSync\(/.test(librariesText), "the stage finishes in the order audit file, manifest pin, checkpoint removal, and writes every file through the atomic writer");
-  ok(/if \(pinnedPair && !existsSync\(checkpointFile\)\) fail\(/.test(librariesText) && /\n  if \(pinnedPair\) \{\n/.test(librariesText) && at("if (disagreements.length) fail(") > 0 && at("if (disagreements.length) fail(") < at("rmSync(checkpointFile, { force: true });"), "a pinned pair with a checkpoint still on disk is not a dead end: the checkpoint is checked against the pair before it is removed");
+  ok(/if \(pinnedPair && !entryAt\(checkpointFile\)\) fail\(/.test(librariesText) && /\n  if \(pinnedPair\) \{\n/.test(librariesText) && at("if (disagreements.length) fail(") > 0 && at("if (disagreements.length) fail(") < at("rmSync(checkpointFile, { force: true });"), "a pinned pair with a checkpoint still on disk is not a dead end: the checkpoint is checked against the pair before it is removed");
   const submitText = SOURCE.slice(SOURCE.indexOf("async function submitCreation("), SOURCE.indexOf("async function awaitCreation("));
   ok(/await rpc\(url, "eth_sendRawTransaction", \[raw\]\)/.test(submitText) && (SOURCE.match(/"eth_sendRawTransaction"/g) || []).length === 1, "the only submission in the script is eth_sendRawTransaction of the saved bytes");
 }
+}
+
+// ---- the checkpoint of the four contracts ----
+// The same rules through the same code (#517). What is different is tested here: four entries, an
+// address from the moment of signing, one deployer, and bytes that must be the ones this run
+// would sign.
+console.log("the contract checkpoint:");
+{
+  const GWEI = 10n ** 9n;
+  const SIGNER = new Wallet("0x" + "5e".repeat(32));
+  const OTHER = new Wallet("0x" + "6f".repeat(32));
+  const COMMIT = "c".repeat(40);
+  const CODE = Object.fromEntries(CONTRACT_NAMES.map((name, i) => [name, `0x600${i + 1}600155`]));
+  const FIRST_NONCE = 5;
+  const at = (name) => getCreateAddress({ from: SIGNER.address, nonce: FIRST_NONCE + CONTRACT_NAMES.indexOf(name) });
+  const dataOf = (name, economics = econ) => CODE[name] + constructorArgs(name, economics, at).slice(2);
+  const entryOf = async (name, { nonce = FIRST_NONCE + CONTRACT_NAMES.indexOf(name), wallet = SIGNER, data = dataOf(name) } = {}) => {
+    const raw = await wallet.signTransaction({ type: 2, chainId: MAINNET_ID, nonce, gasLimit: 3_000_000n, maxFeePerGas: 30n * GWEI, maxPriorityFeePerGas: GWEI, to: null, data });
+    return { name, status: "confirmed", deployer: wallet.address, nonce, hash: Transaction.from(raw).hash, raw, address: getCreateAddress({ from: wallet.address, nonce }), block: 40 + nonce };
+  };
+  const four = await Promise.all(CONTRACT_NAMES.map((name) => entryOf(name)));
+  const signedOnly = (entry) => ({ ...entry, status: "signed", block: null });
+  const checkpointOf = (...creations) => ({ schemaVersion: 1, network: "mainnet", chainId: MAINNET_ID, commit: COMMIT, economicsDigest: economicsDigest(econ), creations: copy(creations) });
+  // The economics are bound from the first creation on, whose bytes carry none of them.
+  const reordered = Object.fromEntries(Object.entries(copy(econ)).reverse());
+  ok(/^[0-9a-f]{64}$/.test(economicsDigest(econ)) && economicsDigest(reordered) === economicsDigest(econ) && JSON.stringify(reordered) !== JSON.stringify(econ), "the economics digest does not depend on key order or formatting");
+  ok(economicsProblem(checkpointOf(four[0]), econ) === null && [(e) => { e.tiers[0].bondWei += "0"; }, (e) => { e.unbondingSeconds++; }, (e) => { e.slash.rewardDivisor++; }, (e) => { e.sessionTickets = !e.sessionTickets; }].every((change) => { const other = copy(econ); change(other); return /was started under other economics/.test(economicsProblem(checkpointOf(four[0]), other) || ""); }), "a deploy with one creation signed goes on under its own economics and under no other");
+  ok([undefined, null, "", "ab", 1].every((digest) => contractCheckpointProblems({ ...checkpointOf(four[0]), economicsDigest: digest }, { network: "mainnet", chainId: MAINNET_ID }).some((problem) => /^economicsDigest must be/.test(problem))), "a contract checkpoint without that digest is refused");
+  // As a run leaves it when it stops right after signing creation n.
+  const stoppedAt = (n) => checkpointOf(...four.slice(0, n - 1), signedOnly(four[n - 1]));
+  const shape = (checkpoint) => contractCheckpointProblems(checkpoint, { network: "mainnet", chainId: MAINNET_ID });
+  ok([1, 2, 3, 4].every((n) => shape(checkpointOf(...four.slice(0, n))).length === 0 && shape(stoppedAt(n)).length === 0), "one to four creations are well formed, the last one confirmed or only signed");
+  ok(shape({ ...checkpointOf(four[0]), commit: null }).length === 0 && [undefined, "", "main", 1].every((commit) => shape({ ...checkpointOf(four[0]), commit }).some((problem) => /^commit must be/.test(problem))), "the commit is a full hash, or null where git gave none");
+  for (const [name, checkpoint, pattern] of [
+    ["no creations", checkpointOf(), /creations must list RateCommitmentHasher then WithdrawGroth16Verifier then WithdrawVerifier then StakedReputationSet/],
+    ["five creations", checkpointOf(...four, four[3]), /creations must list/],
+    ["a creation left out", checkpointOf(four[0], four[2]), /creations\[1\] must be WithdrawGroth16Verifier: the contracts are created in that order/],
+    ["a signed creation with no address", checkpointOf({ ...signedOnly(four[0]), address: null }), /address must be a 20-byte hex address/],
+    ["a signed creation at an address its nonce does not give", checkpointOf({ ...signedOnly(four[0]), address: four[1].address }), /address must be 0x[0-9a-fA-F]{40}, where this deployer and nonce create/],
+    ["a signed creation with a block", checkpointOf({ ...signedOnly(four[0]), block: 3 }), /is not confirmed, so it has no block yet/],
+    ["an unconfirmed creation before the last", checkpointOf(signedOnly(four[0]), four[1]), /is not confirmed, yet a later creation follows it/],
+    ["creations of two deployers", checkpointOf(four[0], await entryOf(CONTRACT_NAMES[1], { wallet: OTHER })), /deployer is not the deployer of the creation before it/],
+    ["two creations under one nonce", checkpointOf(four[0], await entryOf(CONTRACT_NAMES[1], { nonce: FIRST_NONCE })), /nonce must be higher than the nonce of the creation before it/],
+    ["an edited hash", checkpointOf({ ...four[0], hash: "0x" + "ab".repeat(32) }), /raw hashes to/],
+    ["another network's name", { ...checkpointOf(four[0]), network: "sepolia" }, /network must be "mainnet"/],
+    ["another chain", { ...checkpointOf(four[0]), chainId: SEPOLIA_ID }, /chainId must be 1/],
+  ]) ok(shape(checkpoint).some((problem) => pattern.test(problem)), `a checkpoint with ${name} is refused (${shape(checkpoint)[0]?.slice(0, 90)})`);
+  for (const garbage of [null, undefined, [], "x", { ...checkpointOf(four[0]), creations: [null] }, { ...checkpointOf(four[0], four[1]), creations: [null, four[1]] }]) ok(!throws(() => shape(garbage)) && shape(garbage).length > 0, `checkpoint ${JSON.stringify(garbage)?.slice(0, 40) ?? "undefined"} is refused without throwing`);
+
+  // The bytes are compared, because the runtime hash cannot tell two sets with other bonds apart.
+  const mismatchWith = (economics, code = CODE) => (creation) => contractMismatch(creation, { code: code[creation.name], args: constructorArgs(creation.name, economics, at), commit: COMMIT });
+  ok(four.every((entry) => mismatchWith(econ)(entry) === null), "saved bytes that are this run's own creations match");
+  const dearer = { ...copy(econ), tiers: econ.tiers.map((tier) => ({ ...tier, bondWei: `${tier.bondWei}0` })) };
+  ok(four.slice(0, 3).every((entry) => mismatchWith(dearer)(entry) === null) && /signed with other constructor arguments[\s\S]*economics\.json is not the one it was signed under/.test(mismatchWith(dearer)(four[3])), "a set signed under another bond is refused, and the refusal names economics.json");
+  ok(new RegExp(`does not carry this build's creation code\\. Check out commit ${COMMIT}`).test(mismatchWith(econ, { ...CODE, RateCommitmentHasher: "0x60ff600155" })(four[0])), "a creation from another build is refused, and the refusal names the commit it was signed from");
+
+  // Held to a stub chain. The code check needs real runtimes (the Anvil run has them), so a
+  // manifest is made here for the stub's code.
+  const RUNTIME = "0x" + "5b".repeat(8);
+  const { createHash } = await import("node:crypto");
+  const spec = { runtimeBytes: 8, normalizedSha256: createHash("sha256").update(Buffer.from(RUNTIME.slice(2), "hex")).digest("hex"), zeroRanges: [] };
+  const manifest = { contracts: { hasher: spec, groth16: spec, withdrawVerifier: spec, staking: spec } };
+  const hex = (n) => "0x" + n.toString(16);
+  const chain = ({ mined = 0, status = "0x1", known = [], latest = FIRST_NONCE + mined, pending = latest, code = RUNTIME } = {}, asked = []) => async (method, params) => {
+    asked.push(method);
+    if (method === "eth_getTransactionReceipt") {
+      const i = four.findIndex(({ hash }) => hash === params[0]);
+      return i >= 0 && i < mined ? { status, to: null, contractAddress: four[i].address, blockNumber: hex(four[i].block), gasUsed: "0x5208", from: SIGNER.address } : null;
+    }
+    if (method === "eth_getCode") return code;
+    if (method === "eth_getTransactionByHash") return known.includes(params[0]) ? { hash: params[0] } : null;
+    if (method === "eth_getTransactionCount") return hex(params[1] === "pending" ? pending : latest);
+    throw new Error(`unexpected ${method}`);
+  };
+  const adopt = (checkpoint, call, mismatch = mismatchWith(econ)) => adoptContractCheckpoint(checkpoint, { call, manifest, creationOf: dataOf, mismatch });
+  for (const n of [1, 2, 3, 4]) {
+    const name = CONTRACT_NAMES[n - 1];
+    const mined = await adopt(stoppedAt(n), chain({ mined: n }));
+    ok(mined.problems.length === 0 && mined.outstanding === null && mined.adopted.length === n && mined.adopted[n - 1].wasConfirmed === false && mined.adopted[n - 1].address === four[n - 1].address, `stopped after signing ${name}, and the chain has it: all ${n} adopted, nothing outstanding`);
+    const unsent = await adopt(stoppedAt(n), chain({ mined: n - 1 }));
+    ok(unsent.problems.length === 0 && unsent.adopted.length === n - 1 && unsent.outstanding?.action === "submit" && unsent.outstanding.raw === four[n - 1].raw, `stopped after signing ${name}, and the chain never got it: the saved bytes are to be submitted again`);
+    const pool = await adopt(stoppedAt(n), chain({ mined: n - 1, known: [four[n - 1].hash], pending: FIRST_NONCE + n }));
+    ok(pool.problems.length === 0 && pool.outstanding?.action === "wait", `stopped after signing ${name}, and it is pending: it is waited for`);
+  }
+  const refusal = async (checkpoint, call, pattern, mismatch) => { const read = await adopt(checkpoint, call, mismatch); return read.outstanding === null && read.problems.some((problem) => pattern.test(problem)); };
+  ok(await refusal(stoppedAt(2), chain({ mined: 1, latest: FIRST_NONCE + 2 }), /^WithdrawGroth16Verifier: .*has since used that nonce for another transaction/), "a saved creation whose nonce something else used is refused");
+  ok(await refusal(stoppedAt(1), chain({ mined: 1, status: "0x0" }), /^RateCommitmentHasher: .*was mined and failed/), "one that was mined and failed is refused");
+  ok(await refusal(checkpointOf(...four), chain({ mined: 3 }), /^StakedReputationSet: .*has no receipt on this chain, though the checkpoint records it as confirmed/), "one recorded as confirmed that the chain does not have is refused");
+  ok(await refusal(stoppedAt(1), chain({ mined: 1, code: "0x" + "5c".repeat(8) }), /^RateCommitmentHasher: the code at 0x/), "one with other code at its address is refused");
+  const asked = [];
+  ok(await refusal(stoppedAt(4), chain({ mined: 4 }, asked), /^StakedReputationSet: .*other constructor arguments/, mismatchWith(dearer)) && asked.filter((method) => method === "eth_getTransactionReceipt").length === 3, "a set mined under another bond is not adopted, though its runtime hash is the pinned one");
+
+  // The nonce of the next creation, against a node that is behind.
+  ok(nextNonce(6, [], SIGNER.address) === 6 && nextNonce(6, four.slice(0, 1), SIGNER.address) === 6 && nextNonce(9, four.slice(0, 2), SIGNER.address) === 9, "the next nonce is the node's when the node is up to date");
+  ok(nextNonce(5, four.slice(0, 1), SIGNER.address) === 6 && nextNonce(6, four.slice(0, 3), SIGNER.address.toLowerCase()) === 8, "a node that has not seen a saved creation yet does not make its nonce used twice");
+  ok(nextNonce(0, four, OTHER.address) === 0, "another account's entries do not move the nonce (a fork signs with Anvil's key)");
+
+  // What the stage still has to pay for.
+  ok(contractDeployGas([1n, 1n, 1n, 1n]) === DEPLOY_GAS && contractDeployGas([4_000_000n, 1n, 1n, 1n]) === 5_200_003n, "a fresh run is held to the measured budget, or to the node's estimate when that is higher");
+  ok(contractDeployGas([1_000_000n]) === 1_300_000n && contractDeployGas([1_000_000n], { resubmitted: 700_000n }) === 2_000_000n && contractDeployGas([], { resubmitted: 700_000n }) === 700_000n, "a resumed run is held to what is left: its new creations and the saved one it submits again");
+
+  // The build is held to the manifest and to the chain's library pair before it is signed.
+  const link = "ab".repeat(20);
+  const linkedRuntime = "60" + link + "00";
+  const linkedSpec = { runtimeBytes: 22, normalizedSha256: createHash("sha256").update(Buffer.from("60" + "00".repeat(21), "hex")).digest("hex"), zeroRanges: [{ start: 1, length: 20 }], links: { PoseidonT3: [{ start: 1, length: 20 }] } };
+  const artifact = (runtime = linkedRuntime, creation = "0x6001" + runtime) => ({ deployedBytecode: { object: "0x" + runtime }, bytecode: { object: creation } });
+  const linkedPair = { PoseidonT3: "0x" + link.toUpperCase() };
+  ok(contractArtifactProblem(artifact(), linkedSpec, linkedPair) === null, "an artifact that is the pinned code, linked with the chain's pair, is accepted");
+  ok(/does not link PoseidonT3 at/.test(contractArtifactProblem(artifact(), linkedSpec, { PoseidonT3: "0x" + "cd".repeat(20) })) && /digest/.test(contractArtifactProblem(artifact("61" + link + "00"), linkedSpec, linkedPair)) && /does not carry its runtime/.test(contractArtifactProblem(artifact(linkedRuntime, "0x6001"), linkedSpec, linkedPair)) && /no fully linked creation bytecode/.test(contractArtifactProblem(artifact(linkedRuntime, "0x60__$ab$__"), linkedSpec, linkedPair)) && contractArtifactProblem(undefined, linkedSpec, linkedPair) !== null, "another library address, other code, creation code without that runtime and an unlinked artifact are refused");
+
+  // Finished but for the checkpoint's removal.
+  const audit = { chainId: MAINNET_ID, transactions: four.map(({ name, address, hash }) => ({ contract: name, address, hash })) };
+  const recordOf = (set) => ({ admission: { roots: { staked: { chainId: MAINNET_ID, contract: set.address.toLowerCase(), deployTx: set.hash } } } });
+  ok(deployIsRecorded(checkpointOf(...four), { record: recordOf(four[3]), audit }), "a record and an audit file that name the checkpoint's four creations: the deploy is recorded");
+  ok(!deployIsRecorded(checkpointOf(...four), { record: null, audit }) && !deployIsRecorded(checkpointOf(...four), { record: recordOf(four[3]), audit: null }) && !deployIsRecorded(checkpointOf(...four), { record: liveSepolia, audit }) && !deployIsRecorded(checkpointOf(...four), { record: recordOf(four[2]), audit }) && !deployIsRecorded(checkpointOf(...four), { record: recordOf(four[3]), audit: { ...audit, transactions: audit.transactions.slice(0, 3) } }) && !deployIsRecorded(checkpointOf(...four.slice(0, 3)), { record: recordOf(four[3]), audit }), "one file missing, an earlier deploy's record, another set or an unfinished checkpoint: it is not");
 }
 
 // ---- the writer every library-stage file goes through ----
@@ -536,8 +731,29 @@ console.log("the atomic writer:");
   }
   ok(!existsSync(dir), "the temp directory is gone");
 
-  // A checkpoint found on disk must be owner-only.
-  ok(checkpointModeProblem(0o100600, "linux") === null && checkpointModeProblem(0o100400, "darwin") === null, "a checkpoint with mode 0600 (or 0400) is accepted");
+  // A checkpoint found on disk must be this script's own: a regular file, mode 0600 exactly.
+  ok(checkpointModeProblem(0o100600, "linux") === null && checkpointModeProblem(0o100600, "darwin") === null, "a checkpoint with mode 0600 is accepted");
+  for (const mode of [0o100700, 0o100400, 0o100200, 0o100000]) {
+    const problem = checkpointModeProblem(mode, "linux") || "";
+    ok(problem.startsWith(`has mode ${(mode & 0o777).toString(8).padStart(4, "0")}.`) && /chmod 600/.test(problem), `a checkpoint with owner-only mode 0${(mode & 0o777).toString(8)} is refused: this script writes 0600`);
+  }
+  for (const mode of [0o104600, 0o102600, 0o101600]) {
+    const problem = checkpointModeProblem(mode, "linux") || "";
+    ok(problem.startsWith(`has mode ${(mode & 0o7777).toString(8)}.`) && /chmod 600/.test(problem), `a checkpoint with a special bit set (mode ${(mode & 0o7777).toString(8)}) is refused, and the message names that bit`);
+  }
+  const found = mkdtempSync(join(tmpdir(), "shadenet-checkpoint-file-"));
+  try {
+    const [file, link, dangling] = ["file.json", "link.json", "dangling.json"].map((name) => join(found, name));
+    writeFileSync(file, "{}", { mode: 0o600 });
+    symlinkSync(file, link);
+    symlinkSync(join(found, "nowhere"), dangling);
+    ok(checkpointFileProblem(lstatSync(file)) === null, "a regular file with that mode is read");
+    ok([link, dangling].every((path) => /is a symbolic link/.test(checkpointFileProblem(lstatSync(path)) || "")) && /is a symbolic link/.test(checkpointFileProblem(lstatSync(link), "win32") || ""), "a symbolic link is refused, whether it leads to a good 0600 file or nowhere, on every platform");
+    ok(checkpointFileProblem(lstatSync(found)) === "is not a regular file", "so is a directory at that name");
+    if (process.platform !== "win32") for (const mode of [0o700, 0o644]) { chmodSync(file, mode); ok(/chmod 600/.test(checkpointFileProblem(lstatSync(file)) || ""), `and a file on disk with mode 0${mode.toString(8)}`); }
+  } finally {
+    rmSync(found, { recursive: true, force: true });
+  }
   for (const mode of [0o100644, 0o100640, 0o100604, 0o100660, 0o100620, 0o100602, 0o100666, 0o100610]) {
     const problem = checkpointModeProblem(mode, "linux") || "";
     ok(/accessible to group or others/.test(problem) && problem.includes(`mode 0${(mode & 0o777).toString(8)}`) && /chmod 600/.test(problem), `a checkpoint with mode 0${(mode & 0o777).toString(8)} is refused on resume`);
@@ -630,8 +846,10 @@ ok((await readBack([A, B], () => missing)).length === 2, "every disagreeing endp
 // the record is written. Removing either call fails here as well as on the Anvil run.
 const mainSource = SOURCE.slice(SOURCE.indexOf("async function main()"));
 const position = (needle) => mainSource.indexOf(needle);
-ok(position("await recordEndpointProblems(recordRpcUrls, chainId)") > 0 && position("await recordEndpointProblems(recordRpcUrls, chainId)") < position('spawnSync("forge", ["script"') && position("fail(`the record this deploy would write names an RPC endpoint") < position('spawnSync("forge", ["script"'), "main asks the record's endpoints, and stops on a problem, before the forge script runs");
-ok(position("await recordEndpointReadBack(record, recordRpcUrls") > position('spawnSync("forge", ["script"') && position("await recordEndpointReadBack(record, recordRpcUrls") < position('writeFileSync(join(netDir, "deployment.json")') && position("fail(`read-back through the record's own endpoints failed") < position('writeFileSync(join(netDir, "deployment.json")') && position('writeFileSync(join(netDir, "deployment.json")') > 0, "main reads the deployed set back through the record's endpoints, and stops on a disagreement, before it writes the record");
+ok(position("await recordEndpointProblems(recordRpcUrls, chainId)") > 0 && position("await recordEndpointProblems(recordRpcUrls, chainId)") < position("await deployContracts(") && position("fail(`the record this deploy would write names an RPC endpoint") < position("await deployContracts("), "main asks the record's endpoints, and stops on a problem, before the contract stage starts");
+const recordWrite = position('writeFileAtomic(join(netDir, "deployment.json")');
+ok(position("await recordEndpointReadBack(record, recordRpcUrls") > position("await deployContracts(") && position("await recordEndpointReadBack(record, recordRpcUrls") < recordWrite && position("fail(`read-back through the record's own endpoints failed") < recordWrite && recordWrite > 0, "main reads the deployed set back through the record's endpoints, and stops on a disagreement, before it writes the record");
+ok(position('writeFileAtomic(join(netDir, "contracts-deploy.json")') > 0 && position('writeFileAtomic(join(netDir, "contracts-deploy.json")') < recordWrite && mainSource.lastIndexOf("rmSync(checkpointFile, { force: true });") > recordWrite && !/writeFileSync\(/.test(SOURCE), "the contract stage finishes in the order audit file, record, checkpoint removal, and the script writes every file through the atomic writer");
 
 // The deploy of 2026-09-30: 0.007 ETH against a 2 gwei price stopped after three creations.
 const GWEI = 10n ** 9n;
@@ -785,6 +1003,10 @@ console.log("a fork kept up for a command (--fork-out):");
     ok(!FORK_ENV_KEPT.some((name) => /SHADE|ETH|FOUNDRY|RPC|URL|ENDPOINT|KEY|SECRET|TOKEN|PASSWORD|NETWORK|RECORD|CONTRACT|PROXY/.test(name)) && FORK_ENV_KEPT.length === 27 && new Set(FORK_ENV_KEPT).size === 27, "the short list holds 27 names and none that can carry an endpoint, a key or a network");
     const passed = forkCommandEnv(caller, { ...fork, passed: ["SHADE_TREE_RUST_BIN", "SOMETHING_ELSE", "NOT_SET", "SHADE_TREE_RPC_URL", "SHADE_TREE_DEPLOYER_KEY"] });
     ok(passed.SHADE_TREE_RUST_BIN === "/opt/shadenet" && passed.SOMETHING_ELSE === "x" && !("NOT_SET" in passed) && passed.SHADE_TREE_RPC_URL === fork.url && !("SHADE_TREE_DEPLOYER_KEY" in passed), "a name passed with --fork-env is handed on when it is set; an endpoint or key name is not, even if it got this far");
+    // A name on the short list, or one passed with --fork-env, can still hold the key's value.
+    const aliased = { ...caller, TERM: caller.SHADE_TREE_DEPLOYER_KEY, LC_ALL: caller.SHADE_TREE_SMOKE_KEY, SOMETHING_ELSE: caller.SHADE_TREE_DEPLOYER_KEY.slice(2).toUpperCase() };
+    const stripped = forkCommandEnv(childEnv(aliased), { ...fork, passed: ["SOMETHING_ELSE", "SHADE_TREE_RUST_BIN"] });
+    ok(!["TERM", "LC_ALL", "SOMETHING_ELSE"].some((name) => name in stripped) && !/(aa|bb){32}/i.test(JSON.stringify(stripped)) && stripped.PATH === caller.PATH && stripped.SHADE_TREE_RUST_BIN === "/opt/shadenet", "a kept or passed variable that holds the deployer or smoke key does not reach the command, and the others still do");
     for (const name of ["SHADE_TREE_RPC_URL", "SHADENET_RPC_URL", "MAINNET_FORK_RPC_URL", "ETH_RPC_URL", "FOUNDRY_PROFILE", "SHADE_TREE_DEPLOYER_KEY", "SHADE_TREE_SMOKE_KEY", "SHADENET_REGISTER_KEY", "ETHERSCAN_API_KEY", "SOPS_AGE_KEY_FILE", "SHADE_TREE_NETWORK", "SHADENET_NETWORK", "SHADENET_RECORD", "SHADE_TREE_GROUP_CONTRACT", "SHADE_TREE_CHAIN_ID", "HTTPS_PROXY", "shade_tree_rpc_url", "SHADENET_FORK_DIR", "MNEMONIC", "A B", ""]) {
       ok(forkEnvProblem(name) !== null && /apply|not handed|not a variable name/.test(message(() => forkArgs("--fork-out", "/tmp/fork-out", "--fork-env", name, "--", "true")) || "x"), `--fork-env ${JSON.stringify(name)} is refused`);
     }
@@ -814,13 +1036,13 @@ console.log("a fork kept up for a command (--fork-out):");
   const mainText = SOURCE.slice(SOURCE.indexOf("async function main()"));
   const at = (needle) => mainText.indexOf(needle);
   ok(at("if ((opts.broadcast || opts.fromBroadcast) && isRealValueChain(chainId)) {") > 0 && !/forkOut[^\n]*launch|launch[^\n]*forkOut|forkOut[^\n]*productionGate/.test(SOURCE) && at("const gate = productionGate(opts, econ, lock, chainId);") < at("forkOutProblem(opts.forkOut, opts)"), "the launch approval and the production gate read nothing of the fork-out flags: they are asked as before, first");
-  const forkBranch = mainText.slice(at("    if (fork) {\n      console.log(\"  fork rehearsal: running the staking smoke"), at("    mkdirSync(netDir, { recursive: true });"));
+  const forkBranch = mainText.slice(at("    if (fork) {\n      console.log(\"  fork rehearsal: running the staking smoke"), at("    // The audit file, then the record, then the checkpoint's removal"));
   const writes = forkBranch.match(/\n      writeFileAtomic\((recordPath|auditPath|librariesPath), JSON\.stringify\(/g) || [];
   ok(forkBranch.includes('const auditPath = join(opts.forkOut, "contracts-deploy.json");') && forkBranch.includes('const librariesPath = join(opts.forkOut, "libraries.json");') && forkBranch.includes("if (!opts.forkOut) return;") && writes.length === 3 && (forkBranch.match(/writeFileSync\(|renameSync\(|writeFileAtomic\(/g) || []).length === 3 && forkBranch.includes('const recordPath = join(opts.forkOut, "deployment.json");') && !/netDir|manifestPath/.test(forkBranch.replace("nothing written under network/", "")), "a fork run writes three files, all into --fork-out, and the fork branch names neither the network directory nor the manifest");
   ok(/process\.exitCode = command\.status \?\? 1;\n      return;\n    \}\s*$/.test(forkBranch), "the fork branch always returns before the code that writes a network's record, and the command's exit code is the run's");
-  ok(at("if (!isLoopbackUrl(url)) fail(") > at("const fork = opts.fork ? await startFork(rpcUrls[0]) : null;") && at("if (!isLoopbackUrl(url)) fail(") < at('spawnSync("forge", ["script"') && /spawn\("anvil", \["--fork-url", forkUrl, [^\n]*"--host", "127\.0\.0\.1", "--port", String\(port\)/.test(SOURCE) && /const url = `http:\/\/127\.0\.0\.1:\$\{port\}`;\n  const anvil = spawn\("anvil"/.test(SOURCE), "the fork is an Anvil this script starts on 127.0.0.1, and a --fork-out run checks that before forge is given its URL");
+  ok(at("if (!isLoopbackUrl(url)) fail(") > at("const fork = opts.fork ? await startFork(rpcUrls[0]) : null;") && at("if (!isLoopbackUrl(url)) fail(") < at("await deployContracts(") && /spawn\("anvil", \["--fork-url", forkUrl, [^\n]*"--host", "127\.0\.0\.1", "--port", String\(port\)/.test(SOURCE) && /const url = `http:\/\/127\.0\.0\.1:\$\{port\}`;\n  const anvil = spawn\("anvil"/.test(SOURCE), "the fork is an Anvil this script starts on 127.0.0.1, and a --fork-out run checks that before anything is sent to its URL");
   const spawned = forkBranch.slice(forkBranch.indexOf("const child = spawn(opts.forkCommand[0]"));
-  ok(/env: forkCommandEnv\(process\.env, \{ passed: opts\.forkEnv, dir: opts\.forkOut, recordPath, url, chainId \}\),/.test(spawned) && !/\.\.\.process\.env/.test(forkBranch.slice(forkBranch.indexOf("if (!opts.forkOut) return;"))) && at("const child = spawn(opts.forkCommand[0]") > at('if (smoke.status !== 0) fail("staking smoke failed on the fork");'), "the command runs after the smoke with a built environment: this process's own is not spread into it");
+  ok(/env: forkCommandEnv\(childEnv\(\), \{ passed: opts\.forkEnv, dir: opts\.forkOut, recordPath, url, chainId \}\),/.test(spawned) && !/\.\.\.process\.env/.test(forkBranch.slice(forkBranch.indexOf("if (!opts.forkOut) return;"))) && at("const child = spawn(opts.forkCommand[0]") > at('if (smoke.status !== 0) fail("staking smoke failed on the fork");'), "the command runs after the smoke with a built environment: this process's own is not spread into it");
   const lastLook = forkBranch.indexOf("const moved = forkOutProblem(opts.forkOut, opts);");
   ok(forkBranch.indexOf("const before = forkOutProblem(opts.forkOut, opts);") > 0 && forkBranch.indexOf("const before = forkOutProblem(opts.forkOut, opts);") < forkBranch.indexOf("mkdirSync(opts.forkOut, { recursive: true });") && forkBranch.indexOf("mkdirSync(opts.forkOut, { recursive: true });") < lastLook && lastLook < forkBranch.indexOf("writeFileAtomic(recordPath") && !/writeFileSync\(/.test(forkBranch) && forkBranch.includes("if (moved) fail(moved);") && forkBranch.includes("if (before) fail(before);"), "the directory is asked about again before it is made and once more right before the writes, and none of the three is written in place");
   ok(/process\.on\("SIGINT", onSignal\);\n  process\.on\("SIGTERM", onSignal\);/.test(SOURCE) && /const onSignal = \(signal\) => \{ fork\.child\?\.kill\(signal\); fork\.stop\(\); process\.exit\(/.test(SOURCE) && /fork\.child = child;/.test(forkBranch) && !/spawnSync\(opts\.forkCommand/.test(SOURCE), "while a fork is up SIGINT and SIGTERM stop it and the command, and the command is not run with spawnSync (which would hold the signal back)");

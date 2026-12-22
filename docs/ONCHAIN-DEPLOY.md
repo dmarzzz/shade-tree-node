@@ -44,16 +44,16 @@ at some other contract would leave the Elder unable to admit anyone. With `admis
 the Elder never reads the registry and only the code check applies. This checks the interface,
 not the identity: no committed file pins a GatewayRegistry runtime (its bond and unbonding are
 immutables, so two registries differ in code). It checks that the pinned
-Poseidon libraries match the manifest's hashes on that chain, runs `DeployRegistry.s.sol` with
-the key in the environment (never argv) and the chain id it expects
-(`SHADE_TREE_EXPECTED_CHAIN_ID`), reads every constructor value, getter and runtime bytecode back
+Poseidon libraries match the manifest's hashes on that chain, builds the four contracts linked
+with that pair, holds the build to the manifest, signs and submits each creation itself (below),
+reads every constructor value, getter and runtime bytecode back
 through the preflight on-chain gate, and writes `network/<network>/deployment.json` plus an audit
 trail in `contracts-deploy.json` (chain id, commit, economics and artifact-lock hashes, every
 CREATE transaction). The read-back runs through the deploy RPC and then through each of the
 record's endpoints (the first with the deploy history, a fallback for current state, as
 `deploy/v4/preflight.mjs` reads a record). An endpoint that does not show the deploy is asked
-again for up to 15 seconds; if it still disagrees no record is written and the run says how to
-record the deploy with `--from-broadcast` once the endpoint list is right.
+again for up to 15 seconds; if it still disagrees no record is written. Run the same command
+again once the endpoint list is right: it adopts the four creations and sends nothing.
 
 **The production gate.** Every `--broadcast` and `--from-broadcast` needs final economics (H2)
 and ceremony keys (H3). The gate reads a field, never the network's name: the only exemption is
@@ -149,8 +149,9 @@ after ten minutes and the next run goes on waiting.
 
 The checkpoint holds the signed transactions. Once broadcast they are public, but before
 submission a signed creation is a spend authorization that anyone holding the file could submit.
-So the file is written owner-only (mode 0600), and a checkpoint that group or others can read or
-write is refused until it is `chmod 600` again. Do not edit it by hand: every entry is held to
+So the file is written owner-only (mode 0600), and a checkpoint with any other mode is refused
+until it is `chmod 600` again. A symbolic link, or anything else at that name that is not a
+regular file, is refused too. Do not edit it by hand: every entry is held to
 its own signed bytes (hash, signer, nonce, chain id) and to the chain, and an edit is a refusal.
 The one exception is the one a refusal itself names, removing a signed entry whose nonce another
 transaction has used. Do not delete the file to get past a refusal either: without it the next
@@ -166,17 +167,53 @@ run checks that the checkpoint agrees with the pair on chain and removes it. Wit
 pinned and no checkpoint there is nothing to deploy, and the command says so. A `--fork` run
 reads a checkpoint the same way and writes nothing.
 
-The four contracts do not have this protection. They are sent by `forge script --broadcast
---slow`, which writes its broadcast file before the first submission with each transaction's
-nonce and predicted address but no hash: forge signs at submission and records the hash only
-when the node answers. If the node takes a creation and the answer is lost, forge stops, the
-file names no hash for it, `--from-broadcast` refuses that file ("has no successful receipt in
-the broadcast file"), and running `--broadcast` again starts a new forge run that creates all
-four again at the next nonces, so the creation whose answer was lost is paid for twice and left
-unused (seen with forge 1.3.2 on a local chain, with the answer to the first of the four
-dropped). Before running `--broadcast` again after a failed contract stage, compare the
-deployer's nonce with the nonces in `broadcast/DeployRegistry.s.sol/<chain id>/run-latest.json`
-to see which creations the chain already holds.
+**The four contracts, by the same rules.** `--broadcast` signs `RateCommitmentHasher`,
+`WithdrawGroth16Verifier`, `WithdrawVerifier` and `StakedReputationSet` in that order and writes
+each one to `network/<network>/contracts-checkpoint.json` before it submits it: hash, nonce, the
+address that nonce creates, and the signed bytes. If the run stops anywhere, run the same command
+again. The table above, the file mode, the save before every submission and the rules about
+editing or deleting the file apply unchanged. The contract stage adds these:
+
+- **Same bytes.** Every entry must be byte for byte the creation this run would sign: this
+  build's code, this library pair, these constructor arguments. A refusal about constructor
+  arguments means `economics.json` changed since the first run: restore it. A refusal about
+  creation code means the checkout or the Foundry version changed: the message names the commit
+  the first creation was signed from.
+- **Same economics.** The checkpoint carries a digest of the whole `economics.json` from the first
+  creation on (key order and formatting do not matter). The first three creations hold none of its
+  values, so without the digest a change made after them would go into the fourth unnoticed. A run
+  under any other economics is refused before anything is signed.
+- **Same key.** A deploy is finished with the key that started it. Another key is refused.
+- **Gas.** A fresh run needs the full budget. A resumed run needs only what is left, at four
+  times the current gas price.
+- **Finishing.** The order is `contracts-deploy.json`, then `deployment.json`, then the
+  checkpoint's removal. A run that stops before the record adopts the four creations next time
+  and writes both files again. A run that stops after it finds the deploy recorded next time,
+  checks the checkpoint against the chain, removes it and sends nothing. That run does not do
+  source verification.
+- **Once.** When `deployment.json` names a deployed set and there is no checkpoint, `--broadcast`
+  is refused. The same command run again after a finished deploy, for example one killed during
+  `--verify`, sends nothing. To replace the set on purpose, pass `--redeploy <address>` with the
+  address the record names now. The new record names the new set, so that command is refused in
+  turn when it is run again. A redeploy that stopped part way is finished by its own command.
+- **`--fork`** with a checkpoint on disk rehearses finishing that deploy and leaves the file as it
+  is.
+
+**One run at a time.** Every `--broadcast` and `--from-broadcast`, the library stage included,
+takes an exclusive `flock` on `network/<network>/` before it reads any state there, and holds it
+until the process ends. A second run is refused and sends nothing. The kernel drops the lock when
+the process ends in any way, a `kill -9` included, so there is no lock file to clean up. It needs
+`flock` on `PATH` (util-linux; on macOS `brew install flock`), and without it the run is refused.
+The lock covers one checkout on one machine: do not deploy one network from two.
+
+**The key stays in this process.** `forge`, `git`, `anvil`, `sops` and the smoke are started with an
+environment that has no `SHADE_TREE_DEPLOYER_KEY` or `SHADE_TREE_SMOKE_KEY`, nor any other
+variable holding the same key.
+
+`--from-broadcast <run.json>` records a deploy that `forge script DeployRegistry.s.sol` sent, by
+hand or by an earlier version of this script. It is refused while a `contracts-checkpoint.json` is
+on disk. `forge script` itself has none of this protection: it records a hash only when the node
+answers, so after a lost answer a second run creates all four contracts again.
 
 The library broadcast starts only when the deployer can pay for all six creations (the two
 libraries, then the four contracts) at four times the current gas price. Measured on a chain id 1
@@ -225,8 +262,10 @@ steps for a fork of mainnet and then runs the member lifecycle on it (below).
 Anvil started with `--chain-id 1` (no fork), with a network called `mainnet` in a temp directory:
 the launch approval for each stage, library runs stopped before a submission, after a lost
 answer, between the two creations and between the audit file and the pin, each finished from the
-checkpoint, and a real GatewayRegistry in the record. It needs `anvil` and `forge` and
-sends nothing to a live chain.
+checkpoint, contract runs with the answer to each of the four creations dropped in turn, with a
+submission that never arrives and with a kill at each step of finishing, each finished by the same
+command with four creations paid for in all, and a real GatewayRegistry in the record. It needs
+`anvil` and `forge` and sends nothing to a live chain.
 
 ### The lifecycle on a mainnet fork
 

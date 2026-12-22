@@ -180,7 +180,7 @@ try {
   const callerValues = [...Object.values(CALLER), source.url];
   ok(Object.keys(got).length > 0 && !Object.values(got).some((value) => callerValues.includes(value)) && !Object.keys(got).some((name) => /DEPLOYER_KEY|SMOKE_KEY|REGISTER_KEY|^ETH_RPC_URL$|^SHADE_TREE_NETWORK$|GROUP_CONTRACT|^FOUNDRY_/.test(name)), "nor any endpoint, key, network or contract the caller had exported");
   ok(Object.entries(got).filter(([name]) => /RPC|URL/.test(name)).every(([, value]) => value === probe.rpcUrl) && got.SHADE_TREE_RPC_URL === probe.rpcUrl && got.SHADENET_RPC_URL === probe.rpcUrl, "every RPC variable the command has is the fork's loopback URL");
-  ok(existsSync(join(work, "out")) && existsSync(join(work, "broadcast")), "the build and forge's broadcast files went to this suite's own directories");
+  ok(existsSync(join(work, "out")) && !existsSync(join(work, "broadcast")), "the build went to this suite's own directory, and forge sent nothing: it left no broadcast file");
 
   const asked = [...source.methods.keys()].sort();
   ok(asked.length > 0 && asked.every((method) => classifyMethod(method) === "read"), `the source was only read from (${asked.join(", ")})`);
