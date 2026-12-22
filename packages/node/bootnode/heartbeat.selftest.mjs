@@ -32,13 +32,14 @@
 //
 // Exit 0 = all invariants held.
 
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import {
-  loadIdentity, resolveOperator, announceOnce, makeBeat, makeFanoutBeat, runHeartbeat, heartbeatConfig, egressCheckEnabled,
+  loadIdentity, resolveOperator, announceOnce, makeBeat, makeElderTally, makeFanoutBeat, runHeartbeat, heartbeatConfig, egressCheckEnabled,
 } from "./heartbeat.mjs";
 import { buildAnnounce, verifyAnnounce, verifyOperatorSig, canonicalAnnounceBytes, operatorAuthMessage } from "./announce.mjs";
 import { postOverTor, parseHttp } from "./fetch.mjs";
@@ -319,6 +320,30 @@ async function main() {
     const thrower = makeFanoutBeat({ bootnodes: ["aaaaaaaaaaaaaaaaaaaaaaaa.onion"], announce: fanAnnounce, egress: async () => { throw new Error("probe crashed"); }, enabled: true, log: (s) => flogs.push(s) });
     r = await thrower();
     ok(r.failed === true && /probe crashed/.test(r.err), "an egress probe that throws is a transport failure, never a crash");
+    // #428: each answer counts when it arrives, not when the slowest Elder is done.
+    const pair = ["aaaaaaaaaaaaaaaaaaaaaaaa.onion", "bbbbbbbbbbbbbbbbbbbbbbbb.onion"];
+    const tally = makeElderTally(2);
+    const is = (accepted, pending) => { const c = tally.counts(); return c.accepted === accepted && c.pending === pending && c.total === 2; };
+    const settle = () => new Promise((res) => setImmediate(res));
+    let healthy = true;
+    const answer = {};
+    const slow = makeFanoutBeat({ bootnodes: pair, announce: (elder) => new Promise((res) => { answer[elder[0]] = (yes) => res(yes ? { ok: true, ttl: 900 } : { ok: false, err: "not-staked" }); }), egress: async () => ({ healthy, target: "example.com:443", reason: "timeout" }), enabled: true, log: () => {}, tally });
+    let cycle = slow(); await settle();
+    ok(is(0, 2), "first cycle, nobody answered: 0 accepted, 2 pending");
+    answer.a(true); await settle();
+    ok(is(1, 1), "first cycle, one answered: 1 accepted, 1 pending");
+    answer.b(false); await cycle;
+    ok(is(1, 0), "first cycle done, one refused: 1 accepted, 0 pending");
+    cycle = slow(); await settle();
+    ok(is(1, 0), "a later cycle in flight keeps the previous answers");
+    answer.a(true); answer.b(true); await cycle;
+    ok(is(2, 0), "both accepted: 2 accepted, 0 pending");
+    healthy = false; await slow();
+    ok(is(0, 0), "egress DOWN: nothing accepted and nothing pending");
+    healthy = true; cycle = slow(); await settle();
+    ok(is(0, 2), "announces resume after the outage: both Elders pending again");
+    answer.a(false); answer.b(false); await cycle;
+    ok(is(0, 0), "both refused: 0 accepted, 0 pending");
   }
 
   console.log("\n5. runHeartbeat with a fake scheduler: interval, outage recovery, wiring:");
@@ -355,6 +380,73 @@ async function main() {
     const fh = await runHeartbeat({ env: fenv, log: (s) => fl.push(s), schedule: fakeSchedule, announce: async (a) => { fcalls.push(a.bootnode); return { ok: true, staked: true, ttl: 900 }; }, egress: up, identity: gw });
     ok(fh.bootnodes.length === 2 && fcalls.length === 2 && fcalls[0] === V.onion && fcalls[1] === fenv.SHADE_TREE_BOOTNODE_ONIONS.split(",")[1], "two Elders: the first tick announces to both, primary first");
     ok(fh.first.ok === true && fh.first.accepted === 2 && fl.some((l) => l.startsWith("heartbeat: announcing to 2 Elder Trees (")), "fan-out banner names the count; first beat accepted by both");
+  }
+  // #428: beats never overlap, so a late answer cannot overwrite a newer cycle or an outage reset.
+  {
+    const settle = () => new Promise((res) => setImmediate(res));
+    const dir = mkdtempSync(join(tmpdir(), "heartbeat-drain-"));
+    const drainFile = join(dir, "draining");
+    const held = [];
+    let hold = false, healthy = true, probes = 0;
+    const oh = await runHeartbeat({
+      env: { ...env, SHADE_TREE_BOOTNODE_ONIONS: `${V.onion},${newOnion().onion}`, SHADE_TREE_DRAIN_FILE: drainFile },
+      log: () => {}, schedule: fakeSchedule, identity: gw,
+      announce: (a) => hold ? new Promise((res) => held.push({ caps: a.caps, yes: () => res({ ok: true, ttl: 900 }) })) : Promise.resolve({ ok: true, ttl: 900 }),
+      egress: async () => { probes++; return { healthy, target: "example.com:443", reason: "timeout" }; },
+    });
+    const is = (accepted, pending) => { const c = oh.tally.counts(); return c.accepted === accepted && c.pending === pending; };
+    ok(is(2, 0) && probes === 1, "first beat: both Elders accepted");
+    hold = true;
+    const slow = scheduled.fn(); await settle();
+    ok(held.length === 2 && probes === 2, "second beat in flight");
+    writeFileSync(drainFile, ""); oh.drain.check();
+    const queued = scheduled.fn(), again = scheduled.fn(); await settle();
+    ok(held.length === 2 && probes === 2, "a drain flip and two interval ticks start nothing while a beat is in flight");
+    healthy = false;
+    held[0].yes(); await settle();
+    ok(probes === 2, "still waiting for the slow Elder");
+    held[1].yes(); await slow; await Promise.all([queued, again]); await settle();
+    ok(probes === 3 && held.length === 2, "the three requests became ONE more beat");
+    ok(is(0, 0), "it met the egress outage, and no earlier answer undoes the reset");
+    healthy = true;
+    const back = scheduled.fn(); await settle();
+    ok(is(0, 2) && held.length === 4 && held[2].caps.draining === true, "recovery: both Elders pending again, drain flag announced");
+    held[2].yes(); held[3].yes(); await back;
+    ok(is(2, 0), "recovery answered: 2 accepted, 0 pending");
+    oh.drain.stop();
+    // A flag already set at startup rides in the first beat.
+    const caps = [];
+    const dh = await runHeartbeat({ env: { ...env, SHADE_TREE_DRAIN_FILE: drainFile }, log: () => {}, schedule: fakeSchedule, announce: async (a) => { caps.push(a.caps); return { ok: true, ttl: 900 }; }, egress: up, identity: gw });
+    await settle();
+    ok(caps.length === 1 && caps[0].draining === true, "starting while draining: one first beat, announcing draining");
+    dh.drain.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+  // #428, one Elder: an egress check that throws is an outage, not a refusal.
+  {
+    const settle = () => new Promise((res) => setImmediate(res));
+    let probe = up, answer = null;
+    const sh = await runHeartbeat({ env, log: () => {}, schedule: fakeSchedule, announce: () => answer ? new Promise((res) => { answer = res; }) : Promise.resolve({ ok: true, ttl: 900 }), egress: () => probe(), identity: gw });
+    const is = (accepted, pending) => { const c = sh.tally.counts(); return c.accepted === accepted && c.pending === pending && c.total === 1; };
+    ok(is(1, 0), "one Elder: accepted");
+    probe = async () => { throw new Error("probe crashed"); };
+    const thrown = await sh.beat();
+    ok(thrown.failed === true && is(0, 0), "egress check throws: nothing accepted, nothing pending");
+    probe = up; answer = () => {};
+    const back = sh.beat(); await settle();
+    ok(is(0, 1), "egress back, announce in flight: the Elder is pending again");
+    answer({ ok: true, ttl: 900 }); await back;
+    ok(is(1, 0), "answered: accepted again");
+    // The count moves before the outcome is logged.
+    const t = makeElderTally(1);
+    let atLog = null;
+    await makeBeat({ announce: async () => ({ ok: true, ttl: 900 }), egress: up, enabled: true, log: (s) => { if (s.startsWith("announced")) atLog = t.counts(); }, tally: t })();
+    ok(atLog?.accepted === 1 && atLog?.pending === 0, "a log hook on the acceptance already sees it counted");
+    // Only our own gate skips: an Elder replying `skipped` must not reset the other Elders.
+    const t2 = makeElderTally(2);
+    t2.answered(1, true);
+    await makeBeat({ announce: async () => ({ skipped: true }), egress: up, enabled: true, log: () => {}, tally: t2 })();
+    ok(t2.counts().accepted === 1 && t2.counts().pending === 0, "an Elder replying {skipped:true} counts as that Elder not accepting");
   }
   ok(calls[3].op === calls[0].op && calls[3].id === calls[0].id, "operator auth + identity resolved ONCE and reused across ticks (durable)");
   // Onion-only + egress-check OFF + no caps env: banner variants.

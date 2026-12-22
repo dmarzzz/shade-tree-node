@@ -51,8 +51,23 @@ export function heartbeatListing(metricsText) {
   const accepted = read("shade_tree_heartbeat_elders_accepted");
   const total = read("shade_tree_heartbeat_elders_total");
   if (accepted === null || total === null) return null;
+  // The Rust node writes the two gauges one after the other, so a scrape in between may count one
+  // Elder in both.
+  const rawPending = read("shade_tree_heartbeat_elders_pending");
+  const pending = rawPending === null ? null : Math.max(0, Math.min(rawPending, total - accepted));
   const last = read("shade_tree_heartbeat_last_success_timestamp_seconds");
-  return { eldersAccepted: accepted, eldersTotal: total, lastAcceptedAt: last ? new Date(last * 1000).toISOString() : null };
+  return { eldersAccepted: accepted, eldersPending: pending, eldersTotal: total, lastAcceptedAt: last ? new Date(last * 1000).toISOString() : null };
+}
+
+// The line `status` adds under the JSON when the listing needs explaining: an announce that some
+// Elder has not answered yet, or one that no Elder accepted. Null when there is nothing to add.
+export function listingNote({ eldersAccepted: accepted, eldersPending: pending, eldersTotal: total }) {
+  if (pending > 0) {
+    const refused = total - accepted - pending;
+    return `announce in progress: ${accepted} of ${total} Elder Trees accepted, ${pending} pending${refused > 0 ? `, ${refused} did not accept (\`docker logs\` shows each Elder's answer)` : ""}`;
+  }
+  if (accepted === 0) return `no Elder Tree lists this node yet (0 of ${total} accepted the last announce); \`docker logs\` shows each Elder's answer on the \`heartbeat rejected\` lines`;
+  return null;
 }
 
 // One line per Elder for `check --probe`: fetch /health over Tor (fetch returns parsed JSON).

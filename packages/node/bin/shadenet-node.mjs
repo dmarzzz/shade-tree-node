@@ -26,7 +26,7 @@ import { generateOnionIdentity } from "../bootnode/keygen.mjs";
 import { verifyOperatorSig } from "../bootnode/announce.mjs";
 import { fetchOverTor } from "../bootnode/fetch.mjs";
 import { resolveBuildCommit } from "../lib/build-info.mjs";
-import { torInfo, startTor, supervise, writeStatus, heartbeatListing, probeElders } from "../lib/node-supervisor.mjs";
+import { torInfo, startTor, supervise, writeStatus, heartbeatListing, listingNote, probeElders } from "../lib/node-supervisor.mjs";
 import { rpcUrlsOf, eldersOf, recordDrift } from "../lib/network-record.mjs";
 import { registerOwnNode } from "../lib/own-nodes.mjs";
 
@@ -295,13 +295,14 @@ async function status() {
   const metricsPort = Number(st.metricsPort || 0);
   if (metricsPort) { try { const r = await fetch(`http://127.0.0.1:${metricsPort}/readyz`, { signal: AbortSignal.timeout(3000) }); ready = r.ok; } catch { ready = false; } }
   const running = !st.stoppedAt && st.pids?.gateway && st.pids?.heartbeat && st.pids?.tor && ready !== false;
-  // Running is not the same as listed: say how many Elder Trees accepted the last announce.
+  // Running is not the same as listed: say how many Elder Trees accepted, and how many have yet to answer.
   let listed = null;
   const hbPort = Number(st.heartbeatMetricsPort || 0);
   if (running && hbPort) { try { const r = await fetch(`http://127.0.0.1:${hbPort}/metrics`, { signal: AbortSignal.timeout(3000) }); if (r.ok) listed = heartbeatListing(await r.text()); } catch {} }
   if (!flag("quiet")) {
     console.log(JSON.stringify({ running: !!running, ready, listed, ...st }, null, 2));
-    if (listed && listed.eldersAccepted === 0) log(`no Elder Tree lists this node yet (0 of ${listed.eldersTotal} accepted the last announce); \`docker logs\` shows each Elder's answer on the \`heartbeat rejected\` lines`);
+    const note = listed && listingNote(listed);
+    if (note) log(note);
   }
   process.exit(running ? 0 : 1);
 }

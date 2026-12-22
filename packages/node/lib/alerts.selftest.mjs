@@ -98,6 +98,7 @@ const up = hb.gauge("shade_tree_process_uptime_seconds", "h");
 const egress = hb.gauge("shade_tree_heartbeat_egress_check_up", "h");
 const total = hb.gauge("shade_tree_heartbeat_elders_total", "h");
 const acc = hb.gauge("shade_tree_heartbeat_elders_accepted", "h");
+const pending = hb.gauge("shade_tree_heartbeat_elders_pending", "h");
 const drain = hb.gauge("shade_tree_heartbeat_draining", "h");
 const hbSink = makeAlertSink({ url, role: "heartbeat", instance: "n", now });
 const hbEval = makeAlertEvaluator({ reg: hb, sink: hbSink, rules: heartbeatRules({ intervalSec: 300 }), now });
@@ -110,7 +111,9 @@ ok(received.some((r) => r.body.alert === "HeartbeatStale" && /901s/.test(r.body.
 received.length = 0; last.set(clock / 1000);
 egress.set(0); await hbEval.tick(); ok(received.length === 1 && received[0].body.alert === "HeartbeatStale" && received[0].body.status === "resolved", "stale resolves when a heartbeat lands; EgressDown debounced (forTicks 2)");
 received.length = 0; await hbEval.tick(); ok(received.length === 1 && received[0].body.alert === "EgressDown", "EgressDown on the second failing tick");
-received.length = 0; egress.set(1); acc.set(1); await hbEval.tick(); await hbEval.tick();
+received.length = 0; egress.set(1); acc.set(1); pending.set(1); await hbEval.tick(); await hbEval.tick();
+ok(!received.some((r) => r.body.alert === "ElderPartial"), "an Elder that has not answered yet is not a partial listing");
+pending.set(0); await hbEval.tick(); await hbEval.tick();
 ok(received.some((r) => r.body.alert === "EgressDown" && r.body.status === "resolved") && received.some((r) => r.body.alert === "ElderPartial" && /1 of 2/.test(r.body.summary)), "EgressDown resolves; ElderPartial names the count");
 received.length = 0; acc.set(2); drain.set(1); await hbEval.tick();
 ok(received.some((r) => r.body.alert === "Draining" && r.body.severity === "info") && received.some((r) => r.body.alert === "ElderPartial" && r.body.status === "resolved"), "Draining is an info alert; partial resolves");

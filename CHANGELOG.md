@@ -4,6 +4,17 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### `status` during the first announce (#428)
+
+- `shadenet-node status` counts each Elder's answer when it arrives, on the Rust and the JavaScript
+  node. Before, the count was written after every Elder had answered, so one slow Elder left
+  `0 of 2 accepted the last announce` next to a `lastAcceptedAt` the other Elder had already set.
+  It now says `announce in progress: 1 of 2 Elder Trees accepted, 1 pending`, and `listed` has
+  `eldersPending`.
+- New gauge `shade_tree_heartbeat_elders_pending`. `shade_tree_heartbeat_elders_accepted` is now the
+  number of Elders whose latest answer accepted; in later cycles an Elder's previous answer stands
+  until its next one. The `ElderPartial` alert does not count a pending Elder as a refusal.
+
 ### The member lifecycle on a fork of mainnet, in CI (#478 MN1, the last exit criterion)
 
 No contract source and no deployed bytecode changes. Nothing is sent to mainnet by anything here.
