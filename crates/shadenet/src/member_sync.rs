@@ -51,6 +51,8 @@ pub(crate) struct Checkpoint {
     block: u64,
     block_hash: String,
     members: Arc<DiscoveredMembers>,
+    /// The block of the private file that holds these members, `None` while there is none.
+    saved: Option<u64>,
 }
 
 /// The file form. The root and the live count are recomputed on load, not stored.
@@ -64,13 +66,27 @@ struct CheckpointFile {
 }
 
 impl Checkpoint {
-    pub(crate) fn same_members(&self, other: &Self) -> bool {
-        self.members.document.members == other.members.document.members
+    /// Write this checkpoint to `path` unless the file `base` came from or went to will do: it
+    /// holds the same members and is less than one log page behind. A failed write is tried again
+    /// at the next read.
+    pub(crate) fn persist(&mut self, path: &Path, base: Option<&Self>) {
+        self.saved = base
+            .filter(|base| base.members.document.members == self.members.document.members)
+            .and_then(|base| base.saved);
+        let current = |saved| self.block.saturating_sub(saved) < leaves::FIRST_CHUNK;
+        if self.saved.is_some_and(current) {
+            return;
+        }
+        match self.save(path) {
+            Ok(()) => self.saved = Some(self.block),
+            Err(error) => tracing::debug!(%error, "member checkpoint not written"),
+        }
     }
 
     /// The checkpoint at `path`, or `None` for a file that is missing, damaged or about another
     /// set. A loaded checkpoint is only a starting point: [`sync`] returns nothing built on it
-    /// that the contract has not confirmed.
+    /// that the contract has not confirmed. One that others could open counts as not saved, so the
+    /// next [`Self::persist`] replaces it.
     pub(crate) fn load(path: &Path, id: &SetId) -> Option<Self> {
         let file: CheckpointFile = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
         if file.version != FILE_VERSION
@@ -86,6 +102,7 @@ impl Checkpoint {
             block: file.block,
             block_hash: file.block_hash.to_ascii_lowercase(),
             members: Arc::new(members),
+            saved: is_private(path).then_some(file.block),
         })
     }
 
@@ -104,6 +121,17 @@ impl Checkpoint {
         .map_err(|e| e.to_string())?;
         crate::identity::replace_file(path, &body).map_err(|e| e.to_string())
     }
+}
+
+#[cfg(unix)]
+fn is_private(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|file| file.permissions().mode() & 0o077 == 0)
+}
+
+#[cfg(not(unix))]
+fn is_private(_: &Path) -> bool {
+    true
 }
 
 /// `nextIndex()` and `currentRoot()` at one block hash.
@@ -129,12 +157,16 @@ fn contract_state(rpc: &mut Rpc, address: &str, hash: &str) -> Result<ContractSt
     let mut word = |selector: &str| {
         let params = json!([{ "to": address, "data": selector }, { "blockHash": hash }]);
         match rpc.call("eth_call", params) {
-            Ok(Value::String(word)) => word
-                .strip_prefix("0x")
-                .filter(|digits| digits.len() == 64)
-                .and_then(|digits| BigUint::parse_bytes(digits.as_bytes(), 16))
-                .ok_or(Unread::Unsupported),
-            Ok(_) => Err(Unread::Unsupported),
+            // No data: nothing at the address answers this selector.
+            Ok(Value::String(word)) if word == "0x" => Err(Unread::Unsupported),
+            // A word has the form of a block hash. Anything else is a broken answer.
+            Ok(reply) => reply
+                .as_str()
+                .filter(|word| leaves::is_block_hash(word))
+                .and_then(|word| BigUint::parse_bytes(&word.as_bytes()[2..], 16))
+                .ok_or_else(|| {
+                    Unread::Failed(format!("eth_call returned {reply}, which is not a word"))
+                }),
             Err(error) if is_unsupported(&error) => Err(Unread::Unsupported),
             Err(error) => Err(Unread::Failed(error)),
         }
@@ -147,11 +179,15 @@ fn contract_state(rpc: &mut Rpc, address: &str, hash: &str) -> Result<ContractSt
 
 /// True when an `eth_call` by block hash failed because of its form, or because the contract has
 /// no such view. Every other error is a failure, above all one that may mean the endpoint lacks
-/// the block: reading by number instead could answer from another block at the same height.
+/// the block: reading by number instead could answer from another block at the same height. So a
+/// sign of a missing block anywhere in the error outweighs everything else it says.
 fn is_unsupported(error: &str) -> bool {
-    const MISSING_BLOCK: [&str; 8] = [
+    const MISSING_BLOCK: [&str; 11] = [
+        "-32001",
         "unknown",
         "not found",
+        "notfound",
+        "not be found",
         "missing",
         "pruned",
         "not available",
@@ -172,24 +208,21 @@ fn is_unsupported(error: &str) -> bool {
     else {
         return false;
     };
-    let message = answer["message"]
-        .as_str()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    if message.contains("revert") {
-        return true;
-    }
-    let text = format!("{message} {}", answer["data"]).to_ascii_lowercase();
+    let Some(message) = answer["message"].as_str() else {
+        return false;
+    };
+    let message = message.trim().to_ascii_lowercase();
+    let text = answer.to_string().to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
-    if answer["code"] == -32001 || has(&MISSING_BLOCK) {
+    if has(&MISSING_BLOCK) {
         return false;
     }
     // Older nodes refuse the object form without saying why.
     let bare = answer["code"] == -32602
         && answer["data"].is_null()
         && matches!(message.as_str(), "invalid params" | "invalid argument");
-    bare || has(&FORM)
+    // Some nodes name the revert only in `data`.
+    bare || has(&["revert"]) || has(&FORM)
 }
 
 /// The member set of `id` at `block_tag`, read from `base` onwards when that is possible, and the
@@ -232,6 +265,7 @@ pub(crate) fn sync(
             block: head.number,
             block_hash: hash.to_string(),
             members: Arc::clone(&members),
+            saved: None,
         };
         Ok((members, Some(checkpoint)))
     };
@@ -296,4 +330,4 @@ fn is_canonical(rpc: &mut Rpc, base: &Checkpoint) -> Result<bool, String> {
 
 #[cfg(test)]
 #[path = "member_sync_tests.rs"]
-mod tests;
+pub(crate) mod tests;

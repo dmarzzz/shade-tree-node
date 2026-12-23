@@ -117,8 +117,10 @@ pub fn reconstruct_onto(
                 "slot {slot} of the earlier replay is not a canonical leaf"
             ));
         }
-        if *member != zero {
-            live.insert(member.clone(), slot);
+        if *member != zero && live.insert(member.clone(), slot).is_some() {
+            return Err(format!(
+                "slot {slot} of the earlier replay repeats a live leaf"
+            ));
         }
     }
     for log in &ordered {
@@ -361,6 +363,8 @@ mod tests {
                 "{odd:?}"
             );
         }
+        let twice = ["111".to_string(), "111".to_string()];
+        assert!(reconstruct_onto(&twice, &[], 1).is_err());
     }
 
     #[test]

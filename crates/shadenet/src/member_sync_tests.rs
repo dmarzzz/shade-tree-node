@@ -6,29 +6,34 @@ use super::*;
 use crate::leaves::tests::fake_rpc;
 
 const SET: &str = "0x1111111111111111111111111111111111111111";
-const FROM: u64 = 1_000;
+pub(crate) const FROM: u64 = 1_000;
 
 /// A staked set on a chain an endpoint serves, with the faults a public pool has.
 #[derive(Default)]
-struct Chain {
-    head: u64,
-    /// Blocks from this height on have other hashes than before.
-    forked_from: Option<u64>,
+pub(crate) struct Chain {
+    pub(crate) chain_id: u64,
+    pub(crate) head: u64,
+    /// `finalized` is this many blocks behind `latest`.
+    pub(crate) unfinalized: u64,
+    /// Every reorganization so far: blocks from this height on got other hashes than before.
+    forks: Vec<u64>,
     /// (block, leaf, registered)
-    events: Vec<(u64, u64, bool)>,
+    pub(crate) events: Vec<(u64, u64, bool)>,
+    /// The events and views of PaidAccessSet instead of StakedReputationSet.
+    paid: bool,
     /// `eth_getLogs` windows wider than this come back empty.
     drops_wider_than: Option<u64>,
     /// This many `eth_getLogs` answers come back empty.
     drops_next: usize,
-    /// The answer to every `eth_call` by block hash.
-    by_hash_error: Option<Value>,
+    /// The answer to an `eth_call` of these selectors by block hash.
+    pub(crate) by_hash: Option<(Vec<&'static str>, Value)>,
     /// No `currentRoot()`.
     rootless: bool,
     /// The chain forks here once the next logs are read.
     forks_while_reading: Option<u64>,
     /// First block of every `eth_getLogs`.
-    scans: Vec<u64>,
-    calls_by_number: usize,
+    pub(crate) scans: Vec<u64>,
+    pub(crate) calls_by_number: usize,
 }
 
 fn quantity(value: &Value) -> u64 {
@@ -37,7 +42,9 @@ fn quantity(value: &Value) -> u64 {
 
 impl Chain {
     fn hash(&self, block: u64) -> String {
-        let fork = u64::from(self.forked_from.is_some_and(|from| block >= from));
+        let fork = (self.forks.iter())
+            .rposition(|from| block >= *from)
+            .map_or(0, |last| last + 1);
         format!("0x{fork:032x}{block:032x}")
     }
 
@@ -46,14 +53,16 @@ impl Chain {
         let mut logs = Vec::new();
         for (index, (block, leaf, registered)) in self.events.iter().enumerate() {
             let mut topics = vec![
-                json!(if *registered {
-                    REGISTERED[1]
-                } else {
-                    REMOVED[0]
+                json!(match (self.paid, *registered) {
+                    (false, true) => REGISTERED[1],
+                    (false, false) => REMOVED[0],
+                    (true, true) => REGISTERED[2],
+                    (true, false) => REMOVED[4],
                 }),
                 json!(format!("0x{leaf:064x}")),
             ];
-            if *registered {
+            // PaidAccessSet does not index the slot.
+            if *registered && !self.paid {
                 topics.push(json!(format!("0x{slots:064x}")));
                 slots += 1;
             }
@@ -66,16 +75,23 @@ impl Chain {
         logs
     }
 
+    fn truth_at(&self, block: u64) -> DiscoveredMembers {
+        let mut logs = self.logs();
+        logs.retain(|log| quantity(&log["blockNumber"]) <= block);
+        reconstruct(&logs, 1).unwrap()
+    }
+
     fn truth(&self) -> DiscoveredMembers {
-        reconstruct(&self.logs(), 1).unwrap()
+        self.truth_at(self.head)
     }
 
     fn reply(&mut self, method: &str, params: &Value) -> Value {
         match method {
-            "eth_chainId" => json!("0x1"),
+            "eth_chainId" => json!(format!("0x{:x}", self.chain_id)),
             "eth_getBlockByNumber" => {
                 let block = match params[0].as_str().unwrap() {
-                    "finalized" | "latest" => self.head,
+                    "finalized" => self.head - self.unfinalized,
+                    "latest" => self.head,
                     _ => quantity(&params[0]),
                 };
                 if block > self.head {
@@ -84,17 +100,25 @@ impl Chain {
                 json!({"number": format!("0x{block:x}"), "hash": self.hash(block)})
             }
             "eth_call" => {
-                if params[1].is_string() {
+                let selector = params[0]["data"].as_str().unwrap();
+                let block = if params[1].is_string() {
                     self.calls_by_number += 1;
-                } else if let Some(error) = &self.by_hash_error {
-                    return json!({ "error": error });
+                    quantity(&params[1])
                 } else {
-                    assert_eq!(params[1]["blockHash"], self.hash(self.head));
-                }
-                let truth = self.truth();
-                let word = match params[0]["data"].as_str().unwrap() {
+                    if let Some((selectors, answer)) = &self.by_hash {
+                        if selectors.contains(&selector) {
+                            return answer.clone();
+                        }
+                    }
+                    let hash = params[1]["blockHash"].as_str().unwrap();
+                    let block = u64::from_str_radix(&hash[34..], 16).unwrap();
+                    assert_eq!(hash, self.hash(block));
+                    block
+                };
+                let truth = self.truth_at(block);
+                let word = match selector {
                     NEXT_INDEX_SELECTOR => BigUint::from(truth.document.members.len()),
-                    ACTIVE_COUNT_SELECTOR => BigUint::from(truth.live_count),
+                    ACTIVE_COUNT_SELECTOR if !self.paid => BigUint::from(truth.live_count),
                     CURRENT_ROOT_SELECTOR if !self.rootless => truth.root.parse().unwrap(),
                     _ => return json!("0x"),
                 };
@@ -105,7 +129,7 @@ impl Chain {
                 let to = quantity(&params[0]["toBlock"]);
                 self.scans.push(from);
                 if let Some(fork) = self.forks_while_reading.take() {
-                    self.forked_from = Some(fork);
+                    self.forks.push(fork);
                     self.drops_next += 1;
                 }
                 if self.drops_next > 0 {
@@ -125,16 +149,16 @@ impl Chain {
     }
 }
 
-struct Endpoint {
-    chain: Arc<Mutex<Chain>>,
-    url: String,
+pub(crate) struct Endpoint {
+    pub(crate) chain: Arc<Mutex<Chain>>,
+    pub(crate) url: String,
     asked: Arc<Mutex<Vec<String>>>,
 }
 
 type Synced = Result<(Arc<DiscoveredMembers>, Option<Checkpoint>), String>;
 
 impl Endpoint {
-    fn new(chain: Chain) -> Self {
+    pub(crate) fn new(chain: Chain) -> Self {
         let chain = Arc::new(Mutex::new(chain));
         let served = Arc::clone(&chain);
         let (url, asked) =
@@ -142,7 +166,7 @@ impl Endpoint {
         Self { chain, url, asked }
     }
 
-    fn change(&self, change: impl FnOnce(&mut Chain)) {
+    pub(crate) fn change(&self, change: impl FnOnce(&mut Chain)) {
         change(&mut self.chain.lock().unwrap());
     }
 
@@ -174,8 +198,9 @@ fn id() -> SetId {
 }
 
 /// Three registrations and one exit, `blocks` blocks after the deployment.
-fn staked(blocks: u64) -> Chain {
+pub(crate) fn staked(blocks: u64) -> Chain {
     Chain {
+        chain_id: 1,
         head: FROM + blocks - 1,
         events: vec![
             (1_100, 11, true),
@@ -216,7 +241,7 @@ fn rpc_calls_per_read() {
 
     // The block with the last registration is replaced by one with another registration.
     endpoint.change(|chain| {
-        chain.forked_from = Some(chain.head);
+        chain.forks.push(chain.head);
         chain.events.pop();
         chain.events.push((chain.head, 55, true));
         chain.head += 1;
@@ -269,8 +294,7 @@ fn every_read_of_a_random_history_equals_the_full_replay() {
                     _ => {
                         // Drop the newest event and replace its block and everything after it.
                         if let Some((block, ..)) = chain.events.pop() {
-                            chain.forked_from =
-                                Some(chain.forked_from.map_or(block, |old| old.min(block)));
+                            chain.forks.push(block);
                             chain.events.push((block, 2_000 + turn, true));
                         }
                     }
@@ -317,10 +341,9 @@ fn a_reorg_during_the_read_is_an_error() {
     assert!(error.contains("changed during the member read"), "{error}");
 }
 
-#[test]
-fn a_missing_block_is_never_read_by_number_instead() {
-    let endpoint = Endpoint::new(staked(500));
-    for error in [
+/// Replies to an `eth_call` by block hash after which nothing may be read by number.
+pub(crate) fn failed_replies() -> Vec<Value> {
+    let errors = [
         json!({"code": -32001, "message": "resource unavailable"}),
         json!({"code": -32000, "message": "header not found"}),
         json!({"code": -32000, "message": "unknown block"}),
@@ -329,13 +352,56 @@ fn a_missing_block_is_never_read_by_number_instead() {
         json!({"code": -32602, "message": "invalid params", "data": "execution timeout"}),
         json!({"code": -32602, "message": "invalid argument 1", "data": {"reason": "missing trie node"}}),
         json!({"code": -32005, "message": "too many requests"}),
-    ] {
-        endpoint.change(|chain| chain.by_hash_error = Some(error.clone()));
-        let (result, _, scans) = endpoint.sync(None);
-        assert!(result.is_err(), "{error}");
-        assert!(scans.is_empty(), "{error}");
-        assert_eq!(endpoint.chain.lock().unwrap().calls_by_number, 0, "{error}");
+        // A missing block outweighs a revert or a refused form, wherever either is named.
+        json!({"code": -32001, "message": "execution reverted"}),
+        json!({"code": "-32001", "message": "execution reverted"}),
+        json!({"code": -32001, "message": "execution reverted", "data": "header not found"}),
+        json!({"code": 3, "message": "execution reverted", "data": "header not found"}),
+        json!({"code": 3, "message": "execution reverted: unknown block"}),
+        json!({"code": 3, "message": "execution reverted", "data": {"code": -32001}}),
+        json!({"code": 3, "message": "execution reverted", "data": {"error": "BlockNotFound"}}),
+        json!({"code": -32000, "message": "block could not be found", "data": "Reverted 0x"}),
+        json!({"code": -32602, "message": "cannot unmarshal object", "data": "header not found"}),
+        // Not an error object at all.
+        json!("execution reverted"),
+    ];
+    let malformed = [
+        Value::Null,
+        json!(7),
+        json!(true),
+        json!([]),
+        json!({"word": "0x"}),
+        json!(""),
+        json!("0x0"),
+        json!(format!("0x{:063x}", 1)),
+        json!(format!("0x{:065x}", 1)),
+        json!(format!("{:064x}", 1)),
+        json!(format!("0x{}", "zz".repeat(32))),
+        json!(format!("0x+{:063x}", 1)),
+    ];
+    (errors.into_iter().map(|error| json!({ "error": error })))
+        .chain(malformed)
+        .collect()
+}
+
+#[test]
+fn a_failed_read_by_hash_is_never_read_by_number_instead() {
+    let endpoint = Endpoint::new(staked(500));
+    let mut wrong = Vec::new();
+    for reply in failed_replies() {
+        for selector in [NEXT_INDEX_SELECTOR, CURRENT_ROOT_SELECTOR] {
+            endpoint.change(|chain| {
+                chain.by_hash = Some((vec![selector], reply.clone()));
+                chain.calls_by_number = 0;
+            });
+            let (result, _, scans) = endpoint.sync(None);
+            let by_number = endpoint.chain.lock().unwrap().calls_by_number;
+            if result.is_ok() || !scans.is_empty() || by_number != 0 {
+                wrong.push(format!("{selector} {reply}: {by_number} calls by number"));
+            }
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
@@ -344,9 +410,12 @@ fn a_set_the_root_cannot_confirm_is_read_whole_and_not_checkpointed() {
     for error in [
         json!({"code": -32602, "message": "invalid params"}),
         json!({"code": -32602, "message": "invalid argument 1: json: cannot unmarshal object into Go value of type string"}),
+        json!({"code": 3, "message": "execution reverted", "data": "0x"}),
+        json!({"code": -32015, "message": "VM execution error.", "data": "Reverted 0x"}),
     ] {
+        let selectors = vec![NEXT_INDEX_SELECTOR, CURRENT_ROOT_SELECTOR];
         let endpoint = Endpoint::new(Chain {
-            by_hash_error: Some(error),
+            by_hash: Some((selectors, json!({ "error": error }))),
             ..staked(500)
         });
         let (set, checkpoint) = endpoint.sync(None).0.unwrap();
@@ -434,6 +503,92 @@ fn a_checkpoint_file_is_private_and_a_bad_one_is_not_trusted() {
     endpoint.assert_true_set(&result.unwrap().0);
     assert_eq!(scans.last(), Some(&FROM));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn overlapping_saves_leave_only_complete_private_files() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = std::env::temp_dir().join(format!("shadenet-member-race-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = id().path_in(&dir);
+    let endpoint = Endpoint::new(staked(500));
+    let small = endpoint.sync(None).0.unwrap().1.unwrap();
+    endpoint.change(|chain| {
+        chain.head += 1;
+        let head = chain.head;
+        chain
+            .events
+            .extend((0..200).map(|n| (head, 1_000 + n, true)));
+    });
+    let large = endpoint.sync(Some(&small)).0.unwrap().1.unwrap();
+    let sizes = [&small, &large].map(|set| set.members.document.members.len());
+    small.save(&path).unwrap();
+
+    let writing = AtomicBool::new(true);
+    let failures = std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                while writing.load(Ordering::Relaxed) {
+                    let body = std::fs::read(&path).unwrap();
+                    let file: CheckpointFile = serde_json::from_slice(&body).unwrap();
+                    assert!(sizes.contains(&file.members.len()));
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+                        assert_eq!(mode & 0o777, 0o600);
+                    }
+                }
+            });
+        }
+        let writers: Vec<_> = (0..8)
+            .map(|n| {
+                let set = if n % 2 == 0 { &small } else { &large };
+                let path = &path;
+                scope.spawn(move || -> Vec<String> {
+                    (0..25).filter_map(|_| set.save(path).err()).collect()
+                })
+            })
+            .collect();
+        let failures: Vec<_> = writers.into_iter().map(|writer| writer.join()).collect();
+        writing.store(false, Ordering::Relaxed);
+        failures
+    });
+    let failures: Vec<String> = failures.into_iter().flat_map(Result::unwrap).collect();
+    assert!(
+        failures.is_empty(),
+        "{} of 200 saves failed, first: {}",
+        failures.len(),
+        failures[0]
+    );
+    assert!(Checkpoint::load(&path, &id()).is_some());
+    let left = std::fs::read_dir(&dir).unwrap().count();
+    assert_eq!(left, 1, "no temporary file stays behind");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_paid_access_set_is_read_incrementally_too() {
+    // No indexed slot, no activeCount(), and a leaf that comes back after its removal.
+    let endpoint = Endpoint::new(Chain {
+        paid: true,
+        ..staked(500)
+    });
+    let (set, base) = endpoint.sync(None).0.unwrap();
+    endpoint.assert_true_set(&set);
+    let base = base.unwrap();
+    endpoint.change(|chain| {
+        chain.events.push((chain.head + 1, 22, false));
+        chain.events.push((chain.head + 2, 11, true));
+        chain.head += 2;
+    });
+    let (result, calls, scans) = endpoint.sync(Some(&base));
+    let (set, checkpoint) = result.unwrap();
+    endpoint.assert_true_set(&set);
+    assert_eq!(set.document.members[2..], ["33", "11"]);
+    assert_eq!(set.live_count, 2);
+    assert!(checkpoint.is_some());
+    assert_eq!((calls, scans), (6, vec![base.block + 1]));
 }
 
 /// Live, read-only: `SHADENET_LIVE_RPC=<url> cargo test -p shadenet --lib live_sepolia -- --ignored

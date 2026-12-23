@@ -1025,14 +1025,9 @@ impl Client {
             let mut failures = Vec::new();
             for rpc_url in &request.rpc_urls {
                 match member_sync::sync(rpc_url, &set, &request.block_tag, base.as_ref()) {
-                    Ok((members, checkpoint)) => {
-                        // An unchanged set needs no new file: an older start block is as good.
-                        if let (Some(path), Some(new)) = (&path, &checkpoint) {
-                            if !base.as_ref().is_some_and(|old| old.same_members(new)) {
-                                if let Err(error) = new.save(path) {
-                                    tracing::debug!(%error, "member checkpoint not written");
-                                }
-                            }
+                    Ok((members, mut checkpoint)) => {
+                        if let (Some(path), Some(new)) = (&path, &mut checkpoint) {
+                            new.persist(path, base.as_ref());
                         }
                         return Ok((members, checkpoint));
                     }
@@ -3030,6 +3025,150 @@ mod tests {
         assert_eq!(log_reads(), 1, "a damaged file is ignored");
         start().fetch_members(&key).await.unwrap();
         assert_eq!(log_reads(), 0, "and replaced");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A client of the bundled Sepolia record that reads its set from fake endpoints.
+    fn reading(urls: &[&str], cache: Option<&std::path::Path>) -> (Client, MemberKey) {
+        let client = pinned(|builder| {
+            builder
+                .rpc_url(Some(urls.join(",")))
+                .from_block(Some(crate::member_sync::tests::FROM))
+                .cache_dir(cache.map(PathBuf::from))
+        });
+        let key = client.member_key(None).unwrap().unwrap();
+        (client, key)
+    }
+
+    fn sepolia_set() -> crate::member_sync::tests::Endpoint {
+        use crate::member_sync::tests::{staked, Endpoint};
+        let endpoint = Endpoint::new(staked(500));
+        endpoint.change(|chain| chain.chain_id = 11_155_111);
+        endpoint
+    }
+
+    /// The one member checkpoint in `dir`: its path and content.
+    fn checkpoint_file(dir: &std::path::Path) -> (PathBuf, serde_json::Value) {
+        let files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("members-"))
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let body = serde_json::from_slice(&std::fs::read(&files[0]).unwrap()).unwrap();
+        (files[0].clone(), body)
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_that_fails_the_read_by_hash_is_skipped_for_a_healthy_one() {
+        use shadenet_rln::replay::{CURRENT_ROOT_SELECTOR, NEXT_INDEX_SELECTOR};
+        let (bad, good) = (sepolia_set(), sepolia_set());
+        // The healthy endpoint has one more member, so the answer shows who gave it.
+        good.change(|chain| chain.events.push((1_450, 44, true)));
+        let mut wrong = Vec::new();
+        for reply in crate::member_sync::tests::failed_replies() {
+            for selector in [NEXT_INDEX_SELECTOR, CURRENT_ROOT_SELECTOR] {
+                bad.change(|chain| chain.by_hash = Some((vec![selector], reply.clone())));
+                let (client, key) = reading(&[&bad.url, &good.url], None);
+                let set = client.fetch_members(&key).await.unwrap();
+                if !set.document.members.contains(&"44".to_string()) {
+                    wrong.push(format!("{selector} {reply}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        let bad = bad.chain.lock().unwrap();
+        assert_eq!((bad.calls_by_number, bad.scans.len()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn the_member_checkpoint_file_is_kept_current() {
+        let root = std::env::temp_dir().join(format!("shadenet-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dir, away) = (root.join("cache"), root.join("away"));
+        let endpoint = sepolia_set();
+        let (client, key) = reading(&[&endpoint.url], Some(&dir));
+        client.fetch_members(&key).await.unwrap();
+        let slots = || checkpoint_file(&dir).1["members"].as_array().unwrap().len();
+        assert_eq!(slots(), 3);
+
+        // A save fails while an older file exists; the next refresh repeats it.
+        endpoint.change(|chain| {
+            chain.head += 1;
+            chain.events.push((chain.head, 44, true));
+        });
+        std::fs::rename(&dir, &away).unwrap();
+        std::fs::write(&dir, "not a directory").unwrap();
+        client.fetch_members(&key).await.unwrap();
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::rename(&away, &dir).unwrap();
+        assert_eq!(slots(), 3);
+        client.fetch_members(&key).await.unwrap();
+        assert_eq!(slots(), 4, "the failed save is repeated");
+
+        // An unchanged set is written again only once the file is a log page behind.
+        let block = || checkpoint_file(&dir).1["block"].as_u64().unwrap();
+        let saved = block();
+        endpoint.change(|chain| chain.head += 9_999);
+        client.fetch_members(&key).await.unwrap();
+        assert_eq!(block(), saved);
+        endpoint.change(|chain| chain.head += 1);
+        client.fetch_members(&key).await.unwrap();
+        assert_eq!(block(), saved + 10_000);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = checkpoint_file(&dir).0;
+            let open = std::fs::Permissions::from_mode(0o644);
+            std::fs::set_permissions(&path, open).unwrap();
+            endpoint.change(|chain| chain.scans.clear());
+            let (restarted, key) = reading(&[&endpoint.url], Some(&dir));
+            restarted.fetch_members(&key).await.unwrap();
+            assert!(endpoint.chain.lock().unwrap().scans.is_empty());
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "a readable file is replaced");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unfinalized_member_reaches_neither_the_finalized_set_nor_the_file() {
+        let dir = std::env::temp_dir().join(format!("shadenet-tags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let endpoint = sepolia_set();
+        endpoint.change(|chain| {
+            chain.head += 10;
+            chain.unfinalized = 10;
+            chain.events.push((chain.head, 44, true));
+        });
+        let (client, finalized) = reading(&[&endpoint.url], Some(&dir));
+        let latest = MemberKey {
+            block_tag: "latest".into(),
+            ..finalized.clone()
+        };
+        let slots = |set: Arc<DiscoveredMembers>| set.document.members.len();
+        assert_eq!(slots(client.fetch_members(&latest).await.unwrap()), 4);
+        assert!(
+            !std::fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .any(|entry| entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("members-")),
+            "a latest read writes no file"
+        );
+        for _ in 0..2 {
+            assert_eq!(slots(client.fetch_members(&finalized).await.unwrap()), 3);
+            assert_eq!(slots(client.fetch_members(&latest).await.unwrap()), 4);
+            let file = checkpoint_file(&dir).1;
+            assert_eq!(file["members"].as_array().unwrap().len(), 3);
+        }
+        let (restarted, _) = reading(&[&endpoint.url], Some(&dir));
+        assert_eq!(slots(restarted.fetch_members(&finalized).await.unwrap()), 3);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
