@@ -60,6 +60,8 @@ pub mod leaves;
 #[cfg(feature = "live")]
 pub mod member;
 #[cfg(feature = "live")]
+mod member_sync;
+#[cfg(feature = "live")]
 pub mod proxy;
 #[cfg(feature = "live")]
 pub mod stream;

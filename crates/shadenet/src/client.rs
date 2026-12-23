@@ -24,7 +24,8 @@ use crate::capability::{self, Admission, Requirement};
 use crate::config::{Config, Discovery, Identity, Members, Slots};
 use crate::dircache::{self, DemoAdvert};
 use crate::health::{self, HealthCache};
-use crate::leaves::{self, DiscoveredMembers};
+use crate::leaves::DiscoveredMembers;
+use crate::member_sync::{self, Checkpoint};
 use crate::profile::PublicProfile;
 use crate::scheduler::{self, Budget, Plan};
 use crate::transport::{self, BoxStream, Gateway};
@@ -358,6 +359,8 @@ pub struct Client {
     /// Highest `issued` accepted per canopy source (keyed by its signer set).
     canopy_floors: StdMutex<std::collections::HashMap<String, u64>>,
     members: Mutex<BTreeMap<MemberKey, MemberSnapshot>>,
+    /// Where the last confirmed read of each set ended; the next read starts there.
+    checkpoints: Mutex<BTreeMap<MemberKey, Checkpoint>>,
     health: StdMutex<(HealthCache, HashSet<String>)>,
     rotation: StdMutex<SmoothWeightedState>,
     artifact: OnceCell<String>,
@@ -484,6 +487,7 @@ impl Client {
             canopy: Mutex::new(None),
             canopy_floors: StdMutex::new(std::collections::HashMap::new()),
             members: Mutex::new(BTreeMap::new()),
+            checkpoints: Mutex::new(BTreeMap::new()),
             health: StdMutex::new((cache, HashSet::new())),
             rotation: StdMutex::new(SmoothWeightedState::default()),
             artifact: OnceCell::new(),
@@ -987,22 +991,51 @@ impl Client {
     async fn fetch_members(&self, key: &MemberKey) -> Result<Arc<DiscoveredMembers>, Error> {
         self.counters.member_fetches.fetch_add(1, Ordering::Relaxed);
         let rln_identifier = self.config.rln_identifier.parse::<u64>().unwrap_or(1);
+        let held = {
+            let checkpoints = self.checkpoints.lock().await;
+            // The `latest` look for a pending registration starts from the finalized set.
+            let finalized = MemberKey {
+                block_tag: "finalized".into(),
+                ..key.clone()
+            };
+            checkpoints
+                .get(key)
+                .or_else(|| checkpoints.get(&finalized))
+                .cloned()
+        };
+        // Only a finalized read of a set on a known chain is kept on disk.
+        let cache_dir = self
+            .config
+            .cache_dir
+            .clone()
+            .filter(|_| key.block_tag == "finalized" && key.chain_id.is_some());
         let request = key.clone();
         let result = tokio::task::spawn_blocking(move || {
+            let set = member_sync::SetId {
+                chain_id: request.chain_id,
+                contract: request.contract.to_ascii_lowercase(),
+                from_block: request.from_block,
+                rln_identifier,
+            };
+            let path = cache_dir.map(|dir| set.path_in(&dir));
+            let base = held.or_else(|| Checkpoint::load(path.as_deref()?, &set));
             // ADR 0012: try every RPC endpoint in the record's order; the first complete member set
             // wins. A pool that drops history fails closed in `leaves` and the next endpoint is tried.
             // So is an endpoint on another chain than the record's, before a log is read from it.
             let mut failures = Vec::new();
             for rpc_url in &request.rpc_urls {
-                match leaves::fetch_members_on_chain(
-                    rpc_url,
-                    &request.contract,
-                    request.from_block,
-                    &request.block_tag,
-                    rln_identifier,
-                    request.chain_id,
-                ) {
-                    Ok(set) => return Ok(set),
+                match member_sync::sync(rpc_url, &set, &request.block_tag, base.as_ref()) {
+                    Ok((members, checkpoint)) => {
+                        // An unchanged set needs no new file: an older start block is as good.
+                        if let (Some(path), Some(new)) = (&path, &checkpoint) {
+                            if !base.as_ref().is_some_and(|old| old.same_members(new)) {
+                                if let Err(error) = new.save(path) {
+                                    tracing::debug!(%error, "member checkpoint not written");
+                                }
+                            }
+                        }
+                        return Ok((members, checkpoint));
+                    }
                     Err(error) => {
                         if request.rpc_urls.len() > 1 {
                             tracing::warn!(rpc = %rpc_url, %error, "member set fetch failed; trying the next RPC");
@@ -1016,7 +1049,13 @@ impl Client {
         .await
         .map_err(|e| Error::Internal(e.to_string()))?;
         match result {
-            Ok(set) => {
+            Ok((set, checkpoint)) => {
+                if let Some(checkpoint) = checkpoint {
+                    self.checkpoints
+                        .lock()
+                        .await
+                        .insert(key.clone(), checkpoint);
+                }
                 tracing::debug!(
                     contract = %key.contract,
                     tag = %key.block_tag,
@@ -1024,7 +1063,7 @@ impl Client {
                     root = %set.root,
                     "member set fetched"
                 );
-                Ok(Arc::new(set))
+                Ok(set)
             }
             Err(error) => {
                 self.counters
@@ -1059,6 +1098,8 @@ impl Client {
         Ok(set)
     }
 
+    /// Ask the chain again on the next read. The checkpoints stay: a read uses one only when the
+    /// contract's root confirms the result.
     async fn forget_members(&self) {
         self.members.lock().await.clear();
     }
@@ -2921,6 +2962,75 @@ mod tests {
             "{error}"
         );
         assert_eq!(*holesky_asked.lock().unwrap(), ["eth_chainId"]);
+    }
+
+    #[tokio::test]
+    async fn a_member_refresh_and_a_restart_read_no_log_of_an_unchanged_set() {
+        use serde_json::json;
+        let profile = crate::Network::bundled("sepolia")
+            .unwrap()
+            .public_profile()
+            .unwrap();
+        let (chain, head) = (profile.chain_id, profile.deploy_block + 5);
+        let root = crate::leaves::reconstruct(&[], 1).unwrap().root;
+        let root: num_bigint::BigUint = root.parse().unwrap();
+        let (url, asked) = crate::leaves::tests::fake_rpc(move |method, params| match method {
+            "eth_chainId" => json!(format!("0x{chain:x}")),
+            "eth_getBlockByNumber" => {
+                json!({"number": format!("0x{head:x}"), "hash": format!("0x{head:064x}")})
+            }
+            "eth_call" if params[0]["data"] == shadenet_rln::replay::CURRENT_ROOT_SELECTOR => {
+                json!(format!("0x{:0>64}", root.to_str_radix(16)))
+            }
+            "eth_call" => json!(format!("0x{:064x}", 0)),
+            "eth_getLogs" => json!([]),
+            _ => panic!("unexpected {method}"),
+        });
+        let log_reads = || {
+            let mut asked = asked.lock().unwrap();
+            let reads = asked.iter().filter(|m| *m == "eth_getLogs").count();
+            asked.clear();
+            reads
+        };
+        let dir = std::env::temp_dir().join(format!("shadenet-members-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let start = || {
+            pinned(|builder| {
+                builder
+                    .rpc_url(Some(url.clone()))
+                    .cache_dir(Some(dir.clone()))
+            })
+        };
+        let client = start();
+        let key = client.member_key(None).unwrap().unwrap();
+        let latest = MemberKey {
+            block_tag: "latest".into(),
+            ..key.clone()
+        };
+        client.fetch_members(&key).await.unwrap();
+        assert_eq!(log_reads(), 1);
+        client.fetch_members(&key).await.unwrap();
+        client.fetch_members(&latest).await.unwrap();
+        client.forget_members().await;
+        client.members_for(&key, Duration::ZERO).await.unwrap();
+        assert_eq!(log_reads(), 0);
+
+        start().fetch_members(&key).await.unwrap();
+        assert_eq!(log_reads(), 0, "a restart starts from the file");
+
+        let files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains("members-"))
+            .filter(|path| path.is_file())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        std::fs::write(&files[0], "{").unwrap();
+        start().fetch_members(&key).await.unwrap();
+        assert_eq!(log_reads(), 1, "a damaged file is ignored");
+        start().fetch_members(&key).await.unwrap();
+        assert_eq!(log_reads(), 0, "and replaced");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

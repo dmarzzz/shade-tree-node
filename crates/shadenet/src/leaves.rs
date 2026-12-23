@@ -11,6 +11,7 @@ pub use shadenet_rln::replay::{
     ALL_TOPICS, NEXT_INDEX_SELECTOR,
 };
 
+pub(crate) const FIRST_CHUNK: u64 = 10_000;
 const MIN_CHUNK: u64 = 64;
 
 /// A minimal blocking JSON-RPC client (public within the crate for `doctor`).
@@ -54,6 +55,40 @@ impl Rpc {
             .cloned()
             .ok_or_else(|| format!("{method}: RPC response missing result"))
     }
+}
+
+/// The block a read is pinned to.
+pub(crate) struct Head {
+    pub(crate) number: u64,
+    /// `number` as the endpoint wrote it.
+    pub(crate) hex: String,
+    /// `None` when the endpoint gives no usable hash (the `pending` block has none).
+    pub(crate) hash: Option<String>,
+}
+
+/// The header at `block` (a tag or a hex number), or `None` when the endpoint has no such block.
+pub(crate) fn header(rpc: &mut Rpc, block: &str) -> Result<Option<Head>, String> {
+    let header = rpc.call("eth_getBlockByNumber", json!([block, false]))?;
+    let Some(hex) = header.get("number").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let number = u64::from_str_radix(hex.trim_start_matches("0x"), 16)
+        .map_err(|_| format!("bad block number: {hex}"))?;
+    Ok(Some(Head {
+        number,
+        hex: hex.to_string(),
+        hash: header
+            .get("hash")
+            .and_then(Value::as_str)
+            .filter(|hash| is_block_hash(hash))
+            .map(str::to_ascii_lowercase),
+    }))
+}
+
+pub(crate) fn is_block_hash(text: &str) -> bool {
+    text.len() == 66
+        && text.starts_with("0x")
+        && text.bytes().skip(2).all(|b| b.is_ascii_hexdigit())
 }
 
 /// The contract's `(nextIndex, activeCount)` at `block`, or `None` for a set without those views.
@@ -150,6 +185,21 @@ pub fn fetch_members_on_chain(
     rln_identifier: u64,
     expected_chain_id: Option<u64>,
 ) -> Result<DiscoveredMembers, String> {
+    let (mut rpc, address) = open(rpc_url, contract, expected_chain_id)?;
+    let head = pinned_head(&mut rpc, block_tag)?;
+    if from_block > head.number {
+        return reconstruct(&[], rln_identifier);
+    }
+    read_by_number(&mut rpc, &address, from_block, &head, rln_identifier)
+}
+
+/// A client for `rpc_url` and the checked, lower-case set address. With `expected_chain_id` the
+/// endpoint has already answered for its chain.
+pub(crate) fn open(
+    rpc_url: &str,
+    contract: &str,
+    expected_chain_id: Option<u64>,
+) -> Result<(Rpc, String), String> {
     let address = contract.to_ascii_lowercase();
     if address.len() != 42 || !address.starts_with("0x") || hex::decode(&address[2..]).is_err() {
         return Err(format!("not an Ethereum address: {contract}"));
@@ -158,22 +208,28 @@ pub fn fetch_members_on_chain(
     if let Some(expected) = expected_chain_id {
         require_chain(&mut rpc, expected)?;
     }
-    let block = rpc.call("eth_getBlockByNumber", json!([block_tag, false]))?;
-    let to_hex = block
-        .get("number")
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("eth_getBlockByNumber({block_tag}) returned no block"))?;
-    let to = u64::from_str_radix(to_hex.trim_start_matches("0x"), 16)
-        .map_err(|_| format!("bad block number: {to_hex}"))?;
-    if from_block > to {
-        return reconstruct(&[], rln_identifier);
-    }
+    Ok((rpc, address))
+}
 
-    let counters = contract_counters(&mut rpc, &address, to_hex)?;
-    let mut chunk = 10_000u64;
-    loop {
-        let logs = scan_logs(&mut rpc, &address, from_block, to, &mut chunk)?;
-        let outcome = reconstruct(&logs, rln_identifier).and_then(|set| match counters {
+/// The block `block_tag` names now.
+pub(crate) fn pinned_head(rpc: &mut Rpc, block_tag: &str) -> Result<Head, String> {
+    header(rpc, block_tag)?
+        .ok_or_else(|| format!("eth_getBlockByNumber({block_tag}) returned no block"))
+}
+
+/// The whole member log up to `head`, checked against the contract's counters at that block
+/// number when it has them.
+pub(crate) fn read_by_number(
+    rpc: &mut Rpc,
+    address: &str,
+    from_block: u64,
+    head: &Head,
+    rln_identifier: u64,
+) -> Result<DiscoveredMembers, String> {
+    let to = head.number;
+    let counters = contract_counters(rpc, address, &head.hex)?;
+    read_whole_log(rpc, address, from_block, to, rln_identifier, |_, set| {
+        match counters {
             Some((next_index, active))
                 if set.document.members.len() as u64 != next_index || set.live_count as u64 != active =>
             {
@@ -183,8 +239,26 @@ pub fn fetch_members_on_chain(
                     set.live_count
                 ))
             }
-            _ => Ok(set),
-        });
+            _ => Ok(()),
+        }
+    })
+}
+
+/// Replay every log from `from_block` to `to` until `check` accepts the set, in smaller pages
+/// each time the replay or `check` calls the log incomplete.
+pub(crate) fn read_whole_log(
+    rpc: &mut Rpc,
+    address: &str,
+    from_block: u64,
+    to: u64,
+    rln_identifier: u64,
+    mut check: impl FnMut(&mut Rpc, &DiscoveredMembers) -> Result<(), String>,
+) -> Result<DiscoveredMembers, String> {
+    let mut chunk = FIRST_CHUNK;
+    loop {
+        let logs = scan_logs(rpc, address, from_block, to, &mut chunk)?;
+        let outcome =
+            reconstruct(&logs, rln_identifier).and_then(|set| check(rpc, &set).map(|()| set));
         match outcome {
             Ok(set) => return Ok(set),
             // A public RPC pool can answer a wide eth_getLogs with a silently empty page: smaller
@@ -193,14 +267,14 @@ pub fn fetch_members_on_chain(
                 chunk = (chunk / 2).max(MIN_CHUNK);
             }
             Err(error) if is_incomplete(&error) => {
-                return Err(format!("{error}; {rpc_url} returned partial history even in {chunk}-block pages, use another RPC"));
+                return Err(format!("{error}; {} returned partial history even in {chunk}-block pages, use another RPC", rpc.url));
             }
             Err(error) => return Err(error),
         }
     }
 }
 
-fn scan_logs(
+pub(crate) fn scan_logs(
     rpc: &mut Rpc,
     address: &str,
     from_block: u64,
@@ -242,7 +316,7 @@ pub(crate) mod tests {
 
     /// A JSON-RPC endpoint on loopback. `reply` gives the `result` for a method and its
     /// params. The methods asked are recorded in order, so a test can say what an endpoint was
-    /// asked and what it never was.
+    /// asked and what it never was. A reply of the form `{"error": ..}` is sent as an RPC error.
     pub(crate) fn fake_rpc(
         mut reply: impl FnMut(&str, &Value) -> Value + Send + 'static,
     ) -> (String, Arc<Mutex<Vec<String>>>) {
@@ -285,7 +359,11 @@ pub(crate) mod tests {
                 };
                 seen.lock().unwrap().push(method.to_string());
                 let result = reply(method, &request["params"]);
-                let body = json!({"jsonrpc":"2.0","id":request["id"],"result":result}).to_string();
+                let body = match result.get("error") {
+                    Some(error) => json!({"jsonrpc":"2.0","id":request["id"],"error":error}),
+                    None => json!({"jsonrpc":"2.0","id":request["id"],"result":result}),
+                }
+                .to_string();
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
