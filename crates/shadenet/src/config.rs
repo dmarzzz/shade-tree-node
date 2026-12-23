@@ -102,7 +102,8 @@ pub struct Config {
     pub rln_identifier: String,
     pub slots: Slots,
     pub circuits_dir: Option<PathBuf>,
-    /// Directory for the canopy last-known-good copy and node health. `None` keeps both in memory.
+    /// Directory for the canopy last-known-good copy, node health and the member checkpoint.
+    /// `None` keeps them in memory.
     pub cache_dir: Option<PathBuf>,
     /// Explicit canopy LKG file (overrides `cache_dir` for the canopy).
     pub canopy_cache: Option<PathBuf>,
@@ -483,7 +484,8 @@ fn base_dir(env_key: &str, home_suffix: &[&str], windows_key: &str) -> Option<Pa
     Some(path)
 }
 
-/// `$XDG_CACHE_HOME/shadenet` (or the platform equivalent): canopy LKG and node health.
+/// `$XDG_CACHE_HOME/shadenet` (or the platform equivalent): canopy LKG, node health and
+/// the member checkpoint.
 pub fn default_cache_dir() -> Option<PathBuf> {
     base_dir("XDG_CACHE_HOME", &[".cache"], "LOCALAPPDATA").map(|base| base.join("shadenet"))
 }

@@ -301,19 +301,24 @@ pub fn serialize(
     ))
 }
 
-/// Atomically replace `path` with `body`, owner-only. Used to add or remove a passphrase.
+/// Atomically replace `path` with `body`, owner-only. Used to add or remove a passphrase and for the
+/// member checkpoint. Overlapping calls for one `path` each write a file of their own; the last
+/// rename wins.
 pub fn replace_file(path: &Path, body: &str) -> Result<(), Error> {
     use std::io::Write;
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    // Random, not the process id: that is shared by threads, and by every run in a container.
+    let mut unique = [0u8; 8];
+    getrandom::fill(&mut unique).map_err(|e| Error::Internal(e.to_string()))?;
     let tmp = dir.join(format!(
         ".{}.{}.tmp",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("identity"),
-        std::process::id()
+        hex::encode(unique)
     ));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -322,16 +327,21 @@ pub fn replace_file(path: &Path, body: &str) -> Result<(), Error> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let result = (|| {
-        let mut file = options
-            .open(&tmp)
-            .map_err(|e| Error::Config(format!("write {}: {e}", tmp.display())))?;
-        file.write_all(body.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|e| Error::Config(format!("write {}: {e}", tmp.display())))?;
-        std::fs::rename(&tmp, path)
-            .map_err(|e| Error::Config(format!("replace {}: {e}", path.display())))
-    })();
+    // Until this succeeds the file is not ours to remove.
+    let mut file = options
+        .open(&tmp)
+        .map_err(|e| Error::Config(format!("write {}: {e}", tmp.display())))?;
+    let written = file
+        .write_all(body.as_bytes())
+        .and_then(|()| file.sync_all());
+    // Windows does not rename or remove an open file.
+    drop(file);
+    let result = written
+        .map_err(|e| Error::Config(format!("write {}: {e}", tmp.display())))
+        .and_then(|()| {
+            std::fs::rename(&tmp, path)
+                .map_err(|e| Error::Config(format!("replace {}: {e}", path.display())))
+        });
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -342,6 +352,37 @@ pub fn replace_file(path: &Path, body: &str) -> Result<(), Error> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn replacing_a_file_leaves_the_temporary_files_of_others_alone() {
+        let dir = std::env::temp_dir().join(format!("shadenet-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = || {
+            let mut names: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        // Left by a killed process that had this process id, as in a container.
+        let other = format!(".id.json.{}.tmp", std::process::id());
+        std::fs::write(dir.join(&other), "other").unwrap();
+        let path = dir.join("id.json");
+        for body in ["one", "two"] {
+            replace_file(&path, body).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        }
+        assert_eq!(names(), [other.clone(), "id.json".into()]);
+
+        // A failed replace removes its own temporary file and nothing else.
+        let taken = dir.join("taken");
+        std::fs::create_dir_all(taken.join("full")).unwrap();
+        assert!(replace_file(&taken, "body").is_err());
+        assert_eq!(names(), [other, "id.json".into(), "taken".into()]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn material() -> IdentityMaterial {
         IdentityMaterial {

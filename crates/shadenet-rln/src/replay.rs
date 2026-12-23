@@ -30,6 +30,12 @@ pub const REMOVED: &[&str] = &[
 // views; the check is skipped when the calls do not return a word.
 pub const NEXT_INDEX_SELECTOR: &str = "0xfc7e9c6f";
 pub const ACTIVE_COUNT_SELECTOR: &str = "0x4331ed1f";
+/// `currentRoot()` of StakedReputationSet and PaidAccessSet: the root of the same depth-20 tree the
+/// replay builds, for group id [`CONTRACT_GROUP_ID`].
+pub const CURRENT_ROOT_SELECTOR: &str = "0xfdab463d";
+/// `GROUP_ID` of both contracts. A replay under another identifier has another zero leaf, so its
+/// root cannot be compared with `currentRoot()`.
+pub const CONTRACT_GROUP_ID: u64 = 1;
 
 /// Every membership event topic a reader filters on.
 pub const ALL_TOPICS: &[&str] = &[
@@ -86,13 +92,37 @@ pub fn is_incomplete(error: &str) -> bool {
 }
 
 pub fn reconstruct(logs: &[Value], rln_identifier: u64) -> Result<DiscoveredMembers, String> {
+    reconstruct_onto(&[], logs, rln_identifier)
+}
+
+/// [`reconstruct`] starting from `base`, the slots an earlier replay ended with, so `logs` holds
+/// only the events after it. Nothing here knows whether `base` and `logs` belong to one chain:
+/// the caller checks the result against the contract.
+pub fn reconstruct_onto(
+    base: &[String],
+    logs: &[Value],
+    rln_identifier: u64,
+) -> Result<DiscoveredMembers, String> {
     let id = BigUint::from(rln_identifier);
     let empty = MerkleTree::new(&id, TREE_DEPTH, &[]);
     let zero = fr_to_dec(&empty.zero_value());
     let mut ordered = logs.to_vec();
     ordered.sort_by_key(log_order);
-    let mut members: Vec<String> = Vec::new();
+    let mut members = base.to_vec();
     let mut live: HashMap<String, usize> = HashMap::new();
+    for (slot, member) in members.iter().enumerate() {
+        // Leaves are compared as text, so another spelling of the same number is not the same leaf.
+        if parse_fr(member).map(|field| fr_to_dec(&field)).as_ref() != Ok(member) {
+            return Err(format!(
+                "slot {slot} of the earlier replay is not a canonical leaf"
+            ));
+        }
+        if *member != zero && live.insert(member.clone(), slot).is_some() {
+            return Err(format!(
+                "slot {slot} of the earlier replay repeats a live leaf"
+            ));
+        }
+    }
     for log in &ordered {
         let topics = log
             .get("topics")
@@ -307,6 +337,34 @@ mod tests {
         // A reorg echo (an index already replayed) is tolerated, as before.
         let echo = reconstruct(&[log_v4(111, 0, 1), log_v4(111, 0, 1)], 1).unwrap();
         assert_eq!(echo.document.members.len(), 1);
+    }
+
+    #[test]
+    fn a_replay_in_two_parts_equals_the_replay_in_one() {
+        let logs = vec![
+            log(REGISTERED[0], 111, 1, 0),
+            log(REGISTERED[1], 222, 2, 0),
+            log(REMOVED[2], 111, 3, 0),
+            log(REGISTERED[0], 333, 4, 0),
+            log(REMOVED[0], 222, 5, 0),
+            log(REGISTERED[0], 111, 6, 0),
+        ];
+        let whole = reconstruct(&logs, 1).unwrap();
+        for cut in 0..=logs.len() {
+            let base = reconstruct(&logs[..cut], 1).unwrap().document.members;
+            let parts = reconstruct_onto(&base, &logs[cut..], 1).unwrap();
+            assert_eq!(parts.document.members, whole.document.members, "cut {cut}");
+            assert_eq!(parts.live_count, whole.live_count, "cut {cut}");
+            assert_eq!(parts.root, whole.root, "cut {cut}");
+        }
+        for odd in ["0x6f", "0111", " 111", "", "member"] {
+            assert!(
+                reconstruct_onto(&[odd.to_string()], &[], 1).is_err(),
+                "{odd:?}"
+            );
+        }
+        let twice = ["111".to_string(), "111".to_string()];
+        assert!(reconstruct_onto(&twice, &[], 1).is_err());
     }
 
     #[test]

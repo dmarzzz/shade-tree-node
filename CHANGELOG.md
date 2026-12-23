@@ -4,6 +4,30 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### Rust client: a member refresh reads only new blocks
+
+The client read the staking contract's whole event log again every time its member set was over
+30 seconds old. It now does that once and then continues from the last confirmed read.
+
+- Each read pins a block and asks the contract for `nextIndex()` and `currentRoot()` at that
+  block's hash. If they match the set already held, no log is read. Otherwise the client reads the
+  logs after its checkpoint and compares the result with the same two words.
+- If the checkpoint's block was reorganized away, or the new logs do not add up to the contract's
+  root, the whole log is read again. A set the root did not confirm is never a checkpoint.
+- An endpoint that reports the pinned block missing, gives a malformed block hash, or answers with
+  something that is not a word is an error and the next endpoint is tried. An endpoint that does
+  not accept a block hash in `eth_call`, or a contract without `currentRoot()`, gets the full read
+  by block number as before, on every refresh. Only the errors known clients give for a refused
+  block hash or a revert count as that; any other error fails the endpoint.
+- The checkpoint of a finalized set is kept in the cache directory as `members-<id>.json`, mode
+  0600, so a restart does not read the whole log either. A damaged file or one for another chain,
+  contract or start block is ignored. A wrong one fails the root check and is rebuilt. One that
+  other users could open is replaced, a failed write is tried again at the next refresh, and the
+  file of an unchanged set is renewed every 10,000 blocks.
+- `identity::replace_file` gives each write its own temporary file, so overlapping writes to one
+  path no longer break each other.
+- `shadenet doctor` still reads the whole log. Nodes and the JavaScript client are unchanged.
+
 ### The member lifecycle on a fork of mainnet, in CI (#478 MN1, the last exit criterion)
 
 No contract source and no deployed bytecode changes. Nothing is sent to mainnet by anything here.
