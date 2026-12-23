@@ -62,11 +62,12 @@ pub(crate) struct Head {
     pub(crate) number: u64,
     /// `number` as the endpoint wrote it.
     pub(crate) hex: String,
-    /// `None` when the endpoint gives no usable hash (the `pending` block has none).
+    /// `None` when the endpoint gives no hash (the `pending` block has none).
     pub(crate) hash: Option<String>,
 }
 
 /// The header at `block` (a tag or a hex number), or `None` when the endpoint has no such block.
+/// A hash that is present but malformed is an error.
 pub(crate) fn header(rpc: &mut Rpc, block: &str) -> Result<Option<Head>, String> {
     let header = rpc.call("eth_getBlockByNumber", json!([block, false]))?;
     let Some(hex) = header.get("number").and_then(Value::as_str) else {
@@ -74,14 +75,15 @@ pub(crate) fn header(rpc: &mut Rpc, block: &str) -> Result<Option<Head>, String>
     };
     let number = u64::from_str_radix(hex.trim_start_matches("0x"), 16)
         .map_err(|_| format!("bad block number: {hex}"))?;
+    let hash = match &header["hash"] {
+        Value::Null => None,
+        Value::String(hash) if is_block_hash(hash) => Some(hash.to_ascii_lowercase()),
+        other => return Err(format!("bad block hash: {other}")),
+    };
     Ok(Some(Head {
         number,
         hex: hex.to_string(),
-        hash: header
-            .get("hash")
-            .and_then(Value::as_str)
-            .filter(|hash| is_block_hash(hash))
-            .map(str::to_ascii_lowercase),
+        hash,
     }))
 }
 

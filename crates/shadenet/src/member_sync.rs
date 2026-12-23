@@ -180,7 +180,8 @@ fn contract_state(rpc: &mut Rpc, address: &str, hash: &str) -> Result<ContractSt
 /// True when an `eth_call` by block hash failed because of its form, or because the contract has
 /// no such view. Every other error is a failure, above all one that may mean the endpoint lacks
 /// the block: reading by number instead could answer from another block at the same height. So a
-/// sign of a missing block anywhere in the error outweighs everything else it says.
+/// sign of a missing block anywhere in the error outweighs everything else it says, and only the
+/// errors known clients build for a revert or a refused form count (the tests name the sources).
 fn is_unsupported(error: &str) -> bool {
     const MISSING_BLOCK: [&str; 11] = [
         "-32001",
@@ -195,12 +196,10 @@ fn is_unsupported(error: &str) -> bool {
         "does not exist",
         "not canonical",
     ];
-    const FORM: [&str; 5] = [
-        "unmarshal",
-        "cannot decode",
-        "invalid type",
-        "expected string",
-        "unsupported block",
+    /// geth 1.9.5 and Parity 2.5.13, the block-hash object being the second parameter of `eth_call`.
+    const REFUSED_FORM: [&str; 2] = [
+        "invalid argument 1: hex string without 0x prefix",
+        "invalid params: invalid type: map, expected a block number or 'latest', 'earliest' or 'pending'.",
     ];
     let Some(answer) = error
         .strip_prefix("eth_call: RPC error ")
@@ -208,21 +207,26 @@ fn is_unsupported(error: &str) -> bool {
     else {
         return false;
     };
-    let Some(message) = answer["message"].as_str() else {
+    let (Some(code), Some(message)) = (answer["code"].as_i64(), answer["message"].as_str()) else {
         return false;
     };
-    let message = message.trim().to_ascii_lowercase();
     let text = answer.to_string().to_ascii_lowercase();
-    let has = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
-    if has(&MISSING_BLOCK) {
+    if MISSING_BLOCK.iter().any(|sign| text.contains(sign)) {
         return false;
     }
-    // Older nodes refuse the object form without saying why.
-    let bare = answer["code"] == -32602
-        && answer["data"].is_null()
-        && matches!(message.as_str(), "invalid params" | "invalid argument");
-    // Some nodes name the revert only in `data`.
-    bare || has(&["revert"]) || has(&FORM)
+    let message = message.to_ascii_lowercase();
+    match code {
+        3 | -32000 => message
+            .strip_prefix("execution reverted")
+            .is_some_and(|reason| reason.is_empty() || reason.starts_with(':')),
+        // OpenEthereum and older Nethermind name the revert only in `data`.
+        -32015 => {
+            let data = answer["data"].as_str().unwrap_or_default();
+            message == "vm execution error." && (data == "revert" || data.starts_with("Reverted "))
+        }
+        -32602 => answer["data"].is_null() && REFUSED_FORM.contains(&message.as_str()),
+        _ => false,
+    }
 }
 
 /// The member set of `id` at `block_tag`, read from `base` onwards when that is possible, and the

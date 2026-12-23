@@ -27,6 +27,8 @@ pub(crate) struct Chain {
     drops_next: usize,
     /// The answer to an `eth_call` of these selectors by block hash.
     pub(crate) by_hash: Option<(Vec<&'static str>, Value)>,
+    /// The `hash` of every header, in place of the true one.
+    pub(crate) header_hash: Option<Value>,
     /// No `currentRoot()`.
     rootless: bool,
     /// The chain forks here once the next logs are read.
@@ -97,7 +99,9 @@ impl Chain {
                 if block > self.head {
                     return Value::Null;
                 }
-                json!({"number": format!("0x{block:x}"), "hash": self.hash(block)})
+                let hash = self.header_hash.clone();
+                let hash = hash.unwrap_or_else(|| json!(self.hash(block)));
+                json!({"number": format!("0x{block:x}"), "hash": hash})
             }
             "eth_call" => {
                 let selector = params[0]["data"].as_str().unwrap();
@@ -362,8 +366,35 @@ pub(crate) fn failed_replies() -> Vec<Value> {
         json!({"code": 3, "message": "execution reverted", "data": {"error": "BlockNotFound"}}),
         json!({"code": -32000, "message": "block could not be found", "data": "Reverted 0x"}),
         json!({"code": -32602, "message": "cannot unmarshal object", "data": "header not found"}),
-        // Not an error object at all.
+        // Not an error object at all, or one without an integer code and a message.
         json!("execution reverted"),
+        json!({"message": "execution reverted"}),
+        json!({"code": null, "message": "execution reverted"}),
+        json!({"code": "3", "message": "execution reverted"}),
+        json!({"code": 3.5, "message": "execution reverted"}),
+        json!({"code": 3, "data": "execution reverted"}),
+        json!({"code": 3, "message": ["execution reverted"]}),
+        // A property name is not evidence, whatever it says.
+        json!({"code": -32005, "message": "too many requests", "data": {"revertReason": null}}),
+        json!({"code": -32015, "message": "VM execution error.", "data": {"reverted": "0x"}}),
+        // Rate limits, timeouts and internal errors that use the words of a revert or a refusal.
+        json!({"code": -32005, "message": "rate limited, request reverted to the free tier"}),
+        json!({"code": -32005, "message": "execution reverted"}),
+        json!({"code": -32005, "message": "limit exceeded", "data": "Reverted 0x"}),
+        json!({"code": -32000, "message": "execution timeout, state reverted"}),
+        json!({"code": -32000, "message": "execution reverted_by_proxy after timeout"}),
+        json!({"code": -32015, "message": "VM execution error.", "data": "OutOfGas"}),
+        json!({"code": -32015, "message": "VM execution error."}),
+        json!({"code": -32603, "message": "cannot decode upstream response"}),
+        json!({"code": -32603, "message": "json: cannot unmarshal object into Go value of type string"}),
+        json!({"code": -32603, "message": "invalid type: map, expected string"}),
+        json!({"code": -32603, "message": "internal error", "data": "unsupported block type"}),
+        json!({"code": -32603, "message": "invalid argument 1: hex string without 0x prefix"}),
+        // Invalid parameters, but not said to be the block, or not a text any client is known for.
+        json!({"code": -32602, "message": "invalid params"}),
+        json!({"code": -32602, "message": "invalid argument"}),
+        json!({"code": -32602, "message": "invalid argument 0: hex string without 0x prefix"}),
+        json!({"code": -32602, "message": "invalid argument 1: json: cannot unmarshal object into Go value of type string"}),
     ];
     let malformed = [
         Value::Null,
@@ -404,14 +435,66 @@ fn a_failed_read_by_hash_is_never_read_by_number_instead() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Header hashes that are neither a hash nor absent.
+pub(crate) fn malformed_hashes() -> Vec<Value> {
+    vec![
+        json!(7),
+        json!(false),
+        json!({}),
+        json!(""),
+        json!("0x"),
+        json!(format!("0x{:063x}", 1)),
+        json!(format!("{:064x}", 1)),
+        json!(format!("0x{}", "zz".repeat(32))),
+    ]
+}
+
+#[test]
+fn a_malformed_header_hash_is_an_error_and_an_absent_one_is_not() {
+    let endpoint = Endpoint::new(staked(500));
+    let mut wrong = Vec::new();
+    for hash in malformed_hashes() {
+        endpoint.change(|chain| chain.header_hash = Some(hash.clone()));
+        let (result, _, scans) = endpoint.sync(None);
+        if result.is_ok() || !scans.is_empty() {
+            wrong.push(hash.to_string());
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_eq!(endpoint.chain.lock().unwrap().calls_by_number, 0);
+
+    endpoint.change(|chain| chain.header_hash = Some(Value::Null));
+    let (set, checkpoint) = endpoint.sync(None).0.unwrap();
+    endpoint.assert_true_set(&set);
+    assert!(checkpoint.is_none());
+}
+
 #[test]
 fn a_set_the_root_cannot_confirm_is_read_whole_and_not_checkpointed() {
-    // An endpoint that refuses the block-hash form is read by number throughout, as before.
+    // An endpoint that refuses the block-hash form, or reports a revert, is read by number
+    // throughout, as before. Each error is what the source of the named client builds.
     for error in [
-        json!({"code": -32602, "message": "invalid params"}),
-        json!({"code": -32602, "message": "invalid argument 1: json: cannot unmarshal object into Go value of type string"}),
+        // geth v1.9.5, the last without EIP-1898: rpc/json.go parseArgumentArray around the
+        // error of rpc/types.go BlockNumber.UnmarshalJSON (common/hexutil ErrMissingPrefix).
+        json!({"code": -32602, "message": "invalid argument 1: hex string without 0x prefix"}),
+        // Parity v2.5.13, before EIP-1898: rpc/src/v1/types/block_number.rs `expecting`, in the
+        // "Invalid params: {}." of jsonrpc-core 14.0.3 Params::parse.
+        json!({"code": -32602, "message": "Invalid params: invalid type: map, expected a block number or 'latest', 'earliest' or 'pending'."}),
+        // geth internal/ethapi/errors.go newRevertError; erigon v2.60.10 ethapi NewRevertError;
+        // nethermind master EthRpcModule.TransactionExecutor.cs CreateResultWrapper.
         json!({"code": 3, "message": "execution reverted", "data": "0x"}),
+        json!({"code": 3, "message": "execution reverted: no such view", "data": "0x08c379a0"}),
+        // reth v1.9.0 rpc-eth-types/src/error/mod.rs RevertError: no data for an empty revert.
+        json!({"code": 3, "message": "execution reverted"}),
+        // geth v1.9.15 internal/ethapi/api.go Call: an empty revert is a plain error.
+        json!({"code": -32000, "message": "execution reverted"}),
+        // besu 24.12.0 RpcErrorType.REVERT_ERROR, with JsonRpcError.getMessage adding the reason.
+        json!({"code": -32000, "message": "Execution reverted", "data": "0x"}),
+        json!({"code": -32000, "message": "Execution reverted: no such view", "data": "0x08c379a0"}),
+        // OpenEthereum v3.0.0 rpc/src/v1/helpers/errors.rs `vm`.
         json!({"code": -32015, "message": "VM execution error.", "data": "Reverted 0x"}),
+        // nethermind 1.25.4 and 1.31.0 Evm/TransactionSubstate.cs: a revert without output.
+        json!({"code": -32015, "message": "VM execution error.", "data": "revert"}),
     ] {
         let selectors = vec![NEXT_INDEX_SELECTOR, CURRENT_ROOT_SELECTOR];
         let endpoint = Endpoint::new(Chain {

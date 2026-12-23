@@ -14,10 +14,11 @@ The client read the staking contract's whole event log again every time its memb
   logs after its checkpoint and compares the result with the same two words.
 - If the checkpoint's block was reorganized away, or the new logs do not add up to the contract's
   root, the whole log is read again. A set the root did not confirm is never a checkpoint.
-- An endpoint that reports the pinned block missing, or answers with something that is not a word,
-  is an error and the next endpoint is tried. An endpoint that does not accept a block hash in
-  `eth_call`, or a contract without `currentRoot()`, gets the full read by block number as before,
-  on every refresh.
+- An endpoint that reports the pinned block missing, gives a malformed block hash, or answers with
+  something that is not a word is an error and the next endpoint is tried. An endpoint that does
+  not accept a block hash in `eth_call`, or a contract without `currentRoot()`, gets the full read
+  by block number as before, on every refresh. Only the errors known clients give for a refused
+  block hash or a revert count as that; any other error fails the endpoint.
 - The checkpoint of a finalized set is kept in the cache directory as `members-<id>.json`, mode
   0600, so a restart does not read the whole log either. A damaged file or one for another chain,
   contract or start block is ignored. A wrong one fails the root check and is rebuilt. One that

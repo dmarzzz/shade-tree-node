@@ -3077,6 +3077,17 @@ mod tests {
                 }
             }
         }
+        for hash in crate::member_sync::tests::malformed_hashes() {
+            bad.change(|chain| {
+                chain.by_hash = None;
+                chain.header_hash = Some(hash.clone());
+            });
+            let (client, key) = reading(&[&bad.url, &good.url], None);
+            let set = client.fetch_members(&key).await.unwrap();
+            if !set.document.members.contains(&"44".to_string()) {
+                wrong.push(format!("header hash {hash}"));
+            }
+        }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         let bad = bad.chain.lock().unwrap();
         assert_eq!((bad.calls_by_number, bad.scans.len()), (0, 0));

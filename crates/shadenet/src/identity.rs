@@ -331,13 +331,17 @@ pub fn replace_file(path: &Path, body: &str) -> Result<(), Error> {
     let mut file = options
         .open(&tmp)
         .map_err(|e| Error::Config(format!("write {}: {e}", tmp.display())))?;
-    let result = (|| {
-        file.write_all(body.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|e| Error::Config(format!("write {}: {e}", tmp.display())))?;
-        std::fs::rename(&tmp, path)
-            .map_err(|e| Error::Config(format!("replace {}: {e}", path.display())))
-    })();
+    let written = file
+        .write_all(body.as_bytes())
+        .and_then(|()| file.sync_all());
+    // Windows does not rename or remove an open file.
+    drop(file);
+    let result = written
+        .map_err(|e| Error::Config(format!("write {}: {e}", tmp.display())))
+        .and_then(|()| {
+            std::fs::rename(&tmp, path)
+                .map_err(|e| Error::Config(format!("replace {}: {e}", path.display())))
+        });
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
