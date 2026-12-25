@@ -4,6 +4,23 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### A log window refused with its cap in the error's data is paged smaller
+
+A member-set read asks for `eth_getLogs` in 10,000-block windows and halves the window when the
+endpoint says it is too wide. The RPC clients kept only the `message` of a JSON-RPC error, and
+Tenderly's public gateway answers a wide window with the message `invalid params` and names the
+cap (1,400 blocks without a key, measured 2026-12-20) only in `data`. The read then failed
+outright with `eth_getLogs: invalid params`: on a node it ends the read, and a node whose first
+read fails exits. With the record's two Sepolia endpoints this happens whenever the first one
+throttles a single page of the scan, because the call moves to Tenderly.
+
+- The Rust RPC client (`crates/shadenet-service/src/rpc.rs`) and the JS one
+  (`packages/node/lib/rpc-safety.mjs`) put a prose `data` after the message, up to 300
+  characters. Revert data and structured data are left out.
+- The range-cap list gains ethPandaOps' `getLogs request exceeded max allowed range` (30,000
+  blocks, measured 2026-12-20), which neither matcher recognised.
+- `testdata/log-range-errors.json` carries both texts for the Rust and JS matchers.
+
 ### The member lifecycle on a fork of mainnet, in CI (#478 MN1, the last exit criterion)
 
 No contract source and no deployed bytecode changes. Nothing is sent to mainnet by anything here.

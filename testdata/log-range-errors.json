@@ -20,7 +20,9 @@
     { "text": "You can make eth_getLogs requests with up to a 10 block range. Based on your parameters, this block range should work: [0x195fee8, 0x195fef1]", "from": "Blast API (eth-mainnet.public.blastapi.io), mainnet, measured 2026-12-11; sent with HTTP 400" },
     { "text": "Block range too large: maximum allowed is 50 blocks on your current plan. Upgrade your subscription at https://nodies.app/pricing for larger ranges.", "from": "Nodies (ethereum-public.nodies.app), mainnet, measured 2026-12-11" },
     { "text": "Invalid eth_getLogs request. 'fromBlock'-'toBlock' range too large. Max range: 800", "from": "cloudflare-eth.com, mainnet, measured 2026-12-11" },
-    { "text": "block range greater than 2000 max", "from": "Flashbots Protect (rpc.flashbots.net), mainnet, measured 2026-12-11; sent with HTTP 400" }
+    { "text": "block range greater than 2000 max", "from": "Flashbots Protect (rpc.flashbots.net), mainnet, measured 2026-12-11; sent with HTTP 400" },
+    { "text": "invalid params: Block range too large: maximum 1400 blocks without an access key. Try [0xb4c87a, 0xb4cdf2], or use an access key for larger ranges.", "from": "Tenderly public gateway (sepolia.gateway.tenderly.co), Sepolia, measured 2026-12-20 at a 10,000-block window: code -32602, message \"invalid params\", the cap only in error.data; the text here is message and data as the RPC clients join them" },
+    { "text": "getLogs request exceeded max allowed range", "from": "ethPandaOps (rpc.sepolia.ethpandaops.io), Sepolia, measured 2026-12-20 at a 50,000-block window (the cap was 30,000): code -32012" }
   ],
   "broadByDesign": [
     { "text": "Rate limit exceeded", "from": "eth.merkle.io, mainnet, measured 2026-12-11; a burst limit, matched through the bare Infura needle 'limit exceeded'. The caller halves and retries, which is harmless." },
