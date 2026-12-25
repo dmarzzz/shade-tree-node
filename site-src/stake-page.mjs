@@ -149,6 +149,14 @@ function faucetSection() {
             </details>`;
 }
 
+// The page has no RPC of its own (the site's CSP allows connections to its own origin only), so
+// every chain read it makes goes through the wallet: the balance of the connected address, and
+// the status of this identity's leaf (site-src/stake.mjs readBalance, readMember). The wallet's
+// RPC provider therefore sees the visitor's IP address, the wallet address and the leaf in one
+// place, as soon as the wallet connects and before any stake is sent. The row is short because
+// this section has to fit a phone screen whole.
+const WALLET_RPC_LEARNS = "Your IP address, your address, the identity commitment, the bond and the time. This page looks up the identity's leaf through that RPC.";
+
 const detailsLink = `<a class="more-link" href="#details" data-go="details">Leave and details</a>`;
 
 export function renderStakePage({ clientRelease = CLIENT_RELEASE } = {}) {
@@ -355,7 +363,7 @@ ${siteNav("stake", { indent: "  " })}
               <summary>What each party learns</summary>
               <dl class="ledger">
                 <div><dt>This page</dt> <dd>The identity commitment you paste, which it hands only to your wallet.</dd></div>
-                <div><dt>Your wallet and its RPC</dt> <dd>Your address, the identity commitment, the bond and the time.</dd></div>
+                <div><dt>Your wallet and its RPC</dt> <dd>${esc(WALLET_RPC_LEARNS)}</dd></div>
                 <div><dt>Shade Tree nodes</dt> <dd>A valid proof, the destination host, timing and byte counts. They cannot tell which member sent it.</dd></div>
                 <div><dt>The destination</dt> <dd>A Shade Tree node's address, never yours.</dd></div>
               </dl>
