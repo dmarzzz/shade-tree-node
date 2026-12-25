@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -166,10 +167,15 @@ struct Node {
 
 impl Node {
     fn spawn(sink: &Sink, env: &[(&str, &str)]) -> Self {
+        // One directory per node. The tests in this file run in parallel and share one sink, and a
+        // node that drops removes its directory: with a shared name, that took the member and
+        // identity files from under a node another test had just started.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "shadenet-node-session-{}-{}",
+            "shadenet-node-session-{}-{}-{}",
             std::process::id(),
-            sink.port
+            sink.port,
+            NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let members = dir.join("members.json");
