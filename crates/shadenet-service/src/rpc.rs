@@ -23,6 +23,8 @@ const RETRY_BUDGET_MS: u64 = 30_000;
 /// A reply larger than this is refused before it is buffered: a member-event page of the
 /// largest chunk is a few MiB, a proof a few KiB, so a bigger body is an RPC gone wrong.
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// How much of a JSON-RPC error's `data` text is kept beside its message.
+const ANSWER_DATA_CHARS: usize = 300;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -88,6 +90,21 @@ fn retryable(code: i64, message: &str) -> bool {
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+}
+
+/// What a JSON-RPC error says: its `message`, then its `data` when that is prose. Some
+/// providers put the reason only there: Tenderly refuses a wide `eth_getLogs` with the message
+/// `invalid params` and names the block-range cap in `data`, so a caller that halves its page
+/// on a range cap has to see both. Revert data (hex) and structured data are left out.
+fn answer_text(error: &Value) -> String {
+    let message = error["message"].as_str().unwrap_or("JSON-RPC error");
+    match error["data"].as_str().map(str::trim) {
+        Some(data) if !data.is_empty() && !data.starts_with("0x") => {
+            let data: String = data.chars().take(ANSWER_DATA_CHARS).collect();
+            format!("{message}: {data}")
+        }
+        _ => message.to_string(),
+    }
 }
 
 fn jitter_ms() -> u64 {
@@ -289,10 +306,7 @@ impl Rpc {
             return Err(Error::Answer {
                 method: method.to_string(),
                 code: error["code"].as_i64().unwrap_or(0),
-                message: error["message"]
-                    .as_str()
-                    .unwrap_or("JSON-RPC error")
-                    .to_string(),
+                message: answer_text(error),
             });
         }
         json.get("result")
@@ -314,6 +328,36 @@ mod tests {
         assert!(retryable(0, "header not found"));
         assert!(!retryable(3, "execution reverted: NotMember"));
         assert!(!retryable(-32602, "invalid params"));
+    }
+
+    #[test]
+    fn an_answer_keeps_the_reason_a_provider_puts_in_data() {
+        // Tenderly's public Sepolia gateway, measured 2026-12-20, for a 10,000-block window.
+        let tenderly = json!({
+            "code": -32602,
+            "message": "invalid params",
+            "data": "Block range too large: maximum 1400 blocks without an access key. Try [0xb4c87a, 0xb4cdf2], or use an access key for larger ranges.",
+        });
+        let text = answer_text(&tenderly);
+        assert!(text.starts_with("invalid params: Block range too large: maximum 1400 blocks"));
+        assert!(
+            !retryable(-32602, &text),
+            "a range cap is an answer: the caller pages smaller, the client does not fail over"
+        );
+        // revert data and structured data stay out; a missing message keeps its placeholder
+        assert_eq!(
+            answer_text(&json!({"code": 3, "message": "execution reverted", "data": "0x08c379a0"})),
+            "execution reverted"
+        );
+        assert_eq!(
+            answer_text(
+                &json!({"message": "getLogs request exceeded max allowed range", "data": {"details": {"maxAllowedRange": 30000}}})
+            ),
+            "getLogs request exceeded max allowed range"
+        );
+        assert_eq!(answer_text(&json!({"code": -32000})), "JSON-RPC error");
+        let long = json!({"message": "m", "data": "x".repeat(5000)});
+        assert_eq!(answer_text(&long).len(), 3 + ANSWER_DATA_CHARS);
     }
 
     #[test]

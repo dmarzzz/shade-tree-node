@@ -23,6 +23,7 @@ import {
   rpcTimeoutMs,
   txReceiptTimeoutMs,
   waitForTransactionReceipt,
+  rpcAnswerText,
 } from "./rpc-safety.mjs";
 
 assert.equal(isLoopbackRpcUrl("http://127.0.0.1:8545"), true);
@@ -168,6 +169,22 @@ assert.deepEqual(calls, ["up.example"], "the next call starts at the endpoint th
 calls.length = 0;
 await assert.rejects(jsonRpcCall("https://revert.example,https://up.example", "eth_call", [], { fetchImpl: flaky }), /execution reverted/);
 assert.deepEqual(calls, ["revert.example"], "an execution revert is an answer, not an outage");
+// A reason the provider puts only in error.data reaches the caller (Tenderly's range cap, measured
+// 2026-12-20); revert data and structured data do not.
+assert.equal(rpcAnswerText({ code: -32602, message: "invalid params", data: "Block range too large: maximum 1400 blocks without an access key." }), "invalid params: Block range too large: maximum 1400 blocks without an access key.");
+assert.equal(rpcAnswerText({ code: 3, message: "execution reverted", data: "0x08c379a0" }), "execution reverted");
+assert.equal(rpcAnswerText({ message: "getLogs request exceeded max allowed range", data: { details: { maxAllowedRange: 30000 } } }), "getLogs request exceeded max allowed range");
+assert.equal(rpcAnswerText({ code: -32000 }), "JSON-RPC error");
+assert.equal(rpcAnswerText({ message: "m", data: "x".repeat(5000) }).length, 3 + 300);
+// the cut counts characters, not UTF-16 units, and never leaves half of a surrogate pair
+const astral = rpcAnswerText({ message: "m", data: `a${"\u{1F512}".repeat(5000)}` });
+assert.equal([...astral].length, 3 + 300);
+assert.equal(astral.isWellFormed(), true);
+const capped = async (url, options) => {
+  const body = JSON.parse(options.body);
+  return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: -32602, message: "invalid params", data: "Block range too large: maximum 1400 blocks without an access key." } }), { status: 200 });
+};
+await assert.rejects(jsonRpcCall("https://capped.example", "eth_getLogs", [], { fetchImpl: capped }), /invalid params: Block range too large: maximum 1400 blocks/);
 await assert.rejects(
   jsonRpcCall("https://down.example/k1,https://down.example/k2", "eth_chainId", [], { fetchImpl: flaky }),
   (error) => /all 2 RPC endpoints failed/.test(error.message) && !error.message.includes("k1"),

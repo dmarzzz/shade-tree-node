@@ -197,6 +197,20 @@ function retryableRpcError(error) {
   return /rate|limit|too many|unavailable|header not found|timeout|busy|overload/i.test(String(error?.message || ""));
 }
 
+// What a JSON-RPC error says: its message, then its `data` when that is prose. Some providers put
+// the reason only there: Tenderly refuses a wide eth_getLogs with the message "invalid params" and
+// names the block-range cap in `data`, so the pager (isLogRangeError) has to see both. Revert data
+// (hex) and structured data are left out. Twin of answer_text in crates/shadenet-service/src/rpc.rs.
+const RPC_ANSWER_DATA_CHARS = 300;
+export function rpcAnswerText(error) {
+  const message = typeof error?.message === "string" && error.message ? error.message : "JSON-RPC error";
+  const data = typeof error?.data === "string" ? error.data.trim() : "";
+  if (!data || data.startsWith("0x")) return message;
+  // Cut by UTF-16 units before counting characters: the reply body has no size cap here, and
+  // spreading a multi-megabyte `data` into an array to keep 300 characters of it would not be bounded.
+  return `${message}: ${[...data.slice(0, 2 * RPC_ANSWER_DATA_CHARS)].slice(0, RPC_ANSWER_DATA_CHARS).join("")}`;
+}
+
 // A small raw JSON-RPC call used both by the root provider and by the bounded ethers bootstrap.
 // The AbortSignal covers connection, response headers and response-body decoding. With several
 // configured endpoints, a transport failure, timeout, HTTP error, malformed body or retryable
@@ -271,7 +285,7 @@ async function jsonRpcCallOne(url, method, params, { timeoutMs, fetchImpl, id, r
     break;
   }
   if (json?.error) {
-    const error = new Error(`${method}: ${json.error.message || "JSON-RPC error"}`);
+    const error = new Error(`${method}: ${rpcAnswerText(json.error)}`);
     error.code = json.error.code;
     error.rpcAnswer = true;
     throw error;

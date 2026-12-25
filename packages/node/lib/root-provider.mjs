@@ -369,6 +369,7 @@ export const LOG_RANGE_ERROR_PATTERNS = [
   /query timeout/i,                                // geth: a too-wide scan timing out server side
   /limited to (?:a )?[\d,]+(?: - [\d,]+)? (?:blocks? )?range/i, // QuickNode "a 10,000 blocks range", 1RPC "0 - 50 blocks range"
   /ranges? over [\d,]+ blocks/i,                   // dRPC
+  /max allowed range/i,                            // ethPandaOps "getLogs request exceeded max allowed range"
   // A limit counts only when the RANGE is what is limited: "gas exceeds limit of 30000000" or a
   // request quota must fail over, not page smaller.
   /range (?:[\d,]+ )?(?:is over|exceeds) limit/i,  // Tatum "range is over limit of 100", MEV Blocker "range 49999 exceeds limit of 10000"
