@@ -4,6 +4,22 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### The Get access page says what the wallet's RPC sees, and the hero link reads "Get access" (#478 MN1)
+
+Three sentences taken out of the chain table change (#504) so that it changed no wording on the
+live Sepolia pages. They are the only visible change here.
+
+- "What each party learns", row "Your wallet and its RPC": "Your IP address, your address, the
+  identity commitment, the bond and the time. This page looks up the identity's leaf through that
+  RPC." It read "Your address, the identity commitment, the bond and the time." The page has no RPC
+  of its own, so the balance and the leaf's status are both read through the wallet, and that
+  provider sees the visitor's IP address beside them as soon as the wallet connects.
+- When a wallet does not have the chain, the status line names the record's RPC endpoint before the
+  wallet is asked to add the chain with it: "The wallet does not have Sepolia. It will ask to add
+  it with the network record's RPC endpoint, HOST."
+- The landing page's hero link to the page reads "Get access" in place of "Stake on Sepolia".
+- No baseline was regenerated. The Linux `home-hero` baselines still show "Stake on Sepolia".
+
 ### A log window refused with its cap in the error's data is paged smaller
 
 A member-set read asks for `eth_getLogs` in 10,000-block windows and halves the window when the
@@ -137,11 +153,8 @@ No contract source and no deployed bytecode changes. Nothing is sent to mainnet 
   fixture record (the committed record with its chain id and RPC swapped) to prove it shows ETH,
   mainnet explorer links and no faucets.
 - Not changed: no sentence on the built Sepolia pages. The research preview statement and the
-  banner still say Sepolia, the landing page's hero link still reads "Stake on Sepolia", and the
-  live member count still reads the `sepolia` data route. These wait on decisions tracked in #478.
-  "What each party learns" does not yet say that the page reads the member's leaf and the balance
-  through the wallet's RPC, which therefore sees the visitor's IP address beside them; that row is
-  proposed separately.
+  banner still say Sepolia, and the live member count still reads the `sepolia` data route. These
+  wait on decisions tracked in #478. The hero link and the wallet RPC row are in the entry above.
 
 ### Contract assurance prep for the mainnet review: Slither, behaviour pins, gas snapshot, audit scope (#478 MN3)
 
