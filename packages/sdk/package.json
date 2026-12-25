@@ -26,7 +26,7 @@
   "dependencies": {
     "@noble/curves": "2.4.0",
     "@noble/hashes": "2.4.0",
-    "ethers": "^6.17.0",
+    "ethers": "^6.18.0",
     "poseidon-lite": "^0.3.0",
     "rlnjs": "^3.3.0",
     "snarkjs": "0.7.6",
