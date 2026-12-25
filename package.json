@@ -89,7 +89,7 @@
     "c8": "^12.0.0",
     "esbuild": "^0.28.2",
     "eslint": "^10.17.0",
-    "globals": "^17.14.0"
+    "globals": "^17.15.1"
   },
   "overrides": {
     "circom_tester": "0.0.24",
