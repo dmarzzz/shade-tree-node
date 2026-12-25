@@ -43,7 +43,9 @@ node deploy/v4/preflight.mjs \
 
 The deploy form omits `--allow-pending`. It requires `status: "live"`, every pin/root, a valid
 Elder identity, at least one byte-verified artifact, and no floating ref. For
-`public-stake-v1` it verifies Sepolia chain ID, deployment receipt/block, constructor parameters,
+`public-stake-v1` it verifies that the record's chain ID is one the profile allows (Sepolia or
+Ethereum mainnet, `packages/node/lib/stake-profiles.mjs`) and that the RPC reports exactly that
+chain, then the deployment receipt/block, constructor parameters,
 tier bonds, allowed limits, unbonding, and the normalized runtime bytecode of the set, hasher,
 withdrawal wrapper, Groth16 verifier, and linked Poseidon libraries. The operator role repeats
 this full check through its exact runtime RPC before any target is changed:

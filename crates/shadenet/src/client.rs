@@ -183,6 +183,9 @@ struct MemberKey {
     rpc_urls: Vec<String>,
     from_block: u64,
     block_tag: String,
+    /// The chain the set is on when it is the record's own (`None` for any other set, whose
+    /// chain the record does not name). An endpoint that reports another chain is skipped.
+    chain_id: Option<u64>,
 }
 
 /// Counters exported by [`Client::metrics`] and the proxy's metrics endpoint.
@@ -977,6 +980,7 @@ impl Client {
                 .or_else(|| self.staking.as_ref().map(|p| p.deploy_block))
                 .unwrap_or(0),
             block_tag: self.block_tag(),
+            chain_id: self.staking.as_ref().map(|p| p.chain_id),
         }))
     }
 
@@ -987,14 +991,16 @@ impl Client {
         let result = tokio::task::spawn_blocking(move || {
             // ADR 0012: try every RPC endpoint in the record's order; the first complete member set
             // wins. A pool that drops history fails closed in `leaves` and the next endpoint is tried.
+            // So is an endpoint on another chain than the record's, before a log is read from it.
             let mut failures = Vec::new();
             for rpc_url in &request.rpc_urls {
-                match leaves::fetch_members(
+                match leaves::fetch_members_on_chain(
                     rpc_url,
                     &request.contract,
                     request.from_block,
                     &request.block_tag,
                     rln_identifier,
+                    request.chain_id,
                 ) {
                     Ok(set) => return Ok(set),
                     Err(error) => {
@@ -2822,6 +2828,7 @@ mod tests {
         assert_eq!(key.rpc_urls, record.rpc_urls);
         assert_eq!(key.from_block, record.deploy_block);
         assert_eq!(key.block_tag, "finalized");
+        assert_eq!(key.chain_id, Some(record.chain_id));
         assert_eq!(client.epoch_seconds(), record.rate_policy.epoch_seconds);
         // The tier stays what it was off the zero-configuration path: the identity file's, else 8.
         assert_eq!(client.tier(), crate::profile::LEGACY_DEFAULT_LIMIT);
@@ -2858,6 +2865,8 @@ mod tests {
         assert_eq!(key.rpc_urls, vec!["https://rpc.example".to_string()]);
         assert_eq!(key.from_block, record.deploy_block);
         assert_eq!(key.block_tag, "finalized");
+        // An RPC of one's own for the record's set still has to be on the record's chain.
+        assert_eq!(key.chain_id, Some(11_155_111));
         assert_eq!(client.epoch_seconds(), 60);
         assert_eq!(client.tier(), crate::profile::LEGACY_DEFAULT_LIMIT);
 
@@ -2873,8 +2882,45 @@ mod tests {
         let key = client.member_key(None).unwrap().unwrap();
         assert_eq!(key.from_block, 0);
         assert_eq!(key.block_tag, "latest");
+        assert_eq!(key.chain_id, None);
         assert_eq!(client.epoch_seconds(), 60);
         assert_eq!(client.tier(), crate::profile::LEGACY_DEFAULT_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn an_rpc_on_another_chain_is_skipped_for_the_next_one() {
+        // #478 MN1: the record's set is read on the record's chain. The first endpoint here
+        // serves mainnet: it is asked for its chain id and nothing else, and the next is read.
+        use crate::leaves::tests::empty_set_on;
+        let record_chain = crate::Network::bundled("sepolia")
+            .unwrap()
+            .public_profile()
+            .unwrap()
+            .chain_id;
+        let (mainnet, mainnet_asked) = empty_set_on(serde_json::json!("0x1"));
+        let (sepolia, sepolia_asked) =
+            empty_set_on(serde_json::json!(format!("0x{record_chain:x}")));
+        let client = pinned(|builder| builder.rpc_url(Some(format!("{mainnet},{sepolia}"))));
+        let key = client.member_key(None).unwrap().unwrap();
+        assert_eq!(key.chain_id, Some(record_chain));
+        let set = client.fetch_members(&key).await.unwrap();
+        assert_eq!(set.live_count, 0);
+        assert_eq!(*mainnet_asked.lock().unwrap(), ["eth_chainId"]);
+        assert_eq!(
+            sepolia_asked.lock().unwrap()[..2],
+            ["eth_chainId", "eth_getBlockByNumber"]
+        );
+
+        // No endpoint on the record's chain: the read fails and says what each one reported.
+        let (holesky, holesky_asked) = empty_set_on(serde_json::json!("0x4268"));
+        let client = pinned(|builder| builder.rpc_url(Some(format!("{mainnet},{holesky}"))));
+        let key = client.member_key(None).unwrap().unwrap();
+        let error = client.fetch_members(&key).await.unwrap_err().to_string();
+        assert!(
+            error.contains("reports chain id 1,") && error.contains("reports chain id 17000,"),
+            "{error}"
+        );
+        assert_eq!(*holesky_asked.lock().unwrap(), ["eth_chainId"]);
     }
 
     #[test]

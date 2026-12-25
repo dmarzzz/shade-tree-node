@@ -37,7 +37,8 @@ import net from "node:net";
 import { Transform } from "node:stream";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { readFile } from "node:fs/promises";
-import { watch, existsSync, readFileSync, writeFileSync, renameSync } from "node:fs";
+import nodeFs, { watch, existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { verifyEnvelope, loadGroupOnchain, loadGroup, currentEpoch, EPOCH_SECONDS, MEMBERS_PATH, getArtifactSet } from "../lib/semaphore.mjs";
@@ -858,7 +859,30 @@ export function assertUniqueJsonKeys(text) {
   }
 }
 
-export function makeSpentStatePersister(spentSet, { path, fs = { readFileSync, writeFileSync, renameSync } } = {}) {
+function writeSpentSnapshot(fs, path, body) {
+  const parent = dirname(path);
+  const tmp = join(parent, `.spent-${randomUUID()}.tmp`);
+  const file = fs.openSync(tmp, "wx", 0o600);
+  try {
+    try {
+      fs.writeFileSync(file, body);
+      fs.fsyncSync(file);
+    } finally {
+      fs.closeSync(file);
+    }
+    fs.renameSync(tmp, path);
+  } catch (error) {
+    fs.rmSync(tmp, { force: true });
+    throw error;
+  }
+  // Unix filesystems persist the directory entry separately from the file contents.
+  if (process.platform !== "win32") {
+    const dir = fs.openSync(parent, "r");
+    try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
+  }
+}
+
+export function makeSpentStatePersister(spentSet, { path, fs = nodeFs } = {}) {
   let lastWritten = "";
   function load() {
     if (!path) return 0;
@@ -880,12 +904,11 @@ export function makeSpentStatePersister(spentSet, { path, fs = { readFileSync, w
     const body = JSON.stringify(spentSet.exportState(), (key, value) => (key === "savedAt" ? undefined : value));
     if (body === lastWritten) return false;
     try {
-      const tmp = `${path}.tmp`;
-      fs.writeFileSync(tmp, body, { mode: 0o600 });
-      fs.renameSync(tmp, path);
+      writeSpentSnapshot(fs, path, body);
       lastWritten = body;
       return true;
     } catch (error) {
+      lastWritten = "";
       log.warn("spent set snapshot write failed", { errorType: error?.name || "Error" });
       return false;
     }

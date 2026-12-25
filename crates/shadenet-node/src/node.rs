@@ -195,8 +195,19 @@ impl ShadeNode {
                     .map_err(|message| Error::Setting {
                         name: "SHADE_TREE_RPC_URL",
                         message,
-                    })?,
+                    })?
+                    // the root reader, the light provider and the slasher share this client:
+                    // each endpoint must report the chain the record names (or, with no
+                    // record, the one SHADE_TREE_CHAIN_ID names) before it serves any
+                    .bind_chain(config.bound_chain()),
                 );
+                if let Some((chain, source)) = config.bound_chain_and_source() {
+                    tracing::info!(
+                        chain,
+                        source,
+                        "RPC endpoints are bound to one chain: each must report it before it serves anything"
+                    );
+                }
                 rpc = Some(Arc::clone(&client));
                 let provider = match &chain_config.provider {
                     ProviderConfig::Node => Provider::Node,
@@ -480,7 +491,7 @@ impl ShadeNode {
         if let Some(sessions) = &shared.sessions {
             background.spawn(Arc::clone(&sessions.books).sweep());
         }
-        background.spawn(async move { spent.flush_periodically().await });
+        background.spawn(spent.flush_periodically());
         if let Some(counter) = telemetry_counter {
             background.spawn(counter.flush_periodically());
         }
@@ -556,6 +567,12 @@ impl ShadeNode {
             tracing::info!(
                 bytes_per_second = rate,
                 "bandwidth cap: ON across every tunnel, both directions (SHADE_TREE_BANDWIDTH_BYTES_PER_SECOND)"
+            );
+        }
+        if let Some(max) = shared.config.egress_jitter() {
+            tracing::info!(
+                max_ms = max.as_millis() as u64,
+                "egress response jitter: ON, each tunnel waits a random 0..max before its first response bytes (SHADE_TREE_EGRESS_JITTER_MS)"
             );
         }
         if let Some(status) = &status_file {
@@ -669,7 +686,7 @@ impl ShadeNode {
             while connections.join_next().await.is_some() {}
         })
         .await;
-        shared.spent.flush();
+        shared.spent.flush().await;
         if let Some(mut tor) = tor_child {
             if outcome.is_ok() {
                 tor.stop().await;
@@ -1175,6 +1192,7 @@ async fn serve(
         shared.cap.clone(),
         None,
         Arc::clone(&shared.traffic),
+        tunnel::draw_response_jitter(shared.config.egress_jitter(), shared.config.idle_timeout()),
     )
     .await;
     count_close(&shared, close);
@@ -1523,6 +1541,7 @@ async fn ticket_spend(
         shared.cap.clone(),
         Some(cancel),
         Arc::clone(&shared.traffic),
+        tunnel::draw_response_jitter(shared.config.egress_jitter(), shared.config.idle_timeout()),
     )
     .await;
     count_close(shared, close);

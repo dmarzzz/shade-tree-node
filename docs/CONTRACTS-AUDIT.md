@@ -442,31 +442,70 @@ one-argument form), `slash(.., limit, ..)` ~0.92M, `initiateExit` ~0.92M, `withd
 `RateCommitmentHasher.commitmentOf(s, limit)` ~55.8k. Live Sepolia rln-v4: register 1,283,077 /
 921,848 gas, slash 919,847 gas at ~1.0 gwei.
 
-Static analysis: run `slither .` if installed (see section 6). A `slither.config.json` is
-committed at the repo root: it forces the Foundry framework (so solc 0.8.24 from
-`foundry.toml` is used), excludes dependencies, and filters `node_modules`, `lib`, `test`,
-and the machine-generated `RlnGroth16Verifier.sol` / `PoseidonT2.sol` / `PoseidonT3.sol`
+Static analysis: Slither runs in CI (`.github/workflows/contract-assurance.yml`) and its
+result is triaged in section 6. A `slither.config.json` is committed at the repo root: it
+forces the Foundry framework (so solc 0.8.24 from `foundry.toml` is used), compiles the tests
+and deploy scripts too (the scripts under `contracts/script/` import `test/Cheats.sol`, and
+without `foundry_compile_all` Slither stops with "Contract Cheats not found"), excludes
+dependencies, and filters `node_modules`, `lib`, `test`, and the machine-generated
+`RlnGroth16Verifier.sol` / `WithdrawGroth16Verifier.sol` / `PoseidonT2.sol` / `PoseidonT3.sol`
 (snarkJS/generated field arithmetic that would only produce noise).
 
 ---
 
 ## 6. Slither results
 
-**slither was NOT run in this environment** — `command -v slither` found nothing and, per
-task constraints, it was not installed. To run it:
+Slither ran on 2026-12-11 against the change that added this section (base: `main` at
+`e71a80e`; no contract source differs from it). Versions: slither-analyzer 0.11.4,
+crytic-compile 0.3.11, Foundry 1.3.2, solc 0.8.24. It ran 100 detectors over 47 compiled
+contracts, tests and deploy scripts included. It reported **31 findings: 2 High, 1 Medium, 12
+Low, 15 Informational, 1 Optimization**. Every one is classified below as a true issue,
+accepted with a reason, or a false positive. No source was changed: the two true issues are a
+Low and a gas note, and both are bytecode changes.
 
 ```
-pip install slither-analyzer
-slither .
+python3 -m pip install slither-analyzer==0.11.4 crytic-compile==0.3.11
+slither . --fail-none --json slither.json     # reads slither.config.json
+node scripts/slither-gate.mjs slither.json    # fails on an untriaged High or Medium only
 ```
 
-The committed `slither.config.json` is ready for that run (forces `compile_force_framework:
-foundry`, `exclude_dependencies: true`, and `filter_paths` excluding tests + generated
-verifier/Poseidon files). Expected hand-review posture going in: the in-scope contracts use
-strict checks-effects-interactions with delete-before-payout on every `.call` (section 4),
-so the common Slither high/medium detectors to scrutinize are `reentrancy-eth` /
-`reentrancy-no-eth` (expected: none real — state is deleted before the external call) and
-`arbitrary-send-eth` (expected: benign — `withdraw` sends to a proof-bound / operator-named
-recipient, member `slash` to a fixed burn sink plus a caller-named bounty receiver). `low-level-calls` will fire
-on the intentional `.call{value:}` payouts (informational). Populate this section with the
-actual `slither . 2>&1 | tail` summary (high/medium counts, or "no high/medium") once run.
+The reduced report of that run (detector, impact, confidence, description) is
+`docs/audit/slither-report.json`. The High and Medium findings are also listed one by one in
+`docs/audit/slither-triage.json`, which is what the CI gate reads: `scripts/slither-gate.mjs`
+fails the `contract assurance` workflow when Slither reports a High or Medium finding that is
+not in that file, and on nothing else. A finding is matched by detector and description with
+the line numbers removed, so moving code does not reopen one and changing the flagged
+expression does. The usual `slither-disable` source comments are not used because a comment
+changes the metadata hash of the deployed bytecode. The workflow is not a required check.
+
+| ID | Detector | Impact | Count | Where | Verdict | Reason |
+|---|---|---|---|---|---|---|
+| SL-01 | `arbitrary-send-eth` | High | 1 | `StakedReputationSet.slash`: the bounty transfer to `receiver` | Accepted | By design. `slash` is permissionless and its caller names the bounty receiver. The amount is `floor(bond / SLASH_REWARD_DIVISOR)` of the slashed member's bond, the rest goes to the constant burn address, and the member record is deleted before either transfer. The authorization is knowledge of the secret behind the leaf (`test/StakedReputationSet.slash-penalty.t.sol`); how far that authorization reaches is pinned in `test/MainnetPins.t.sol`. |
+| SL-02 | `arbitrary-send-eth` | High | 1 | `StakedReputationSet.withdraw`: the bond transfer to `recipient` | Accepted | By design. The caller names the recipient so the payout address is unlinkable to the funding address. With the Groth16 `WithdrawVerifier` the recipient is inside the proof context, so only the holder of the identity secret can choose it (`test_Withdraw_ProofBoundToRecipient_RevertsForOtherRecipient`). `MockWithdrawVerifier` ignores the context and is for the local demo only. |
+| SL-03 | `incorrect-equality` | Medium | 1 | `StakedReputationSet._updateLeaf`: `idx & 1 == 0` | False positive | The expression is the parity test that picks the left or right child; in Solidity `&` binds tighter than `==`. No balance or time is compared. Slither treats `idx` as depending on `block.timestamp` because the leaf index is read from the `Member` struct that also stores `exitInitiatedAt`. The same line in `PaidAccessSet`, whose struct holds no time, is not flagged. |
+| SL-04 | `missing-zero-check` | Low | 1 | `GatewayRegistry.transferOwnership(to)` | True issue | A transfer to `address(0)` leaves the registry with no owner, and so with nobody who can slash, in one step. Already listed in section 3 ("`owner` is a single key"). Not changed here. |
+| SL-05 | `missing-zero-check` | Low | 4 | Payout addresses: `StakedReputationSet.slash(receiver)`, `StakedReputationSet.withdraw(recipient)`, `GatewayRegistry.slash(receiver)`, `GatewayRegistry.withdraw(recipient)` | Accepted | The caller chooses where its own payout goes, and `address(0)` burns it. For the staked slash that is a tested behaviour (`test_ZeroRewardDestinationVoluntarilyBurnsTheWholeBond`). |
+| SL-06 | `missing-zero-check` | Low | 1 | `PaidAccessSet.setOperator(to)` | False positive | `address(0)` is the documented way to cancel a pending nomination; the role only moves in `acceptOperator`. |
+| SL-07 | `timestamp` | Low | 2 | The unbonding comparisons in `StakedReputationSet.withdraw` and `GatewayRegistry.withdraw` | Accepted | The time lock is the design. Its floor is 3,720 s and the configured value is 86,400 s; a block proposer can move a timestamp by seconds. |
+| SL-08 | `timestamp` | Low | 3 | `StakedReputationSet._updateLeaf` (`idx & 1 == 0`), `StakedReputationSet._exists`, `GatewayRegistry._exists` | False positive | No time is compared. Same cause as SL-03: the compared field shares a struct with `exitInitiatedAt`. |
+| SL-09 | `calls-loop` | Low | 1 | `PaidAccessSet.slash` | Accepted | The loop runs once per admitted tier, a table fixed at construction, and calls a view function of the immutable hasher. |
+| SL-10 | `low-level-calls` | Informational | 4 | The ETH payouts in `StakedReputationSet.withdraw`, `StakedReputationSet.slash`, `GatewayRegistry.withdraw`, `GatewayRegistry.slash` | Accepted | Intentional `call{value:}` with the result checked and the record deleted first (section 4). |
+| SL-11 | `naming-convention` | Informational | 6 | The immutables `BOND`, `UNBONDING`, `SLASH_REWARD_DIVISOR` of the staked set and `BOND`, `UNBONDING` of the registry; the `console` library in the deploy script | Accepted | The upper-case names are the getters in the deployed ABI that clients call. `console` mirrors the forge-std library name so `console.log` reads as usual in the script. |
+| SL-12 | `costly-loop` | Informational | 3 | `PaidAccessSet.insertBatch`, through `_insert` and `_updateLeaf` | Accepted | Each inserted leaf has to write the counter, the live count and the root; a batch repeats that. |
+| SL-13 | `cyclomatic-complexity` | Informational | 1 | The `StakedReputationSet` constructor (12) | Accepted | The branches are the parameter and tier-table checks (`test_Constructor_Rejects*`). |
+| SL-14 | `assembly` | Informational | 1 | `console._send` in `contracts/script/DeployRegistry.s.sol` | Accepted | The deploy script's `console.log` shim. It is never deployed. |
+| SL-15 | `cache-array-length` | Optimization | 1 | `PaidAccessSet.slash`: the loop over `_allowedLimits` | True issue | Gas only: one extra storage read per admitted tier per slash. Not changed here. |
+
+What the scan leaves out. `filter_paths` drops findings located in the generated files. A
+first run without `WithdrawGroth16Verifier.sol` in the filter reported 78 findings; the 47
+that the filter removes were all in that file: 3 High `incorrect-return`, 4 Informational
+`assembly` and 40 `naming-convention`. The `incorrect-return` findings are the snarkJS verifier
+template's `return(0, 0x20)` inside assembly helper functions (`checkField`, `g1_mulAccC`,
+`checkPairing`), which end the whole call returning `false` when an input is out of the field
+or a precompile call fails. `RlnGroth16Verifier.sol` is the same template and was already
+filtered. Generated code is listed separately in `docs/audit/SCOPE-mainnet.md`.
+
+What Slither does not cover: it found no reentrancy finding (the payout functions delete the
+record before the call, section 4), and it has no detector for the two behaviours pinned in
+`test/MainnetPins.t.sol` (no capacity check on the depth-20 tree; a slash is authorized by
+the secret alone, on every deployment).

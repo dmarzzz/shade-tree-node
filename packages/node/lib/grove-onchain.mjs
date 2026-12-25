@@ -2,8 +2,8 @@
 //
 // This module deliberately does not contain a production address or RPC URL. A collector must
 // receive a current `status: "live"` v4 record, verify every admitted runtime code hash at one
-// delayed finalized block, and obtain the same block/counters from every approved RPC. The only
-// checked-in Sepolia record is retired, so it is rejected before any RPC call is made.
+// delayed finalized block, and obtain the same block/counters from every approved RPC. The
+// target record must also match its network and an allowed stake chain before any RPC call is made.
 
 import {
   Interface,
@@ -12,6 +12,8 @@ import {
   keccak256,
   verifyMessage,
 } from "ethers";
+import { isNetworkName } from "./network-record.mjs";
+import { STAKE_CHAINS, stakeProfileAllowsChain, stakeProfileChains } from "./stake-profiles.mjs";
 
 export const GROVE_ONCHAIN_DEFINITION = "finalized-v4-onchain-activity";
 export const GROVE_ONCHAIN_MINIMUM_COHORT = 5;
@@ -75,14 +77,22 @@ function validRole(role) {
     && lowerHash(role.runtimeCodeHash) !== null;
 }
 
+export function groveChainId(network) {
+  return stakeProfileChains("public-stake-v1").find((id) => STAKE_CHAINS[id]?.network === network) ?? null;
+}
+
 // The activity block is an additive record contract. Other deployment keys may exist around it,
 // but these fields are mandatory before the observer is allowed to touch a chain.
-export function validateLiveOnchainTarget(record, { expectedNetwork = "sepolia", expectedChainId = 11155111 } = {}) {
+export function validateLiveOnchainTarget(record, {
+  expectedNetwork = record?.network, expectedChainId = groveChainId(expectedNetwork),
+} = {}) {
   if (!object(record)) fail("target-missing");
   if (record.status === "retired") fail("target-retired");
   if (record.status !== "live") fail("target-not-live");
-  if (record.network !== expectedNetwork) fail("target-network");
-  if (!Number.isSafeInteger(record.chainId) || record.chainId <= 0 || record.chainId !== expectedChainId) fail("target-chain-id");
+  if (!isNetworkName(record.network) || record.network !== expectedNetwork) fail("target-network");
+  const canonical = groveChainId(record.network);
+  if (!stakeProfileAllowsChain("public-stake-v1", record.chainId) || record.chainId !== expectedChainId
+    || (canonical !== null && record.chainId !== canonical)) fail("target-chain-id");
   if (record.protocolVersion !== 4) fail("target-protocol-version");
   const finality = record.finality;
   if (!exactKeys(finality, ["confirmations", "approvedRpcUrls"]) || !Number.isSafeInteger(finality.confirmations)
@@ -335,7 +345,8 @@ export async function collectOnchainActivity({
     readCounter(rpcs, stakedRole, "activeCount", block.number),
     readCounter(rpcs, paidRole, "liveCount", block.number),
   ]);
-  const state = reduceActivityEvents(events || [], { chainId });
+  const finalizedEvents = typeof events === "function" ? await events(block.number) : events;
+  const state = reduceActivityEvents(finalizedEvents || [], { chainId });
   const replayed = activityCounts(state);
   if (replayed.activeStakedCommitments !== activeStakedCommitments
     || replayed.activePaidCommitments !== activePaidCommitments) fail("counter-event-disagreement");
@@ -432,7 +443,7 @@ function validPublicMetric(value, key, minimumCohort) {
     && value.status === "suppressed" && value.suppressionReason === "minimum-cohort";
 }
 
-export function validPublicOnchainActivity(value, { observedAt = null } = {}) {
+export function validPublicOnchainActivity(value, { observedAt = null, expectedChainId } = {}) {
   const generated = Date.parse(value?.generatedAt);
   const blockTime = Date.parse(value?.source?.finalizedBlockTime);
   const observed = observedAt === null ? generated : Date.parse(observedAt);
@@ -442,7 +453,8 @@ export function validPublicOnchainActivity(value, { observedAt = null } = {}) {
     || generated < observed - 60 * 60_000 || !Number.isInteger(value.delayHours) || value.delayHours < 6
     || !Number.isInteger(value.minimumCohort) || value.minimumCohort < 5
     || !exactKeys(value.source, ["chainId", "finalizedBlock", "finalizedBlockHash", "finalizedBlockTime", "finalityConfirmations"])
-    || value.source.chainId !== 11155111
+    || !stakeProfileAllowsChain("public-stake-v1", value.source.chainId)
+    || (expectedChainId !== undefined && value.source.chainId !== expectedChainId)
     || decimalU64(value.source.finalizedBlock) === null || !lowerHash(value.source.finalizedBlockHash)
     || !canonicalIso(value.source.finalizedBlockTime) || !Number.isFinite(blockTime)
     || blockTime > generated - value.delayHours * 60 * 60_000

@@ -12,7 +12,9 @@ use std::process::ExitCode;
 use std::str::FromStr;
 use zeroize::Zeroizing;
 
-use crate::register::{bundled_defaults, http_rpc, key_file, send_options, verified_identity};
+use crate::register::{
+    bundled_defaults, expected_chain_id, http_rpc, key_file, send_options, verified_identity,
+};
 
 const HELP: &str = r#"ShadeNet staked-member lifecycle
 
@@ -22,7 +24,10 @@ usage:
   shadenet withdraw-member --identity identity.json --recipient 0x... [--key-file gas.key]
 
 All commands accept --contract, --rpc-url, and --limit. Defaults come from the
-bundled network. exit-member and withdraw-member build a fresh Groth16 proof
+bundled network. The RPC must report the network record's chain id, also with
+--contract or --rpc-url; SHADENET_CHAIN_ID names another chain, and a loopback
+RPC that reports chain id 31337 (a local development chain) is accepted for a
+--contract of your own. exit-member and withdraw-member build a fresh Groth16 proof
 locally and sign an EIP-1559 gas transaction locally. The identity secret is never
 sent to the RPC. The gas key comes from --key-file, SHADENET_MEMBER_KEY, or
 SHADENET_REGISTER_KEY; it may be unrelated to the wallet that funded the stake.
@@ -163,17 +168,12 @@ fn resolve_set(cli: &CliOptions) -> Result<StakingSet, String> {
         .or(env_rpc.as_deref())
         .unwrap_or(&bundled_rpc)
         .to_string();
-    let expected_chain_id = match std::env::var("SHADE_TREE_CHAIN_ID").ok() {
-        Some(value) if !value.trim().is_empty() => Some(
-            value
-                .parse::<u64>()
-                .ok()
-                .filter(|chain_id| *chain_id > 0)
-                .ok_or_else(|| "SHADENET_CHAIN_ID must be a positive integer".to_string())?,
-        ),
-        _ if bundled_address == Some(contract) => bundled_chain_id,
-        _ => None,
-    };
+    // The record's chain, also for a --contract of one's own (see `expected_chain_id`).
+    let expected_chain_id = expected_chain_id(
+        bundled_chain_id,
+        bundled_address == Some(contract),
+        &rpc_url,
+    )?;
     Ok(StakingSet {
         contract,
         rpc_url,

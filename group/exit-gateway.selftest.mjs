@@ -5,7 +5,8 @@
 // Part 1 (always, offline): calldata encoding + argument/key validation. `--dry-run` against an
 //   unreachable RPC must still print the exact target + calldata (initiateExit() selector,
 //   withdraw(address) selector + padded recipient) and exit 0 without a chain; the signer is
-//   never echoed; bad addresses / unknown flags / missing mode fail fast.
+//   never echoed; bad addresses / unknown flags / missing mode fail fast. The anvil dev key is
+//   selected only by a loopback RPC that reports chain id 31337 (fake RPCs on 31337, 1, 11155111).
 // Part 2 (when `anvil` is on PATH and out/GatewayRegistry.sol/GatewayRegistry.json exists or
 //   `forge build` can make it): the full lifecycle on a throwaway anvil — deploy, register via
 //   `shade-tree register-gateway`, status, withdraw-before-exit refused (NotExiting), exit --dry-run
@@ -74,18 +75,23 @@ async function rpc(url, method, params = []) {
 async function part1() {
   console.log("offline: calldata + validation (RPC unreachable):");
   const OFF = { SHADE_TREE_GATEWAY_REGISTRY: REG, SHADE_TREE_RPC_URL: "http://127.0.0.1:1" };
-  const ex = shadeTree(["exit-gateway", "--dry-run"], OFF);
+  // The key is given: a loopback RPC that is down reported no chain id, so it selects no dev key (#478 MN1).
+  const KEYED = { ...OFF, SHADE_TREE_REGISTER_KEY: ANVIL_KEY_1 };
+  const ex = shadeTree(["exit-gateway", "--dry-run"], KEYED);
   ok(ex.code === 0, "`exit-gateway --dry-run` with the RPC down exits 0 (nothing to broadcast)");
   ok(ex.out.includes(`to=${REG} value=0 data=${sel("initiateExit()")}`), "prints target + initiateExit() calldata (selector matches keccak)");
   ok(/DRY-RUN/.test(ex.out) && /nothing broadcast/.test(ex.out), "banner says DRY-RUN and that nothing was broadcast");
   ok(/rpc unreachable/i.test(ex.out), "explains the RPC was unreachable so status/simulation was skipped");
-  ok(!ex.out.includes(KEY_1_HEX), "the (dev default) private key is never printed");
+  ok(!ex.out.includes(KEY_1_HEX), "the private key is never printed");
   ok(ex.out.includes(ANVIL_ADDR_1), "the derived operator address is printed instead");
+  const noDev = shadeTree(["exit-gateway", "--dry-run"], OFF);
+  ok(noDev.code === 1 && /need an operator/.test(noDev.out) && !noDev.out.includes(ANVIL_ADDR_1),
+    "a loopback RPC that is down selects no dev key: with no key and no --operator the dry-run asks for one");
 
-  const wd = shadeTree(["withdraw-gateway", "--dry-run", "--recipient", RCPT], OFF);
+  const wd = shadeTree(["withdraw-gateway", "--dry-run", "--recipient", RCPT], KEYED);
   const want = sel("withdraw(address)") + "0".repeat(24) + RCPT.slice(2);
   ok(wd.code === 0 && wd.out.includes(`data=${want}`), "withdraw(address) calldata = selector + 32-byte padded --recipient");
-  const wdDefault = shadeTree(["withdraw-gateway", "--dry-run"], OFF);
+  const wdDefault = shadeTree(["withdraw-gateway", "--dry-run"], KEYED);
   ok(wdDefault.out.includes(`data=${sel("withdraw(address)")}${"0".repeat(24)}${ANVIL_ADDR_1.slice(2).toLowerCase()}`) && /default: the operator/.test(wdDefault.out),
     "withdraw without --recipient defaults the recipient to the operator address");
 
@@ -111,6 +117,50 @@ async function part1() {
   ok(help.code === 0 && /withdraw/.test(help.out), "`shade-tree withdraw-gateway --help` exits 0");
   const top = shadeTree(["help"]);
   ok(/exit-gateway/.test(top.out) && /withdraw-gateway/.test(top.out) && /gateway-status/.test(top.out) && /\bidentity\b/.test(top.out), "`shade-tree help` lists exit-gateway, withdraw-gateway, gateway-status, identity");
+
+  // The dev key follows the chain the RPC reports, not its host (#478 MN1). The fake answers
+  // eth_chainId and refuses every other method, so each run stops at the first registry read.
+  console.log("\ndev key by chain id (loopback RPC):");
+  for (const [chain, dev] of [["0x7a69", true], ["0x1", false], ["0xaa36a7", false]]) {
+    const asked = [];
+    const chainRpc = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        const answer = (call) => {
+          asked.push(call.method);
+          return call.method === "eth_chainId"
+            ? { jsonrpc: "2.0", id: call.id, result: chain }
+            : { jsonrpc: "2.0", id: call.id, error: { code: -32601, message: "not served by this fake" } };
+        };
+        let payload;
+        try { payload = JSON.parse(body); } catch { res.statusCode = 400; return res.end(); }
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify(Array.isArray(payload) ? payload.map(answer) : answer(payload)));
+      });
+    });
+    await new Promise((resolve) => chainRpc.listen(0, "127.0.0.1", resolve));
+    const ENV = { SHADE_TREE_GATEWAY_REGISTRY: REG, SHADE_TREE_RPC_URL: `http://127.0.0.1:${chainRpc.address().port}`, SHADE_TREE_RPC_TIMEOUT_MS: "2000" };
+    const id = BigInt(chain);
+    try {
+      const dry = await shadeTreeAsync(["exit-gateway", "--dry-run"], ENV, 30_000);
+      const send = await shadeTreeAsync(["exit-gateway"], ENV, 30_000);
+      if (dev) {
+        ok(dry.out.includes(ANVIL_ADDR_1) && /dev default; loopback RPC on chain id 31337/.test(dry.out), `chain ${id}: a loopback development chain selects anvil #1`);
+        ok(send.out.includes(ANVIL_ADDR_1) && !/no operator key/.test(send.out), `chain ${id}: a real send has its dev signer`);
+      } else {
+        ok(dry.code === 1 && /need an operator/.test(dry.out) && !dry.out.includes(ANVIL_ADDR_1), `chain ${id}: a loopback RPC on a real chain selects no dev key (dry-run asks for an operator)`);
+        ok(send.code === 1 && /no operator key/.test(send.out) && !send.out.includes(ANVIL_ADDR_1), `chain ${id}: a real send without a key is refused, never signed by anvil #1`);
+        const keyed = await shadeTreeAsync(["exit-gateway", "--dry-run"], { ...ENV, SHADE_TREE_REGISTER_KEY: ANVIL_KEY_0 }, 30_000);
+        ok(/signer: SHADE_TREE_REGISTER_KEY/.test(keyed.out) && keyed.out.includes(`chainId:  ${id}`), `chain ${id}: an explicit key is still accepted`);
+      }
+      ok(!asked.includes("eth_sendRawTransaction"), `chain ${id}: nothing was broadcast`);
+      ok(!(dry.out + send.out).includes(KEY_1_HEX), `chain ${id}: no key is printed`);
+    } finally {
+      chainRpc.closeAllConnections?.();
+      await new Promise((resolve) => chainRpc.close(resolve));
+    }
+  }
 
   const stalledRpc = http.createServer((req, res) => {
     let body = "";

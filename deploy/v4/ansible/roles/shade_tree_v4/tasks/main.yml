@@ -53,7 +53,7 @@
     # ADR 0012: every Elder Tree of the record; a node announces to each of them.
     shade_tree_elder_onions: "{{ (shade_tree_deployment.elders | default([shade_tree_deployment.elder])) | map(attribute='onion') | join(',') }}"
 
-- name: Verify public profile and the exact runtime RPC against Sepolia before mutation
+- name: Verify public profile and the exact runtime RPC against the record's chain before mutation
   ansible.builtin.command:
     argv:
       - node
@@ -142,7 +142,6 @@
       - shade_tree_policy_payload_bytes | int == 41943040
       - shade_tree_rate_policy.slashConfirmationSeconds | int == 3600
       - shade_tree_rate_policy.crossGateway == 'best-effort-fleet-tally'
-      - shade_tree_staked_root.chainId | int == 11155111
       # Economics are config (network/<name>/economics.json): the tiers, bonds and unbonding come from
       # the record, and the preflight above checks every one of them against the contract on chain.
       - shade_tree_staked_root.tiers | length > 0
