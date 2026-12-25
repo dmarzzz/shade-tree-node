@@ -111,18 +111,20 @@ No contract source and no deployed bytecode changes. Nothing is sent to mainnet 
   Registrations measured on Sepolia cost 0.95M to 1.77M gas (`docs/ECONOMICS.md` records the first
   two, 1 317 674 and 956 445), so the old figure told a wallet it had "enough for the bond and gas"
   and the send path then refused it.
-- "What each party learns" now says that the wallet's RPC sees the visitor's IP address and that
-  the page looks up the identity's leaf through that RPC. The page has no RPC of its own, so the
-  balance and the leaf's status are both read through the wallet. When a wallet does not have the
-  chain, the page names the record's RPC endpoint before it asks the wallet to add the chain with it.
-- The landing page's hero link to the page reads "Get access" in place of "Stake on Sepolia".
+- A wallet that does not have the chain is offered it with the currency name from the chain's row
+  ("Sepolia Ether", "Ether"). With no explorer for a chain the receipt is plain text; it was a dead
+  `href="#"` link.
 - Tests: `test/site-chains.selftest.mjs` covers the table and feeds the lookup malformed and hostile
   chain ids. `test/stake-site.selftest.mjs` and `test/site-browser/stake.spec.mjs` read the chain's
   wording from the table instead of writing "Sepolia" in, and both build the page from a chain-1
   fixture record (the committed record with its chain id and RPC swapped) to prove it shows ETH,
   mainnet explorer links and no faucets.
-- Not changed: the research preview statement and the banner still say Sepolia, and the live member
-  count still reads the `sepolia` data route. Both wait on decisions tracked in #478.
+- Not changed: no sentence on the built Sepolia pages. The research preview statement and the
+  banner still say Sepolia, the landing page's hero link still reads "Stake on Sepolia", and the
+  live member count still reads the `sepolia` data route. These wait on decisions tracked in #478.
+  "What each party learns" does not yet say that the page reads the member's leaf and the balance
+  through the wallet's RPC, which therefore sees the visitor's IP address beside them; that row is
+  proposed separately.
 
 ### Contract assurance prep for the mainnet review: Slither, behaviour pins, gas snapshot, audit scope (#478 MN3)
 

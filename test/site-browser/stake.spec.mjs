@@ -471,7 +471,7 @@ test("stake step errors are announced as alerts, fit the screen and send nothing
   await expect(primary(page)).toHaveText(stakeName(DEFAULT));
 });
 
-test("the faucet section is on the page only when the record's chain has faucets, and the ledger says reads go through the wallet's RPC", async ({ page }) => {
+test("the faucet section is on the page only when the record's chain has faucets", async ({ page }) => {
   await open(page);
   await enterFlow(page);
   await panel(page, "setup").getByRole("link", { name: "Leave and details" }).click();
@@ -480,8 +480,6 @@ test("the faucet section is on the page only when the record's chain has faucets
   for (const faucet of CHAIN.faucets) await expect(page.locator(`#details a[href="${faucet.url}"]`)).toHaveText(faucet.label);
   await expect(page.locator(`#details a[href="${CHAIN.explorerUrl}/address/${STAKED.contract}"]`)).toHaveCount(1);
   await page.locator("#details summary").filter({ hasText: "What each party learns" }).click();
-  await expect(page.locator(".ledger > div").filter({ hasText: "Your wallet and its RPC" }).locator("dd"))
-    .toHaveText("Your IP address, your address, the identity commitment, the bond and the time. This page looks up the identity's leaf through that RPC.");
   await expectFits(page, "details: what each party learns");
 });
 
@@ -569,9 +567,8 @@ test.describe("built from a chain-1 record", () => {
     });
     await toStake(page);
     await primary(page).click();
-    // Before the wallet takes the record's RPC endpoint, the page says which endpoint that is.
-    await expect(page.locator("[data-status]")).toHaveText(`The wallet does not have Ethereum mainnet. It will ask to add it with the network record's RPC endpoint, ${new URL(MAINNET_RPC).host}.`);
-    await expectFits(page, "chain 1, step 2, adding the chain");
+    // The wallet's add-chain prompt is open: answer it.
+    await page.waitForFunction(() => typeof window.__answerAdd === "function");
     await page.evaluate(() => window.__answerAdd());
     await expect(page.getByRole("alert")).toHaveText("The wallet is not on Ethereum mainnet. Switch its network to Ethereum mainnet and connect again.");
     const added = await page.evaluate(() => window.__walletCalls.find((call) => call.method === "wallet_addEthereumChain"));
