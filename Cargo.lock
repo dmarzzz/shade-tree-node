@@ -7022,6 +7022,7 @@ dependencies = [
 [[package]]
 name = "tor-dirclient"
 version = "0.46.0"
+source = "git+https://github.com/RonTuretzky/arti?rev=f05f1b7b01eac0cfdd2479885acf9cc267a9df5d#f05f1b7b01eac0cfdd2479885acf9cc267a9df5d"
 dependencies = [
  "async-compression",
  "base64ct",
@@ -7200,6 +7201,7 @@ dependencies = [
 [[package]]
 name = "tor-hsclient"
 version = "0.46.0"
+source = "git+https://github.com/RonTuretzky/arti?rev=f05f1b7b01eac0cfdd2479885acf9cc267a9df5d#f05f1b7b01eac0cfdd2479885acf9cc267a9df5d"
 dependencies = [
  "async-trait",
  "cfg-if",

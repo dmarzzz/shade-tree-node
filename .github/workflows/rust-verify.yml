@@ -80,7 +80,19 @@ jobs:
         run: cargo check --workspace --all-targets --all-features --locked
 
       - name: Test descriptor phase budget (offline fixture)
-        run: cargo test --manifest-path vendor/tor-dirclient/Cargo.toml --locked --features hs-client,tor-netdoc/hs-client --lib descriptor_phase_budget
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          import subprocess
+
+          metadata = json.loads(subprocess.check_output(
+              ["cargo", "metadata", "--locked", "--format-version", "1"]
+          ))
+          manifest = next(p["manifest_path"] for p in metadata["packages"]
+                          if p["name"] == "tor-dirclient")
+          subprocess.run(["cargo", "test", "--manifest-path", manifest,
+                          "--workspace", "--all-features", "--locked"], check=True)
+          PYTHON
 
       - name: Install Foundry (Anvil, forge and cast for the on-chain tests and the member lifecycle)
         uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2

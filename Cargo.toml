@@ -1,6 +1,5 @@
 [workspace]
 resolver = "2"
-exclude = ["vendor/tor-dirclient", "vendor/tor-hsclient"]
 members = [
     "crates/shadenet-proto",
     "crates/shadenet-cli",
@@ -30,7 +29,7 @@ codegen-units = 1
 strip = true
 panic = "abort"
 
-# Temporary Arti descriptor phase-budget correction; see vendor/README.md.
+# Temporary Arti descriptor phase-budget correction; see docs/arti-patch.md.
 [patch.crates-io]
-tor-dirclient = { path = "vendor/tor-dirclient" }
-tor-hsclient = { path = "vendor/tor-hsclient" }
+tor-dirclient = { git = "https://github.com/RonTuretzky/arti", rev = "f05f1b7b01eac0cfdd2479885acf9cc267a9df5d" }
+tor-hsclient = { git = "https://github.com/RonTuretzky/arti", rev = "f05f1b7b01eac0cfdd2479885acf9cc267a9df5d" }
