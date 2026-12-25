@@ -97,6 +97,29 @@ No contract source and no deployed bytecode changes. Nothing is sent to mainnet 
   finalizes a new block), and any decision about mainnet: the economics are the placeholder's,
   the Elder in the fork's record is a stand-in and the GatewayRegistry is one made on the fork.
 
+### Where a request spends its time, on both ends
+
+No wire or admission change. A client that does not know the new ack key ignores it.
+
+- The Rust node times every admitted request step by step and reports it to
+  `shade_tree_gateway_phase_seconds{path,phase}`: `read` (accept until the envelope has arrived),
+  `checks`, `verify_wait` (waiting for a verifier slot), `verify`, `admit`, `dns`, `connect`,
+  `ack`, and `total`. The two older histograms are unchanged; `verify_seconds` still includes
+  the queue wait and `upstream_connect_seconds` still includes DNS on a ticket spend, which is
+  why the new series splits them.
+- `SHADE_TREE_TIMING_ECHO=1` (off by default) adds the same numbers to each success reply as
+  `timing`, in milliseconds, so a measurement harness can set the node's clock beside the
+  client's without access to the node.
+- Admission-root reads are timed in `shade_tree_gateway_root_refresh_seconds{result,scan}`, where
+  `scan=full` is a reread of every member log since the deploy block, and each `eth_getLogs` call
+  is counted in `shade_tree_gateway_root_log_pages_total`. A read from a public endpoint takes
+  seconds to a minute, so this histogram's buckets run from 0.5 s to 300 s (a new
+  `Kind::SlowHistogram` in `crates/shadenet-service/src/metrics.rs`); every other histogram keeps
+  its bounds.
+- The Rust client logs one `admission timing` line per accepted tunnel, session book or ticket at
+  debug level: slot allocation, proof, onion dial, the wait for the ack, and the node's `timing`
+  when it sent one. `member set fetched` carries how long the read took.
+
 ### A random wait before each tunnel's first response bytes, off by default (#520)
 
 - `SHADENET_EGRESS_JITTER_MS` / `egress_jitter_ms` (`SHADE_TREE_EGRESS_JITTER_MS`) on the Rust

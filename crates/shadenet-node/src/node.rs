@@ -33,6 +33,7 @@ use crate::light::{self, Light};
 use crate::members::MemberSet;
 use crate::metrics::{self, Readiness};
 use crate::operator;
+use crate::phases::{self, Phases};
 use crate::receipt;
 use crate::record;
 use crate::roots::Roots;
@@ -992,6 +993,7 @@ async fn serve(
     mut stream: TcpStream,
     admitted: Option<Option<OwnedSemaphorePermit>>,
 ) {
+    let accepted = Instant::now();
     let _ = stream.set_nodelay(true);
     let _connection = Connection::open(&shared);
     let _permit = match admitted {
@@ -1024,6 +1026,8 @@ async fn serve(
             return;
         }
     };
+    let mut phases = Phases::begin(accepted);
+    phases.mark("read");
     if let Err(e) = accept_envelope_version(&envelope::version(&envelope), (PROTO_MIN, PROTO_MAX)) {
         let reason = e.to_string();
         let proto = format!("{{\"min\":{PROTO_MIN},\"max\":{PROTO_MAX}}}");
@@ -1050,9 +1054,9 @@ async fn serve(
             return;
         };
         if envelope.get("session").is_some() {
-            session_init(&shared, sessions, stream, &envelope).await;
+            session_init(&shared, sessions, stream, &envelope, phases).await;
         } else {
-            ticket_spend(&shared, sessions, stream, &envelope, early).await;
+            ticket_spend(&shared, sessions, stream, &envelope, early, phases).await;
         }
         return;
     }
@@ -1071,15 +1075,17 @@ async fn serve(
         }
     };
 
+    phases.mark("checks");
     let started = Instant::now();
-    let verified = shared
+    let (verified, waited) = shared
         .verifier
-        .verify(&envelope, &shared.roots.accepted(), Binding::Target)
+        .verify_timed(&envelope, &shared.roots.accepted(), Binding::Target)
         .await;
     shared.registry.observe(
         "shade_tree_gateway_verify_seconds",
         started.elapsed().as_secs_f64(),
     );
+    phases.mark_split("verify_wait", waited, "verify");
     let verified = match verified {
         Ok(verified) => verified,
         Err(refusal) => {
@@ -1126,6 +1132,7 @@ async fn serve(
         return;
     };
 
+    phases.mark("admit");
     let candidates = match egress::resolve(
         &target,
         shared.config.allow_private_targets(),
@@ -1146,12 +1153,14 @@ async fn serve(
             return;
         }
     };
+    phases.mark("dns");
     let dial_started = Instant::now();
     let dialed = egress::dial(&candidates, shared.config.idle_timeout()).await;
     shared.registry.observe(
         "shade_tree_gateway_upstream_connect_seconds",
         dial_started.elapsed().as_secs_f64(),
     );
+    phases.mark("connect");
     let upstream = match dialed {
         Ok(upstream) => upstream,
         Err(reason) => {
@@ -1179,9 +1188,11 @@ async fn serve(
         Some(signer) => signer.ack(shared.verifier.current_epoch()),
         None => "{\"ok\":true}".to_string(),
     };
-    if !write_line(&mut stream, &ack).await {
+    if !write_line(&mut stream, &timed(&shared, ack, &phases)).await {
         return;
     }
+    phases.mark("ack");
+    phases.record(&shared.registry);
     let close = tunnel::relay(
         stream,
         upstream,
@@ -1281,6 +1292,16 @@ fn admit(shared: &Shared, verified: &Verified, nonce: Option<&str>) -> Result<()
     }
 }
 
+/// The ack as it goes on the wire: unchanged, or with this request's phase timings when the
+/// operator turned `SHADE_TREE_TIMING_ECHO` on.
+fn timed(shared: &Shared, ack: String, phases: &Phases) -> String {
+    if shared.config.timing_echo() {
+        phases::with_timing(&ack, &phases.echo())
+    } else {
+        ack
+    }
+}
+
 /// A session initialization: the same cheap-first order as a tunnel, then a book is opened and
 /// the ack echoes the policy. The socket is closed after the ack; a book, not a connection, is
 /// the session handle.
@@ -1289,7 +1310,9 @@ async fn session_init(
     sessions: &Sessions,
     mut stream: TcpStream,
     envelope: &serde_json::Value,
+    mut phases: Phases,
 ) {
+    phases.path("session");
     let init = match session::validate_init(&envelope["session"]) {
         Ok(init) => init,
         Err(reason) => {
@@ -1334,15 +1357,17 @@ async fn session_init(
             return;
         }
     };
+    phases.mark("checks");
     let started = Instant::now();
-    let verified = shared
+    let (verified, waited) = shared
         .verifier
-        .verify(envelope, &shared.roots.accepted(), Binding::Signal(signal))
+        .verify_timed(envelope, &shared.roots.accepted(), Binding::Signal(signal))
         .await;
     shared.registry.observe(
         "shade_tree_gateway_verify_seconds",
         started.elapsed().as_secs_f64(),
     );
+    phases.mark_split("verify_wait", waited, "verify");
     let verified = match verified {
         Ok(verified) => verified,
         Err(refusal) => {
@@ -1395,7 +1420,10 @@ async fn session_init(
         init.digest,
         session::policy_echo(init.policy, sessions.books.stream_max())
     );
-    refuse(&mut stream, &ack).await;
+    phases.mark("admit");
+    refuse(&mut stream, &timed(shared, ack, &phases)).await;
+    phases.mark("ack");
+    phases.record(&shared.registry);
 }
 
 /// A ticket spend: grammar, target policy, the synchronous reservation, then the shared DNS,
@@ -1406,7 +1434,9 @@ async fn ticket_spend(
     mut stream: TcpStream,
     envelope: &serde_json::Value,
     early: Vec<u8>,
+    mut phases: Phases,
 ) {
+    phases.path("ticket");
     let ticket = match session::validate_ticket(&envelope["ticket"]) {
         Ok(ticket) => ticket,
         Err(reason) => {
@@ -1435,6 +1465,7 @@ async fn ticket_spend(
             return;
         }
     };
+    phases.mark("checks");
     let target_text = format!("{}:{}", target.host, target.port);
     let reservation = match sessions.books.reserve(&ticket, &target_text) {
         Ok(reservation) => reservation,
@@ -1468,6 +1499,7 @@ async fn ticket_spend(
         return;
     };
     let cancel = Arc::clone(&reservation.cancel);
+    phases.mark("admit");
     let dial_started = Instant::now();
     let dialed = tokio::select! {
         dialed = async {
@@ -1478,8 +1510,10 @@ async fn ticket_spend(
             )
             .await
             .map_err(|reason| (reason.to_string(), true))?;
+            let resolved = dial_started.elapsed();
             egress::dial(&candidates, shared.config.idle_timeout())
                 .await
+                .map(|upstream| (upstream, resolved))
                 .map_err(|reason| {
                     let definite = reason != "upstream:ETIMEDOUT";
                     (reason, definite)
@@ -1495,7 +1529,10 @@ async fn ticket_spend(
         dial_started.elapsed().as_secs_f64(),
     );
     let upstream = match dialed {
-        Ok(upstream) => upstream,
+        Ok((upstream, resolved)) => {
+            phases.mark_split("dns", resolved, "connect");
+            upstream
+        }
         Err((reason, definite)) => {
             if definite {
                 books.release(&reservation);
@@ -1527,10 +1564,17 @@ async fn ticket_spend(
         .registry
         .counter("shade_tree_gateway_tunnels_total", &[("result", "pass")]);
     let _active = ActiveTunnel::open(shared);
-    if !write_line(&mut stream, "{\"ok\":true}").await {
+    if !write_line(
+        &mut stream,
+        &timed(shared, "{\"ok\":true}".to_string(), &phases),
+    )
+    .await
+    {
         books.stream_closed(&reservation);
         return;
     }
+    phases.mark("ack");
+    phases.record(&shared.registry);
     let close = tunnel::relay(
         stream,
         upstream,

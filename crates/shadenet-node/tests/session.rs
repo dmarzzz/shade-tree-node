@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -166,10 +167,15 @@ struct Node {
 
 impl Node {
     fn spawn(sink: &Sink, env: &[(&str, &str)]) -> Self {
+        // One directory per node. The tests in this file run in parallel and share one sink, and a
+        // node that drops removes its directory: with a shared name, that took the member and
+        // identity files from under a node another test had just started.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "shadenet-node-session-{}-{}",
+            "shadenet-node-session-{}-{}-{}",
             std::process::id(),
-            sink.port
+            sink.port,
+            NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let members = dir.join("members.json");
@@ -443,6 +449,46 @@ fn an_idle_book_closes_and_a_session_proof_counts_as_the_slots_share() {
         "{\"ok\":false,\"err\":\"over-spend-slashed\"}\n",
         "a second book on the same slot is a second share on the nullifier"
     );
+}
+
+#[test]
+fn the_timing_echo_adds_the_nodes_phases_to_each_ack_and_is_off_by_default() {
+    let node = Node::spawn(sink(), &[("SHADE_TREE_TIMING_ECHO", "1")]);
+    let session = open_session("research-v2", 5, 7, epoch_now());
+    let opened: Value = serde_json::from_str(&node.ack(&init_envelope(&session))).unwrap();
+    assert_eq!(opened["ok"], true);
+    assert_eq!(
+        opened["session"]["ticketBookDigest"],
+        session.book.ticket_book_digest
+    );
+    let timing = &opened["timing"];
+    assert_eq!(timing["path"], "session");
+    for phase in ["read", "checks", "verify_wait", "verify", "admit", "total"] {
+        assert!(timing[phase].is_number(), "{phase} missing from {timing}");
+    }
+    assert!(
+        timing["verify"].as_f64().unwrap() > 0.0,
+        "the pairing check takes measurable time: {timing}"
+    );
+
+    let target = sink().target();
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let (ack, stream) = node.open(&ticket_envelope(&session, 0, &target, nonce), b"ping");
+    let spent: Value = serde_json::from_str(&ack).unwrap();
+    assert_eq!(spent["ok"], true);
+    assert_eq!(spent["timing"]["path"], "ticket");
+    for phase in ["read", "checks", "admit", "dns", "connect", "total"] {
+        assert!(
+            spent["timing"][phase].is_number(),
+            "{phase} missing from {}",
+            spent["timing"]
+        );
+    }
+    assert!(
+        spent["timing"].get("verify").is_none(),
+        "a ticket carries no proof"
+    );
+    assert_eq!(read_all(stream), b"ok:ping", "the relay is unchanged");
 }
 
 #[test]
