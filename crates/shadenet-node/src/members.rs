@@ -112,7 +112,13 @@ fn read(path: &PathBuf, rln_identifier: &BigUint) -> Result<State, Error> {
             })
         })
         .collect::<Result<Vec<Fr>, _>>()?;
-    let root = fr_to_dec(&MerkleTree::new(rln_identifier, TREE_DEPTH, &leaves).root());
+    let tree = MerkleTree::try_new(rln_identifier, TREE_DEPTH, &leaves).map_err(|message| {
+        Error::FileContent {
+            path: path.clone(),
+            message,
+        }
+    })?;
+    let root = fr_to_dec(&tree.root());
     Ok(State {
         root,
         leaves: leaves.iter().map(fr_to_dec).collect(),

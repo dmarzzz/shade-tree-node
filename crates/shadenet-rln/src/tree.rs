@@ -26,27 +26,28 @@
 //! `identityPathIndex[20]`), matching `Group.generateMerkleProof` (which flattens
 //! each arity-2 sibling list to its single element).
 
+use crate::poseidon::{POSEIDON1, POSEIDON2};
 use ark_bn254::Fr;
+use ark_ff::AdditiveGroup;
 use ark_ff::{BigInteger, PrimeField};
-use light_poseidon::{Poseidon, PoseidonHasher};
 use num_bigint::BigUint;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use sha3::{Digest, Keccak256};
 
 /// circom-rln tree depth (`RLN(20,16)`).
 pub const TREE_DEPTH: usize = 20;
+/// Maximum supported binary tree depth.
+pub const MAX_DEPTH: usize = 32;
 
 /// `poseidon2([a, b])` over BN254 — circomlib / poseidon-lite compatible.
 pub fn poseidon2(a: Fr, b: Fr) -> Fr {
-    // `new_circom(2)` selects circomlib's t=3 (2-input) round constants + MDS,
-    // the exact parameter set poseidon-lite ships, so digests match byte-for-byte.
-    let mut hasher = Poseidon::<Fr>::new_circom(2).expect("poseidon2 circom params");
-    hasher.hash(&[a, b]).expect("poseidon2 hash")
+    POSEIDON2.with(|h| h.run([Fr::ZERO, a, b], |_, _, _, _, _| {}))
 }
 
-/// `poseidon1([a])` over BN254 — circomlib / poseidon-lite compatible (t=2 params).
+/// `poseidon1([a])` over BN254, circomlib / poseidon-lite compatible.
 pub fn poseidon1(a: Fr) -> Fr {
-    let mut hasher = Poseidon::<Fr>::new_circom(1).expect("poseidon1 circom params");
-    hasher.hash(&[a]).expect("poseidon1 hash")
+    POSEIDON1.with(|h| h.run([Fr::ZERO, a], |_, _, _, _, _| {}))
 }
 
 /// The RLN `rateCommitment` leaf for an `identitySecret` at a tier `limit`
@@ -106,8 +107,9 @@ pub fn parse_fr(s: &str) -> Result<Fr, String> {
         None => None,
     }
     .ok_or_else(|| format!("{:?} is not a decimal or 0x-hex field element", truncate(s)))?;
-    let modulus = BigUint::from_bytes_be(&Fr::MODULUS.to_bytes_be());
-    if big >= modulus {
+    static MODULUS: std::sync::LazyLock<BigUint> =
+        std::sync::LazyLock::new(|| BigUint::from_bytes_be(&Fr::MODULUS.to_bytes_be()));
+    if big >= *MODULUS {
         return Err(format!(
             "{:?} is not below the BN254 scalar field modulus",
             truncate(s)
@@ -128,16 +130,37 @@ pub struct MerkleTree {
     nodes: Vec<Vec<Fr>>, // len == depth + 1; nodes[0] == leaves, nodes[depth] == [root]
 }
 
+pub(crate) fn max_leaves(depth: usize) -> usize {
+    if depth >= usize::BITS as usize {
+        usize::MAX
+    } else {
+        1usize << depth
+    }
+}
+
 impl MerkleTree {
     /// Build the tree from a group `id` (its keccak-hash seeds the zeroes), the
     /// tree `depth`, and the ordered `leaves` (rate commitments). Mirrors the
     /// `IncrementalMerkleTree` constructor's leaf-based build precisely.
+    ///
+    /// # Panics
+    /// Panics if depth is outside `1..=MAX_DEPTH` or leaves exceed capacity.
     pub fn new(id: &BigUint, depth: usize, leaves: &[Fr]) -> Self {
-        assert!(depth >= 1, "tree depth must be >= 1");
+        Self::try_new(id, depth, leaves).unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// Reject invalid depth or excess leaves before allocating any tree rows.
+    pub fn try_new(id: &BigUint, depth: usize, leaves: &[Fr]) -> Result<Self, String> {
+        if !(1..=MAX_DEPTH).contains(&depth) {
+            return Err(format!("tree depth must be in 1..={MAX_DEPTH}"));
+        }
+        if leaves.len() > max_leaves(depth) {
+            return Err("members exceed tree capacity".into());
+        }
 
         // zeroes[0] = hash(id); zeroes[l+1] = poseidon2(zeroes[l], zeroes[l]).
         let mut zeroes = Vec::with_capacity(depth);
-        let mut z = keccak_hash_to_field(id);
+        let mut z = Self::zero_value_for(id);
         for _ in 0..depth {
             zeroes.push(z);
             z = poseidon2(z, z);
@@ -151,35 +174,30 @@ impl MerkleTree {
         if leaves.is_empty() {
             // Match JS: an empty tree's root is the final zero value.
             nodes[depth].push(empty_root);
-            return MerkleTree {
+            return Ok(Self {
                 depth,
                 zeroes,
                 nodes,
-            };
+            });
         }
 
         for level in 0..depth {
-            let len = nodes[level].len();
-            let count = len.div_ceil(2); // ceil(len / arity), arity == 2
-            for index in 0..count {
-                let left = nodes[level]
-                    .get(2 * index)
-                    .copied()
-                    .unwrap_or(zeroes[level]);
-                let right = nodes[level]
-                    .get(2 * index + 1)
-                    .copied()
-                    .unwrap_or(zeroes[level]);
-                let parent = poseidon2(left, right);
-                nodes[level + 1].push(parent);
+            let children = &nodes[level];
+            let parent =
+                |pair: &[Fr]| poseidon2(pair[0], pair.get(1).copied().unwrap_or(zeroes[level]));
+            #[cfg(feature = "parallel")]
+            if children.len() >= 256 {
+                nodes[level + 1] = children.par_chunks(2).map(parent).collect();
+                continue;
             }
+            nodes[level + 1] = children.chunks(2).map(parent).collect();
         }
 
-        MerkleTree {
+        Ok(Self {
             depth,
             zeroes,
             nodes,
-        }
+        })
     }
 
     /// The tree depth.
@@ -202,11 +220,31 @@ impl MerkleTree {
         self.nodes[0].iter().position(|l| l == leaf)
     }
 
+    /// Snapshot for repeated lookups against the same root. As in `index_of`,
+    /// duplicates (including empty slots) resolve to the first index. Rebuild
+    /// after any edit; a single lookup need not pay for a map allocation.
+    pub fn leaf_index_map(&self) -> std::collections::HashMap<Fr, usize> {
+        let mut indices = std::collections::HashMap::with_capacity(self.nodes[0].len());
+        for (index, &leaf) in self.nodes[0].iter().enumerate() {
+            indices.entry(leaf).or_insert(index);
+        }
+        indices
+    }
+
     /// The leaf value at `index` (mirrors `Group.members[index]`). After a
     /// [`remove`](Self::remove) the vacated slot reads back as the tree zero
     /// value (`zeroes[0]`).
+    ///
+    /// # Panics
+    /// Panics if `index` is not an existing leaf slot.
     pub fn leaf(&self, index: usize) -> Fr {
         self.nodes[0][index]
+    }
+
+    /// The zero value of any tree built for group `id`, whatever its depth or
+    /// leaves. [`try_new`](Self::try_new) seeds `zeroes[0]` from this function.
+    pub fn zero_value_for(id: &BigUint) -> Fr {
+        keccak_hash_to_field(id)
     }
 
     /// The tree zero value (`zeroes[0]` = `hash(id)`), i.e. the value a removed
@@ -227,37 +265,53 @@ impl MerkleTree {
     /// The leaf count is unchanged, so higher-level node lengths are unchanged;
     /// the tree never collapses to the empty-tree special case (a fully-emptied
     /// tree still has `len` zero-valued leaves, matching the JS group).
+    ///
+    /// # Panics
+    /// Panics if `index` is not an existing leaf slot.
     pub fn remove(&mut self, index: usize) {
+        self.update(index, self.zeroes[0]);
+    }
+
+    /// Append, without recycling deleted indices. Panics if the tree is full.
+    pub fn insert(&mut self, leaf: Fr) -> usize {
+        let index = self.nodes[0].len();
+        assert!(index < max_leaves(self.depth), "tree is full");
+        self.nodes[0].push(leaf);
+        self.refresh_path(index);
+        index
+    }
+
+    /// Replace an existing slot, recomputing just its ancestors.
+    ///
+    /// # Panics
+    /// Panics if `index` is not an existing leaf slot.
+    pub fn update(&mut self, index: usize, leaf: Fr) {
         assert!(
             index < self.nodes[0].len(),
             "leaf index {index} out of range"
         );
-        // Zero-in-place: set the leaf to the tree's zero value, then recompute.
-        self.nodes[0][index] = self.zeroes[0];
-        self.recompute();
+        if self.nodes[0][index] != leaf {
+            self.nodes[0][index] = leaf;
+            self.refresh_path(index);
+        }
     }
 
-    /// Recompute `nodes[1..=depth]` from the current `nodes[0]`, filling missing
-    /// right-children with `zeroes[level]` — the identical fold `new` performs, so
-    /// a zero-in-place `remove` yields exactly the root a fresh build over the same
-    /// (post-removal) leaf array would.
-    fn recompute(&mut self) {
+    fn refresh_path(&mut self, mut index: usize) {
         for level in 0..self.depth {
-            let len = self.nodes[level].len();
-            let count = len.div_ceil(2); // ceil(len / arity), arity == 2
-            let mut parents = Vec::with_capacity(count);
-            for index in 0..count {
-                let left = self.nodes[level]
-                    .get(2 * index)
-                    .copied()
-                    .unwrap_or(self.zeroes[level]);
-                let right = self.nodes[level]
-                    .get(2 * index + 1)
-                    .copied()
-                    .unwrap_or(self.zeroes[level]);
-                parents.push(poseidon2(left, right));
+            let children = &self.nodes[level];
+            let left = children[index & !1];
+            let right = children
+                .get(index | 1)
+                .copied()
+                .unwrap_or(self.zeroes[level]);
+            let parent = poseidon2(left, right);
+            index /= 2;
+            let row = &mut self.nodes[level + 1];
+            if index == row.len() {
+                row.push(parent);
+            } else {
+                row[index] = parent;
             }
-            self.nodes[level + 1] = parents;
         }
     }
 
@@ -267,6 +321,9 @@ impl MerkleTree {
     /// is the proof leaf's position (`0` = left, `1` = right) at level `l`.
     /// Matches `IncrementalMerkleTree.createProof` for arity 2 (one sibling per
     /// level, as flattened by `Group.generateMerkleProof`).
+    ///
+    /// # Panics
+    /// Panics if `index` is not an existing leaf slot.
     pub fn create_proof(&self, index: usize) -> (Vec<Fr>, Vec<u8>) {
         assert!(
             index < self.nodes[0].len(),

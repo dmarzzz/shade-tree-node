@@ -86,8 +86,16 @@ pub fn is_incomplete(error: &str) -> bool {
 }
 
 pub fn reconstruct(logs: &[Value], rln_identifier: u64) -> Result<DiscoveredMembers, String> {
+    reconstruct_at_depth(logs, rln_identifier, TREE_DEPTH)
+}
+
+fn reconstruct_at_depth(
+    logs: &[Value],
+    rln_identifier: u64,
+    depth: usize,
+) -> Result<DiscoveredMembers, String> {
     let id = BigUint::from(rln_identifier);
-    let empty = MerkleTree::new(&id, TREE_DEPTH, &[]);
+    let empty = MerkleTree::try_new(&id, depth, &[])?;
     let zero = fr_to_dec(&empty.zero_value());
     let mut ordered = logs.to_vec();
     ordered.sort_by_key(log_order);
@@ -140,7 +148,8 @@ pub fn reconstruct(logs: &[Value], rln_identifier: u64) -> Result<DiscoveredMemb
         .iter()
         .map(|m| parse_fr(m).map_err(|e| format!("member set from RPC: {e}")))
         .collect::<Result<Vec<_>, _>>()?;
-    let tree = MerkleTree::new(&id, TREE_DEPTH, &fields);
+    let tree = MerkleTree::try_new(&id, depth, &fields)
+        .map_err(|e| format!("member set from RPC: {e}"))?;
     Ok(DiscoveredMembers {
         document: MembersDocument {
             version: 2,
@@ -203,6 +212,15 @@ mod tests {
             "logIndex": format!("0x{index:x}"),
             "topics": [topic, format!("0x{commitment:064x}")],
         })
+    }
+
+    #[test]
+    fn oversized_rpc_member_set_returns_an_error() {
+        let logs = [log_v4(1, 0, 1), log_v4(2, 1, 2), log_v4(3, 2, 3)];
+        assert_eq!(
+            reconstruct_at_depth(&logs, 1, 1).err().as_deref(),
+            Some("member set from RPC: members exceed tree capacity")
+        );
     }
 
     fn log_v4(commitment: u64, index: u64, block: u64) -> Value {

@@ -43,20 +43,50 @@ The harness requires the root npm dependencies and a Rust toolchain.
 
 The upstream Zerokit `rln` crate consumes its own `arkzkey` resources and does
 not read this repository's snarkjs `.zkey` directly. `ark-circom` reads the
-checked-in `rln_final.zkey` and `rln.wasm`, calculates the matching witness,
-and lets `ark-groth16` emit a proof in the shape expected by the JavaScript
-verifier. This avoids mixing a proving key and witness graph from different
-artifact sets.
+checked-in `rln_final.zkey`, and `ark-groth16` emits a proof in the shape
+expected by the JavaScript verifier. The witness comes from the native
+calculator or from `rln.wasm`, as described below.
+
+## Witness calculation
+
+`ResidentProver` chooses the witness calculator when it loads an artifact set:
+
+- **Native** (`src/native_witness.rs`): used only when the SHA-256 digests of
+  `rln.wasm`, `rln_final.zkey` and `verification_key.json` all equal the
+  constants in `native_artifacts` in `src/prover.rs`. The checked-in RLN set
+  matches, whether it is embedded (`circuits_dir: None`) or read from a
+  directory. The code is specialized to that circuit's wire layout.
+- **Wasmer**: used when any of the three digests differs, even if only the
+  formatting of the verification key changed. It runs the `rln.wasm` from the
+  loaded set.
+
+The digests are separate from `testdata/zk-artifacts.lock.json`. Updating the
+lock does not enable the native calculator for new artifacts.
+`ResidentProver::uses_native_witness` reports the choice. The choice is fixed at
+load: an error from the native calculator is returned, not retried with Wasmer.
+
+Withdraw proofs (`src/withdraw.rs`) and the interoperability probe
+(`src/main.rs`) always use Wasmer.
+
+## Pre-built trees
+
+`build_envelope_with_tree` returns an error if the tree's zero value does not
+match `input.rln_identifier`. `build_envelope_with_proof` and
+`ResidentProver::prove_with_merkle_proof` take only a root and path, so they
+cannot make this check. Their caller must use a tree built for the same
+identifier.
 
 ## Layout
 
-- `src/lib.rs` — public crate surface.
-- `src/prover.rs` — witness calculation and Groth16 proving.
-- `src/tree.rs` — native depth-20 Poseidon membership tree.
-- `src/artifacts.rs` — embedded artifact lock and identifiers.
-- `src/main.rs` — interoperability probe.
-- `src/bin/tree.rs` — root/path helper used by the harness.
-- `interop/` — JavaScript/Rust fixtures and end-to-end checks.
+- `src/lib.rs`: public crate surface.
+- `src/prover.rs`: artifact loading, witness selection and Groth16 proving.
+- `src/native_witness.rs`: native witness for the pinned RLN circuit.
+- `src/poseidon.rs`: Poseidon permutation shared by the tree and native witness.
+- `src/tree.rs`: native depth-20 Poseidon membership tree.
+- `src/artifacts.rs`: embedded artifact lock and identifiers.
+- `src/main.rs`: interoperability probe.
+- `src/bin/tree.rs`: root/path helper used by the harness.
+- `interop/`: JavaScript/Rust fixtures and end-to-end checks.
 
 ## Artifact warning
 
