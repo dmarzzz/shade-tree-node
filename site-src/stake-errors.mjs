@@ -1,6 +1,9 @@
 // Every failure the Get access page can hit, as one plain sentence and a next step. The wallet's
 // and the SDK's own messages are kept on `detail` for the curious; the visitor reads `text`.
 // Pure and testable: test/stake-site.selftest.mjs feeds it the errors the SDK and wallets raise.
+// The chain's name, its currency label and whether it has faucets default to the chain of the
+// record the page is built from (profile.mjs); a caller or a test can name another chain's.
+import { CHAIN_NAME, FAUCETS, NATIVE_LABEL } from "./profile.mjs";
 
 const USER_REJECTED = new Set([4001, "ACTION_REJECTED"]);
 
@@ -14,7 +17,7 @@ function walletCode(error) {
 }
 
 export function explainError(error, context = {}) {
-  const { action = "stake", chainName = "Sepolia", need = null, balance = null } = context;
+  const { action = "stake", chainName = CHAIN_NAME, nativeLabel = NATIVE_LABEL, faucets = FAUCETS.length > 0, need = null, balance = null } = context;
   const message = messageOf(error);
   const lower = message.toLowerCase();
   const code = walletCode(error);
@@ -39,7 +42,9 @@ export function explainError(error, context = {}) {
   if (/insufficient funds|needs at least|exceeds the balance|not enough/i.test(message)) {
     const have = balance ? ` This wallet has ${balance}.` : "";
     const want = need ? ` The stake needs ${need} plus gas.` : "";
-    return { text: `Not enough ${chainName} ETH in this wallet.${have}${want}`, next: "Faucets are under Leave and details. Someone else can stake for you: copy the link and send it to them.", detail };
+    // Only a chain with faucets has a faucet section to point at (stake-page.mjs).
+    const elsewhere = "Someone else can stake for you: copy the link and send it to them.";
+    return { text: `Not enough ${nativeLabel} in this wallet.${have}${want}`, next: faucets ? `Faucets are under Leave and details. ${elsewhere}` : elsewhere, detail };
   }
   if (/reverted/i.test(message)) {
     return { text: `${chainName} rejected the transaction, so nothing changed on chain beyond the gas it burned.`, next: "Reload and connect the wallet to see whether this identity commitment is already staked. If it reverts again, report it with the transaction link.", detail };
@@ -57,7 +62,7 @@ export function explainError(error, context = {}) {
     return { text: message, next: null, detail };
   }
   if (/rpc|eth_|network error|failed to fetch|timeout|timed out|could not detect network|missing revert data/i.test(lower)) {
-    return { text: `Could not reach ${chainName} through the wallet's RPC.`, next: "Try again in a moment. If it keeps failing, switch the wallet's RPC endpoint for Sepolia.", detail };
+    return { text: `Could not reach ${chainName} through the wallet's RPC.`, next: `Try again in a moment. If it keeps failing, switch the wallet's RPC endpoint for ${chainName}.`, detail };
   }
   if (/clipboard/i.test(message)) {
     return { text: "Could not use the clipboard.", next: "Select the text on the page and copy it by hand.", detail };

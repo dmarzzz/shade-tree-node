@@ -1,6 +1,7 @@
 // The Get access page's only source of numbers and addresses: the bundled network record.
 // Every price, tier, rate and address on /stake/ comes from here, so a redeploy (new contract,
 // new economics) is a rebuild, not a copy edit. esbuild inlines the JSON at bundle time.
+import { chainFor } from "./chains.mjs";
 import deployment from "./record.mjs";
 export { SITE_NETWORK, CLIENT_RELEASE } from "./record.mjs";
 
@@ -19,7 +20,14 @@ export const RPC_URL = staked.rpcUrl;
 export const DEPLOY_BLOCK = staked.deployBlock;
 export const DEFAULT_LIMIT = BigInt(staked.defaultLimit);
 export const UNBONDING_SECONDS = staked.unbondingSeconds;
-export const EXPLORER_URL = CHAIN_ID === 11155111n ? "https://sepolia.etherscan.io" : null;
+// The record names its chain by id; what the page says about that chain (name, currency label,
+// explorer, faucets) is the row of the one chain table with that id (chains.mjs).
+export const CHAIN = chainFor(CHAIN_ID);
+export const CHAIN_NAME = CHAIN.name;
+// The currency as the page prints it after an amount: "Sepolia ETH" for test ether, "ETH" on mainnet.
+export const NATIVE_LABEL = CHAIN.nativeLabel;
+export const EXPLORER_URL = CHAIN.explorerUrl;
+export const FAUCETS = CHAIN.faucets;
 // What `register` takes: the tier-bound leaf today, or the bare identity commitment once the
 // contract derives the leaf itself (audit 2.1.4, Option A). Absent means the current leaf ABI.
 export const REGISTER_INPUT = staked.registerInput === "identityCommitment" ? "identityCommitment" : "leaf";
@@ -71,5 +79,3 @@ export function formatDuration(seconds) {
 export function shortAddress(address) {
   return `${address.slice(0, 6)}…${address.slice(-4)}`;
 }
-
-export const CHAIN_NAME = CHAIN_ID === 11155111n ? "Sepolia" : `chain ${CHAIN_ID}`;
