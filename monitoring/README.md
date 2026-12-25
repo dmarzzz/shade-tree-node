@@ -33,7 +33,7 @@ Files:
 | `shade_tree_gateway_verify_seconds` | histogram | `le` (on `_bucket`) | `packages/node/gateway/gateway.mjs` |
 | `shade_tree_gateway_upstream_connect_seconds` | histogram | `le` (on `_bucket`) | `packages/node/gateway/gateway.mjs` |
 | `shade_tree_gateway_phase_seconds` | histogram | `path` (tunnel\|session\|ticket), `phase` (read\|checks\|verify_wait\|verify\|admit\|dns\|connect\|ack\|total), `le` | `crates/shadenet-node/src/phases.rs` (Rust node only) |
-| `shade_tree_gateway_root_refresh_seconds` | histogram | `result` (ok\|failed), `scan` (incremental\|full\|proof\|unknown), `le` | `crates/shadenet-node/src/chain.rs` (Rust node only) |
+| `shade_tree_gateway_root_refresh_seconds` | histogram | `result` (ok\|failed), `scan` (incremental\|full\|proof\|unknown), `le` (0.5 s to 300 s) | `crates/shadenet-node/src/chain.rs` (Rust node only) |
 | `shade_tree_gateway_root_log_pages_total` | counter | `result` (ok\|failed) | `crates/shadenet-node/src/chain.rs` (Rust node only) |
 | `shade_tree_gateway_trusted_roots` | gauge | `source` (invited\|staked\|paid) | `packages/node/gateway/gateway.mjs` |
 | `shade_tree_gateway_root_source_degraded` | gauge | `source` | `packages/node/gateway/gateway.mjs` |

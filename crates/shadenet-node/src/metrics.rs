@@ -15,7 +15,7 @@ pub(crate) const DEFINITIONS: &[Definition] = &[
     ("shade_tree_gateway_verify_seconds", Kind::Histogram, "verifyEnvelope() latency in seconds (cheap-first checks + Groth16)."),
     ("shade_tree_gateway_upstream_connect_seconds", Kind::Histogram, "Node-to-destination TCP connect latency in seconds. No destination labels are recorded."),
     ("shade_tree_gateway_phase_seconds", Kind::Histogram, "Time an admitted request spent in each step inside the node, by path=tunnel|session|ticket and phase=read|checks|verify_wait|verify|admit|dns|connect|ack|total (total = accept to ack written). No destination labels are recorded."),
-    ("shade_tree_gateway_root_refresh_seconds", Kind::Histogram, "One admission-root read of one contract, by result=ok|failed and scan=incremental|full|proof|unknown (full = member logs reread from the deploy block)."),
+    ("shade_tree_gateway_root_refresh_seconds", Kind::SlowHistogram, "One admission-root read of one contract, by result=ok|failed and scan=incremental|full|proof|unknown (full = member logs reread from the deploy block). Buckets run from 0.5 s to 300 s."),
     ("shade_tree_gateway_root_log_pages_total", Kind::Counter, "eth_getLogs calls made by admission-root reads, by result=ok|failed."),
     ("shade_tree_gateway_tunnel_closes_total", Kind::Counter, "Established tunnels closed by the gateway, by reason (idle-timeout|payload-limit|upstream-error)."),
     ("shade_tree_gateway_trusted_roots", Kind::Gauge, "Trusted admission roots right now, by bounded source=invited|staked|paid."),

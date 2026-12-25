@@ -18,6 +18,11 @@ const MAX_LABEL_VALUE: usize = 160;
 const LATENCY_BUCKETS: [f64; 12] = [
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
+/// Bounds for work that takes seconds to minutes, such as a member-set read from a public RPC
+/// endpoint: under the latency bounds every such sample would land past the last one.
+const SLOW_BUCKETS: [f64; 12] = [
+    0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 30.0, 45.0, 60.0, 90.0, 120.0, 300.0,
+];
 const REQUEST_HEAD_MAX: usize = 8 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -26,6 +31,8 @@ pub enum Kind {
     Counter,
     Gauge,
     Histogram,
+    /// A histogram with bounds from half a second to five minutes (`SLOW_BUCKETS`).
+    SlowHistogram,
 }
 
 impl Kind {
@@ -33,7 +40,16 @@ impl Kind {
         match self {
             Self::Counter => "counter",
             Self::Gauge => "gauge",
-            Self::Histogram => "histogram",
+            Self::Histogram | Self::SlowHistogram => "histogram",
+        }
+    }
+
+    /// The bucket bounds of a histogram kind, in seconds; `None` for a counter or a gauge.
+    fn bounds(self) -> Option<&'static [f64]> {
+        match self {
+            Self::Histogram => Some(&LATENCY_BUCKETS),
+            Self::SlowHistogram => Some(&SLOW_BUCKETS),
+            Self::Counter | Self::Gauge => None,
         }
     }
 }
@@ -273,17 +289,17 @@ impl Registry {
             return;
         }
         self.update(name, labels, |kind, series| {
-            if kind != Kind::Histogram {
+            let Some(bounds) = kind.bounds() else {
                 return;
-            }
+            };
             let histogram = series.histogram.get_or_insert_with(|| Histogram {
-                counts: vec![0; LATENCY_BUCKETS.len()],
+                counts: vec![0; bounds.len()],
                 sum: 0.0,
                 count: 0,
             });
             histogram.count += 1;
             histogram.sum += seconds;
-            for (i, bound) in LATENCY_BUCKETS.iter().enumerate() {
+            for (i, bound) in bounds.iter().enumerate() {
                 if seconds <= *bound {
                     histogram.counts[i] += 1;
                 }
@@ -311,7 +327,7 @@ impl Registry {
         let metrics = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
         metrics
             .get(name)
-            .filter(|m| m.kind != Kind::Histogram)
+            .filter(|m| m.kind.bounds().is_none())
             .map(|m| {
                 m.series
                     .values()
@@ -354,8 +370,8 @@ impl Registry {
                 } else {
                     format!("{{{key}}}")
                 };
-                match (&metric.kind, &series.histogram) {
-                    (Kind::Histogram, Some(histogram)) => {
+                match (metric.kind.bounds(), &series.histogram) {
+                    (Some(bounds), Some(histogram)) => {
                         let with_le = |le: &str| {
                             if key.is_empty() {
                                 format!("{{le=\"{le}\"}}")
@@ -363,7 +379,7 @@ impl Registry {
                                 format!("{{{key},le=\"{le}\"}}")
                             }
                         };
-                        for (i, bound) in LATENCY_BUCKETS.iter().enumerate() {
+                        for (i, bound) in bounds.iter().enumerate() {
                             out.push_str(&format!(
                                 "{name}_bucket{} {}\n",
                                 with_le(&format_number(*bound)),
@@ -381,7 +397,7 @@ impl Registry {
                         ));
                         out.push_str(&format!("{name}_count{suffix} {}\n", histogram.count));
                     }
-                    (Kind::Histogram, None) => {}
+                    (Some(_), None) => {}
                     _ => out.push_str(&format!("{name}{suffix} {}\n", format_number(series.value))),
                 }
             }
@@ -567,6 +583,44 @@ mod tests {
         );
         assert_eq!(format_number(1_791_191_700.779), "1791191700.779");
         assert_eq!(escape_label_value("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+    }
+
+    #[test]
+    fn a_slow_histogram_has_bounds_past_ten_seconds_and_keeps_its_labels() {
+        let registry = Registry::new(
+            "node",
+            "0",
+            "0",
+            &[
+                ("fast_seconds", Kind::Histogram, "A latency."),
+                ("slow_seconds", Kind::SlowHistogram, "A chain read."),
+            ],
+        );
+        // a throttled member-set read: past every latency bound, inside the slow ones
+        registry.observe("fast_seconds", 27.0);
+        registry.observe_with("slow_seconds", &[("scan", "full")], 27.0);
+        registry.observe_with("slow_seconds", &[("scan", "full")], 62.5);
+        registry.observe_with("slow_seconds", &[("scan", "full")], f64::NAN);
+        let text = registry.render();
+        assert!(text.contains("# TYPE slow_seconds histogram\n"), "{text}");
+        assert!(
+            text.contains("fast_seconds_bucket{le=\"10\"} 0\nfast_seconds_bucket{le=\"+Inf\"} 1\n"),
+            "{text}"
+        );
+        for line in [
+            "slow_seconds_bucket{scan=\"full\",le=\"15\"} 0\n",
+            "slow_seconds_bucket{scan=\"full\",le=\"30\"} 1\n",
+            "slow_seconds_bucket{scan=\"full\",le=\"60\"} 1\n",
+            "slow_seconds_bucket{scan=\"full\",le=\"90\"} 2\n",
+            "slow_seconds_bucket{scan=\"full\",le=\"300\"} 2\nslow_seconds_bucket{scan=\"full\",le=\"+Inf\"} 2\n",
+            "slow_seconds_sum{scan=\"full\"} 89.5\nslow_seconds_count{scan=\"full\"} 2\n",
+        ] {
+            assert!(text.contains(line), "{line} missing from:\n{text}");
+        }
+        assert!(
+            registry.values("slow_seconds").is_empty(),
+            "a histogram has no single value"
+        );
     }
 
     #[test]
