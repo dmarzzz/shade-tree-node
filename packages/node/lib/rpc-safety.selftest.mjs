@@ -176,6 +176,10 @@ assert.equal(rpcAnswerText({ code: 3, message: "execution reverted", data: "0x08
 assert.equal(rpcAnswerText({ message: "getLogs request exceeded max allowed range", data: { details: { maxAllowedRange: 30000 } } }), "getLogs request exceeded max allowed range");
 assert.equal(rpcAnswerText({ code: -32000 }), "JSON-RPC error");
 assert.equal(rpcAnswerText({ message: "m", data: "x".repeat(5000) }).length, 3 + 300);
+// the cut counts characters, not UTF-16 units, and never leaves half of a surrogate pair
+const astral = rpcAnswerText({ message: "m", data: `a${"\u{1F512}".repeat(5000)}` });
+assert.equal([...astral].length, 3 + 300);
+assert.equal(astral.isWellFormed(), true);
 const capped = async (url, options) => {
   const body = JSON.parse(options.body);
   return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: -32602, message: "invalid params", data: "Block range too large: maximum 1400 blocks without an access key." } }), { status: 200 });

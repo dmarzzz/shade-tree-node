@@ -206,7 +206,9 @@ export function rpcAnswerText(error) {
   const message = typeof error?.message === "string" && error.message ? error.message : "JSON-RPC error";
   const data = typeof error?.data === "string" ? error.data.trim() : "";
   if (!data || data.startsWith("0x")) return message;
-  return `${message}: ${[...data].slice(0, RPC_ANSWER_DATA_CHARS).join("")}`;
+  // Cut by UTF-16 units before counting characters: the reply body has no size cap here, and
+  // spreading a multi-megabyte `data` into an array to keep 300 characters of it would not be bounded.
+  return `${message}: ${[...data.slice(0, 2 * RPC_ANSWER_DATA_CHARS)].slice(0, RPC_ANSWER_DATA_CHARS).join("")}`;
 }
 
 // A small raw JSON-RPC call used both by the root provider and by the bounded ethers bootstrap.
