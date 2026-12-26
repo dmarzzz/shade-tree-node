@@ -1,0 +1,450 @@
+{
+  "schema": "shade-tree-public-grove-v2",
+  "network": "sepolia",
+  "observedAt": "2026-12-26T12:45:00.000Z",
+  "source": {
+    "bootnodeReachable": true,
+    "directoryVerified": true,
+    "definition": "announced-within-ttl",
+    "cadenceMinutes": 15
+  },
+  "nodes": {
+    "announced": 64
+  },
+  "growth": {
+    "windowHours": 24,
+    "announcedNodeHours": 982,
+    "samples": 97
+  },
+  "privacy": {
+    "identities": false,
+    "locations": false,
+    "traffic": false,
+    "stablePositions": false,
+    "futureSharedStatsMinReportingNodes": 5
+  },
+  "history": [
+    {
+      "at": "2026-12-25T12:30:00.000Z",
+      "announced": 22
+    },
+    {
+      "at": "2026-12-25T12:45:00.000Z",
+      "announced": 22
+    },
+    {
+      "at": "2026-12-25T13:00:00.000Z",
+      "announced": 22
+    },
+    {
+      "at": "2026-12-25T13:15:00.000Z",
+      "announced": 21
+    },
+    {
+      "at": "2026-12-25T13:30:00.000Z",
+      "announced": 21
+    },
+    {
+      "at": "2026-12-25T13:45:00.000Z",
+      "announced": 22
+    },
+    {
+      "at": "2026-12-25T14:00:00.000Z",
+      "announced": 22
+    },
+    {
+      "at": "2026-12-25T14:15:00.000Z",
+      "announced": 22
+    },
+    {
+      "at": "2026-12-25T14:30:00.000Z",
+      "announced": 22
+    },
+    {
+      "at": "2026-12-25T14:45:00.000Z",
+      "announced": 22
+    },
+    {
+      "at": "2026-12-25T15:00:00.000Z",
+      "announced": 22
+    },
+    {
+      "at": "2026-12-25T15:15:00.000Z",
+      "announced": 22
+    },
+    {
+      "at": "2026-12-25T15:30:00.000Z",
+      "announced": 22
+    },
+    {
+      "at": "2026-12-25T15:45:00.000Z",
+      "announced": 22
+    },
+    {
+      "at": "2026-12-25T16:00:00.000Z",
+      "announced": 21
+    },
+    {
+      "at": "2026-12-25T16:15:00.000Z",
+      "announced": 21
+    },
+    {
+      "at": "2026-12-25T16:30:00.000Z",
+      "announced": 22
+    },
+    {
+      "at": "2026-12-25T16:45:00.000Z",
+      "announced": 22
+    },
+    {
+      "at": "2026-12-25T17:00:00.000Z",
+      "announced": 22
+    },
+    {
+      "at": "2026-12-25T17:15:00.000Z",
+      "announced": 20
+    },
+    {
+      "at": "2026-12-25T17:30:00.000Z",
+      "announced": 21
+    },
+    {
+      "at": "2026-12-25T17:45:00.000Z",
+      "announced": 23
+    },
+    {
+      "at": "2026-12-25T18:00:00.000Z",
+      "announced": 23
+    },
+    {
+      "at": "2026-12-25T18:15:00.000Z",
+      "announced": 23
+    },
+    {
+      "at": "2026-12-25T18:30:00.000Z",
+      "announced": 23
+    },
+    {
+      "at": "2026-12-25T18:45:00.000Z",
+      "announced": 23
+    },
+    {
+      "at": "2026-12-25T19:00:00.000Z",
+      "announced": 23
+    },
+    {
+      "at": "2026-12-25T19:15:00.000Z",
+      "announced": 23
+    },
+    {
+      "at": "2026-12-25T19:45:00.000Z",
+      "announced": 23
+    },
+    {
+      "at": "2026-12-25T20:00:00.000Z",
+      "announced": 23
+    },
+    {
+      "at": "2026-12-25T20:15:00.000Z",
+      "announced": 23
+    },
+    {
+      "at": "2026-12-25T20:30:00.000Z",
+      "announced": 23
+    },
+    {
+      "at": "2026-12-25T20:45:00.000Z",
+      "announced": 23
+    },
+    {
+      "at": "2026-12-25T21:00:00.000Z",
+      "announced": 23
+    },
+    {
+      "at": "2026-12-25T21:15:00.000Z",
+      "announced": 23
+    },
+    {
+      "at": "2026-12-25T21:30:00.000Z",
+      "announced": 24
+    },
+    {
+      "at": "2026-12-25T21:45:00.000Z",
+      "announced": 24
+    },
+    {
+      "at": "2026-12-25T22:00:00.000Z",
+      "announced": 24
+    },
+    {
+      "at": "2026-12-25T22:15:00.000Z",
+      "announced": 24
+    },
+    {
+      "at": "2026-12-25T22:30:00.000Z",
+      "announced": 24
+    },
+    {
+      "at": "2026-12-25T22:45:00.000Z",
+      "announced": 24
+    },
+    {
+      "at": "2026-12-25T23:00:00.000Z",
+      "announced": 24
+    },
+    {
+      "at": "2026-12-25T23:15:00.000Z",
+      "announced": 24
+    },
+    {
+      "at": "2026-12-25T23:30:00.000Z",
+      "announced": 24
+    },
+    {
+      "at": "2026-12-25T23:45:00.000Z",
+      "announced": 24
+    },
+    {
+      "at": "2026-12-26T00:00:00.000Z",
+      "announced": 24
+    },
+    {
+      "at": "2026-12-26T00:15:00.000Z",
+      "announced": 24
+    },
+    {
+      "at": "2026-12-26T00:30:00.000Z",
+      "announced": 24
+    },
+    {
+      "at": "2026-12-26T00:45:00.000Z",
+      "announced": 24
+    },
+    {
+      "at": "2026-12-26T01:00:00.000Z",
+      "announced": 24
+    },
+    {
+      "at": "2026-12-26T01:15:00.000Z",
+      "announced": 24
+    },
+    {
+      "at": "2026-12-26T01:30:00.000Z",
+      "announced": 32
+    },
+    {
+      "at": "2026-12-26T01:45:00.000Z",
+      "announced": 43
+    },
+    {
+      "at": "2026-12-26T02:00:00.000Z",
+      "announced": 46
+    },
+    {
+      "at": "2026-12-26T02:15:00.000Z",
+      "announced": 50
+    },
+    {
+      "at": "2026-12-26T02:30:00.000Z",
+      "announced": 55
+    },
+    {
+      "at": "2026-12-26T02:45:00.000Z",
+      "announced": 58
+    },
+    {
+      "at": "2026-12-26T03:00:00.000Z",
+      "announced": 60
+    },
+    {
+      "at": "2026-12-26T03:15:00.000Z",
+      "announced": 60
+    },
+    {
+      "at": "2026-12-26T03:30:00.000Z",
+      "announced": 63
+    },
+    {
+      "at": "2026-12-26T03:45:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T04:00:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T04:15:00.000Z",
+      "announced": 63
+    },
+    {
+      "at": "2026-12-26T04:30:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T04:45:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T05:00:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T05:15:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T05:30:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T05:45:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T06:00:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T06:15:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T06:30:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T06:45:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T07:00:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T07:15:00.000Z",
+      "announced": 63
+    },
+    {
+      "at": "2026-12-26T07:30:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T07:45:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T08:00:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T08:15:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T08:30:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T08:45:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T09:00:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T09:15:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T09:30:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T09:45:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T10:00:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T10:15:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T10:30:00.000Z",
+      "announced": 63
+    },
+    {
+      "at": "2026-12-26T10:45:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T11:00:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T11:15:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T11:30:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T11:45:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T12:00:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T12:15:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T12:30:00.000Z",
+      "announced": 64
+    },
+    {
+      "at": "2026-12-26T12:45:00.000Z",
+      "announced": 64
+    }
+  ],
+  "relay": {
+    "definition": "payload-bytes-relayed",
+    "unit": "bytes",
+    "generatedAt": "2026-12-26T12:45:00.000Z",
+    "delayHours": 6,
+    "minimumCohort": 5,
+    "rounding": {
+      "method": "ceiling",
+      "bucketBytes": "1073741824"
+    },
+    "windows": {
+      "sixHour": {
+        "status": "suppressed",
+        "windowHours": 6,
+        "windowStart": "2026-12-26T00:00:00.000Z",
+        "windowEnd": "2026-12-26T06:00:00.000Z",
+        "reportingNodes": 0,
+        "suppressionReason": "unavailable"
+      },
+      "twentyFourHour": {
+        "status": "suppressed",
+        "windowHours": 24,
+        "windowStart": "2026-12-25T06:00:00.000Z",
+        "windowEnd": "2026-12-26T06:00:00.000Z",
+        "reportingNodes": 0,
+        "suppressionReason": "unavailable"
+      }
+    }
+  },
+  "attestation": {
+    "algorithm": "Ed25519",
+    "keyId": "grove-2026-08",
+    "signature": "uExDtA0ipS/w1nQI+xrVF1Ym1fEMOpF/cqmkbpsdmPEms+AOtjyn1WssPmgjhYj5rrZsnyrZ1BGPtx6UmWADBA=="
+  }
+}
