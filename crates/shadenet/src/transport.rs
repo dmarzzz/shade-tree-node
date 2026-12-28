@@ -761,6 +761,13 @@ impl Client {
     }
 }
 
+/// Only failure to dial proves the ticket never reached its node. A framing
+/// error, disconnect or timeout after that point is not evidence of a refund.
+pub(crate) enum TicketFailure {
+    Dial(Vec<Attempt>),
+    Exchange(Error),
+}
+
 impl Client {
     /// Spend one ticket of a live book at its node (ADR 0011): no proof, no slot. A refusal
     /// is terminal for this ticket; the caller decides whether the book is still usable.
@@ -769,6 +776,19 @@ impl Client {
         gateway: &Gateway,
         spend: TicketSpend,
     ) -> Result<Connected, Error> {
+        self.spend_ticket_inner(gateway, spend)
+            .await
+            .map_err(|failure| match failure {
+                TicketFailure::Dial(attempts) => Error::AllCandidatesFailed { attempts },
+                TicketFailure::Exchange(error) => error,
+            })
+    }
+
+    pub(crate) async fn spend_ticket_inner(
+        &self,
+        gateway: &Gateway,
+        spend: TicketSpend,
+    ) -> Result<Connected, TicketFailure> {
         let envelope = serde_json::json!({
             "v": shadenet_proto::PROTO_MAX,
             "ticket": {
@@ -834,13 +854,13 @@ impl Client {
                         });
                     }
                     let kind = GatewayRefusalKind::from_ack(&ack);
-                    Err(Error::GatewayRefused {
+                    Err(TicketFailure::Exchange(Error::GatewayRefused {
                         gateway: gateway.clone(),
                         kind,
                         ack: Box::new(ack),
                         proof,
                         attempts,
-                    })
+                    }))
                 }
                 Err(error) => {
                     attempts.push(Attempt {
@@ -849,7 +869,9 @@ impl Client {
                         error: Some(error),
                         latency_ms: None,
                     });
-                    Err(Error::AllCandidatesFailed { attempts })
+                    Err(TicketFailure::Exchange(Error::AllCandidatesFailed {
+                        attempts,
+                    }))
                 }
             },
             Err(error) => {
@@ -859,7 +881,7 @@ impl Client {
                     error: Some(error),
                     latency_ms: None,
                 });
-                Err(Error::AllCandidatesFailed { attempts })
+                Err(TicketFailure::Dial(attempts))
             }
         }
     }

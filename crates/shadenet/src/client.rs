@@ -1826,7 +1826,15 @@ impl Client {
             target: target.to_string(),
             isolation: self.book_isolation(ticket.isolation),
         };
-        match self.transport.spend_ticket(&gateway, spend).await {
+        let result = match self.transport.spend_ticket_inner(&gateway, spend).await {
+            Ok(connected) => Ok(connected),
+            Err(transport::TicketFailure::Exchange(error)) => Err(error),
+            Err(transport::TicketFailure::Dial(attempts)) => {
+                self.sessions.refund(&ticket);
+                Err(transport::Error::AllCandidatesFailed { attempts })
+            }
+        };
+        match result {
             Ok(connected) => {
                 self.report_health(&connected.attempts);
                 tracing::info!(gateway = %connected.gateway.label(), %target, ticket = ticket.index, "ticket accepted");
@@ -1869,8 +1877,6 @@ impl Client {
             }
             Err(transport::Error::AllCandidatesFailed { attempts }) => {
                 self.report_health(&attempts);
-                // The node was unreachable: the ticket is still unused on it.
-                self.sessions.refund(&ticket);
                 Err(self
                     .map_transport_error(transport::Error::AllCandidatesFailed { attempts })
                     .await)
@@ -3106,6 +3112,10 @@ mod tests {
                         None => {
                             assert!(envelope.get("ticket").is_some(), "one proof, one book");
                             spends.fetch_add(1, Ordering::SeqCst);
+                            if envelope["target"] == "timeout.test:443" {
+                                let _ = node.read_to_end(&mut Vec::new()).await;
+                                return;
+                            }
                             serde_json::json!({ "ok": true })
                         }
                     };
@@ -3702,6 +3712,32 @@ mod tests {
         settle().await;
         assert!(rig.proofs().is_empty(), "no proof for a client that left");
         assert_eq!(slot::peek(&rig.cursor, EPOCH + 1).unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ticket_ack_timeout_does_not_refund_or_invalidate_other_tickets() {
+        let (_, clock) = hand_clock();
+        let rig = Rig::new("ticket-timeout", None, Duration::ZERO, clock);
+        drop(rig.client.connect(TARGET).await.unwrap());
+        let before = rig.client.session_books()[0].1;
+        let gateways = [Gateway::Onion {
+            onion: NODE.into(),
+            port: 80,
+        }];
+        let result = rig
+            .client
+            .session_spend("timeout.test:443", &gateways)
+            .await;
+        assert!(matches!(result, Err(Error::Transport(message)) if message.contains("timed out")));
+        assert_eq!(rig.spends.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            rig.client.session_books()[0].1,
+            before - 1,
+            "ambiguous spend must not return to the pool"
+        );
+        drop(rig.client.connect(TARGET).await.unwrap());
+        assert_eq!(rig.client.session_books()[0].1, before - 2);
+        assert_eq!(rig.proofs(), vec![EPOCH]);
     }
 
     #[tokio::test(start_paused = true)]
