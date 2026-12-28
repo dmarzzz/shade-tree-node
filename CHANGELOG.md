@@ -27,8 +27,8 @@ throttles a single page of the scan, because the call moves to Tenderly.
   It now holds them and relays them in order, under the same rate limits and byte budget.
 - A local application that reset its connection while the JS proxy was still setting up its
   tunnel ended the whole proxy process. It now cancels only that tunnel.
-- With a pinned node that sends receipts, a reset just after the node accepted a ticket could
-  also end the proxy process. The client no longer waits for receipt scoring at that point.
+- With a pinned node that sends receipts, a reset just after the node acknowledged a tunnel
+  could also end the proxy process. The client no longer waits for receipt scoring at that point.
 
 ### The member lifecycle on a fork of mainnet, in CI (#478 MN1, the last exit criterion)
 
