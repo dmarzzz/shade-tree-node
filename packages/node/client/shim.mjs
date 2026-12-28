@@ -108,6 +108,9 @@ export function makeProxyServer(client, { reg = metrics, logger = log, now = () 
       localClosed = true;
       if (counted) { counted = false; activeTunnels = Math.max(0, activeTunnels - 1); }
     };
+    // Node's HTTP server drops its own error handler before this event. Without one here, a local
+    // reset during setup is an uncaught exception that ends the Proxy; it is only a cancellation.
+    clientSocket.on("error", markLocalClosed);
     clientSocket.once("end", markLocalClosed);
     clientSocket.once("close", markLocalClosed);
     logger.debug("tunnel requested");
