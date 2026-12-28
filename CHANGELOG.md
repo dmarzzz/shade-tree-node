@@ -13,7 +13,8 @@ uncertain ticket aside. A failed dial or a definite refusal that leaves the tick
 still returns it to the book.
 
 If the uncertain ticket was the last one and no proof slots remain, the client now returns
-the transport error immediately instead of attempting another node.
+the transport error at once. Before, it reported `budget_exhausted` or, with the queue on,
+held the request for the next epoch.
 
 ### A log window refused with its cap in the error's data is paged smaller
 
