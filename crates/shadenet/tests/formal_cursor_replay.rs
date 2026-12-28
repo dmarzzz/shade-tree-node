@@ -17,10 +17,15 @@
 //! reissued slot instead of exhaustion) and MUST exit non-zero, proving the replay is not vacuous.
 //! `mutant_kill_gate_rejects_injected_safety_faults` runs the same check in process, one fault at
 //! a time, on every ordinary `cargo test`.
+//!
+//! Unix only: a blocked allocation is detected through a named pipe (see `allocate_blocked`).
+#![cfg(unix)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
@@ -35,9 +40,10 @@ const NETWORKS: [&str; 2] = ["netA", "netB"];
 const COMMITMENT: &str = "42";
 /// Epochs probed with `slot::peek` after every step: the model's domain 1..=8 plus one on each side.
 const PROBE_EPOCHS: std::ops::RangeInclusive<u64> = 0..=9;
-/// How long a blocked allocation is observed before it is judged to be waiting on the lock. The
-/// real allocator waits up to ten seconds for the lock, so it never returns inside this window.
+/// How long an allocation that has reached the held lock is watched for returning anyway.
 const BLOCKED_OBSERVATION: Duration = Duration::from_millis(300);
+/// Upper bound on an allocation either reaching the held lock or returning.
+const ARRIVAL_DEADLINE: Duration = Duration::from_secs(8);
 /// Upper bound on a waiter finishing once the lock is released (it polls every 5ms).
 const RELEASE_DEADLINE: Duration = Duration::from_secs(8);
 
@@ -104,6 +110,21 @@ fn model_peek(state: &Value, net: &str, epoch: u64) -> u64 {
         itf_u64(&cursor["nextSlot"])
     } else {
         0
+    }
+}
+
+/// The outcome the model gives an allocation that decides from `cursor`, for a valid limit.
+fn decide(cursor: &Value, epoch: u64, limit: u64) -> String {
+    let present = cursor["present"].as_bool().expect("present");
+    let (saved, next) = (itf_u64(&cursor["epoch"]), itf_u64(&cursor["nextSlot"]));
+    if present && saved > epoch {
+        return format!("rollback:{saved}:{epoch}");
+    }
+    let next = if present && saved == epoch { next } else { 0 };
+    if next >= limit {
+        format!("exhausted:{epoch}:{limit}")
+    } else {
+        format!("ok:{next}")
     }
 }
 
@@ -189,6 +210,8 @@ fn mutant_allocate(fault: Fault, path: &Path, epoch: u64, limit: u64) -> AllocRe
         lock.push(".lock");
         let started = Instant::now();
         while Path::new(&lock).exists() && started.elapsed() < RELEASE_DEADLINE {
+            // Look at the owner record on every poll, as the real allocator does.
+            let _ = fs::read_to_string(Path::new(&lock).join("owner"));
             thread::sleep(Duration::from_millis(1));
         }
     }
@@ -222,8 +245,6 @@ struct Network {
     path: PathBuf,
     lock: PathBuf,
     waiter: Option<JoinHandle<AllocResult>>,
-    /// Whether the holder moved the cursor after `waiter` blocked.
-    advanced_past_waiter: bool,
     /// Every `(epoch, slot)` the allocator under test actually returned.
     issued: BTreeSet<(u64, u64)>,
 }
@@ -252,7 +273,6 @@ impl Harness {
                     path,
                     lock,
                     waiter: None,
-                    advanced_past_waiter: false,
                     issued: BTreeSet::new(),
                 };
                 (net, network)
@@ -300,32 +320,87 @@ impl Harness {
         Ok("held".into())
     }
 
-    /// Start an allocation while the lock is held and report whether it waits. The observation
-    /// window opens only once the worker thread is running, so a slow thread start is not
-    /// mistaken for waiting; `release_lock` checks again that it never finished under the lock.
-    fn allocate_blocked(&mut self, net: &str, epoch: u64, limit: u64) -> String {
+    /// Start an allocation while the lock is held and report whether it waits.
+    ///
+    /// Elapsed time cannot show that the allocator reached the lock: a descheduled thread looks
+    /// the same, and would then read the cursor only after the holder moved it. The allocator
+    /// looks at the lock's owner record while it waits, so the record is a named pipe here:
+    /// opening it for writing completes only once the allocator has opened it for reading, which
+    /// is after anything it does before the lock. The ordinary record is back in place before
+    /// the allocator gets its answer, so later polls read a plain file.
+    fn allocate_blocked(&mut self, net: &str, epoch: u64, limit: u64) -> Result<String, String> {
         let mutant = self.mutant;
         let network = self.network(net);
-        let path = network.path.clone();
-        let (running, is_running) = mpsc::channel();
-        let handle = thread::spawn(move || {
-            let _ = running.send(());
-            Self::run(mutant, &path, epoch, limit)
-        });
-        is_running.recv().expect("the allocation thread starts");
-        let started = Instant::now();
-        while !handle.is_finished() && started.elapsed() < BLOCKED_OBSERVATION {
-            thread::sleep(Duration::from_millis(1));
+        let owner = network.lock.join("owner");
+        let record = network.path.with_extension("owner.tmp");
+        let pid = std::process::id().to_string();
+        let restore = || {
+            fs::write(&record, &pid)
+                .and_then(|()| fs::rename(&record, &owner))
+                .map_err(|e| format!("cannot restore the lock owner of {net}: {e}"))
+        };
+
+        let pipe = network.path.with_extension("owner.pipe");
+        let made = Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .map_err(|e| format!("cannot run mkfifo: {e}"))?;
+        if !made.success() {
+            return Err(format!("mkfifo failed: {made}"));
         }
-        if handle.is_finished() {
+        fs::rename(&pipe, &owner).map_err(|e| format!("cannot place the owner pipe: {e}"))?;
+        let (arrived, arrival) = mpsc::channel();
+        let pipe_path = owner.clone();
+        let watcher = thread::spawn(move || {
+            let _ = arrived.send(fs::OpenOptions::new().write(true).open(pipe_path));
+        });
+
+        let path = network.path.clone();
+        let handle = thread::spawn(move || Self::run(mutant, &path, epoch, limit));
+        let started = Instant::now();
+        let writer = loop {
+            match arrival.recv_timeout(Duration::from_millis(1)) {
+                Ok(writer) => break Some(writer.map_err(|e| format!("owner pipe: {e}"))?),
+                Err(_) if handle.is_finished() || started.elapsed() >= ARRIVAL_DEADLINE => {
+                    break None;
+                }
+                Err(_) => {}
+            }
+        };
+        let Some(mut writer) = writer else {
+            // Nobody read the record. Open it ourselves so the watcher can finish.
+            drop(fs::File::open(&owner));
+            let _ = watcher.join();
+            restore()?;
+            if !handle.is_finished() {
+                network.waiter = Some(handle);
+                return Err(format!(
+                    "the allocation on {net} never reached the held lock"
+                ));
+            }
             // It did not wait for the lock: report what it did instead.
             let result = handle.join().expect("allocation thread");
             network.note(epoch, &result);
-            return describe(&result);
+            return Ok(describe(&result));
+        };
+        let _ = watcher.join();
+        restore()?;
+        writer
+            .write_all(pid.as_bytes())
+            .map_err(|e| format!("cannot answer the waiter on {net}: {e}"))?;
+        drop(writer);
+
+        let arrived_at = Instant::now();
+        while !handle.is_finished() && arrived_at.elapsed() < BLOCKED_OBSERVATION {
+            thread::sleep(Duration::from_millis(1));
+        }
+        if handle.is_finished() {
+            let result = handle.join().expect("allocation thread");
+            network.note(epoch, &result);
+            return Ok(describe(&result));
         }
         network.waiter = Some(handle);
-        network.advanced_past_waiter = false;
-        "blocked".into()
+        Ok("blocked".into())
     }
 
     /// The lock holder itself advances the persisted cursor while its lock remains held,
@@ -371,7 +446,6 @@ impl Harness {
             let tmp = network.path.with_extension("holder.tmp");
             fs::write(&tmp, body).map_err(|e| format!("write holder tmp: {e}"))?;
             fs::rename(&tmp, &network.path).map_err(|e| format!("rename holder tmp: {e}"))?;
-            network.advanced_past_waiter = network.waiter.is_some();
         }
         network.note(epoch, &result);
         Ok(describe(&result))
@@ -408,11 +482,6 @@ impl Harness {
 }
 
 impl Network {
-    /// Whether an allocation is waiting on a cursor the holder moved after it blocked.
-    fn overtaken(&self) -> bool {
-        self.waiter.is_some() && self.advanced_past_waiter
-    }
-
     /// Record a slot the allocator under test returned.
     fn note(&mut self, epoch: u64, result: &AllocResult) {
         if let Ok(slot) = result {
@@ -456,6 +525,8 @@ fn replay_itf_trace(name: &str, mutant: Option<Fault>) -> Result<Coverage, Strin
 
     let mut harness = Harness::new(name.trim_end_matches(".itf.json"), mutant);
     let mut coverage = Coverage::new();
+    // Per network, what the waiting allocation would return if it used the cursor it arrived at.
+    let mut stale: BTreeMap<String, String> = BTreeMap::new();
 
     for (step, state) in states.iter().enumerate() {
         let action = &state["lastAction"];
@@ -467,7 +538,6 @@ fn replay_itf_trace(name: &str, mutant: Option<Fault>) -> Result<Coverage, Strin
             u64::try_from(value).map_err(|_| format!("{name} step {step} ({op}): bad {what}"))
         };
 
-        let overtaken = op == "release_lock" && harness.network(net).overtaken();
         let harness_error = |error: String| format!("{name} step {step} ({op}): {error}");
         let actual = match op {
             "init" => None,
@@ -484,7 +554,13 @@ fn replay_itf_trace(name: &str, mutant: Option<Fault>) -> Result<Coverage, Strin
             "hold_lock" => Some(harness.hold_lock(net).map_err(harness_error)?),
             "allocate_blocked" => {
                 let (epoch, limit) = (as_u64(epoch, "epoch")?, as_u64(limit, "limit")?);
-                Some(harness.allocate_blocked(net, epoch, limit))
+                let cursor = itf_net(&state["cursors"], net);
+                stale.insert(net.to_string(), decide(cursor, epoch, limit));
+                Some(
+                    harness
+                        .allocate_blocked(net, epoch, limit)
+                        .map_err(harness_error)?,
+                )
             }
             "holder_advance" => {
                 let (epoch, limit) = (as_u64(epoch, "epoch")?, as_u64(limit, "limit")?);
@@ -508,9 +584,11 @@ fn replay_itf_trace(name: &str, mutant: Option<Fault>) -> Result<Coverage, Strin
             let kind = actual.split(':').next().unwrap_or_default();
             *coverage.entry(format!("{op}:{kind}")).or_default() += 1;
             *coverage.entry(format!("{op}:{kind}:{net}")).or_default() += 1;
-            if overtaken {
+            // Only a step where a read from before the wait predicts another outcome can tell a
+            // stale allocator from a correct one.
+            if op == "release_lock" && stale.remove(net).is_some_and(|stale| stale != actual) {
                 *coverage
-                    .entry(format!("{op}:{kind}:after_holder_advance"))
+                    .entry(format!("{op}:{kind}:rejects_stale_read"))
                     .or_default() += 1;
             }
             if actual == "ok:0" {
@@ -641,8 +719,9 @@ fn replay_client_cursor_lock_contention_trace() {
             "release_lock:exhausted",
             "release_lock:rollback",
             // The waiter must act on the cursor the holder left, not on one read before the wait.
-            "release_lock:ok:after_holder_advance",
-            "release_lock:exhausted:after_holder_advance",
+            "release_lock:ok:rejects_stale_read",
+            "release_lock:exhausted:rejects_stale_read",
+            "release_lock:rollback:rejects_stale_read",
         ],
     );
 }
@@ -682,12 +761,12 @@ fn mutant_kill_gate_rejects_injected_safety_faults() {
         (
             LOCK_CONTENTION,
             FAULT_IGNORE_LOCK,
-            "step 14 (allocate_blocked): outcome mismatch: actual=ok:0, expected=blocked",
+            "step 4 (allocate_blocked): outcome mismatch: actual=ok:0, expected=blocked",
         ),
         (
             LOCK_CONTENTION,
             FAULT_STALE_READ,
-            "step 39 (release_lock): outcome mismatch: actual=ok:1, expected=ok:2",
+            "step 8 (release_lock): outcome mismatch: actual=ok:0, expected=ok:1",
         ),
         // The combined mutant that `SHADENET_REPLAY_MUTANT=1` runs, on every trace.
         (
@@ -708,7 +787,7 @@ fn mutant_kill_gate_rejects_injected_safety_faults() {
         (
             LOCK_CONTENTION,
             FAULT_ALL,
-            "step 13 (allocate): outcome mismatch: actual=ok:1, expected=exhausted:2:1",
+            "step 4 (allocate_blocked): outcome mismatch: actual=ok:0, expected=blocked",
         ),
     ];
     for (name, fault, expected_suffix) in cases {

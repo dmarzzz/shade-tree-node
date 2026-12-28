@@ -14,8 +14,9 @@
 //   advanced;
 // - limit validation: a limit outside 1..=65535 is refused (InvalidLimit);
 // - lock-safe serialization: while another holder owns the cursor lock an
-//   allocation blocks and the cursor cannot change, and the blocked
-//   allocation completes against the state it finds after the release;
+//   allocation blocks and changes nothing. The holder itself may advance the
+//   cursor meanwhile (holder_advance), and the blocked allocation completes
+//   against the state it finds after the release;
 // - cross-network isolation: each network has its own cursor path, and an
 //   action on one network never changes the other.
 //
@@ -36,7 +37,7 @@
 //   quint run --step=stepRollover --seed=0x482a --max-steps=30 --invariant=inv_all --out-itf=specs/formal/traces/client_cursor_rollover.itf.json specs/formal/client_slot_cursor.qnt
 //   quint run --step=stepRollbackExhaust --seed=0x482b --max-steps=30 --invariant=inv_all --out-itf=specs/formal/traces/client_cursor_rollback_exhaust.itf.json specs/formal/client_slot_cursor.qnt
 //   quint run --step=stepCrossNetwork --seed=0x482c --max-steps=40 --invariant=inv_all --out-itf=specs/formal/traces/client_cursor_cross_network.itf.json specs/formal/client_slot_cursor.qnt
-//   quint run --step=stepLockContention --seed=0x4860 --max-steps=45 --invariant=inv_all --out-itf=specs/formal/traces/client_cursor_lock_contention.itf.json specs/formal/client_slot_cursor.qnt
+//   quint run --step=stepLockContention --seed=0x48a3 --max-steps=45 --invariant=inv_all --out-itf=specs/formal/traces/client_cursor_lock_contention.itf.json specs/formal/client_slot_cursor.qnt
 //
 // The traces are replayed against the real Rust implementation by
 // crates/shadenet/tests/formal_cursor_replay.rs, which needs no Quint at
@@ -442,8 +443,8 @@ module client_slot_cursor {
       pending.get(n) == prevPending.get(n),
     })
 
-  // The lock serializes allocation: nothing is issued or persisted on a
-  // network while its lock stays held, a waiter exists only behind a held
+  // The lock serializes allocation: while a network's lock stays held only its
+  // holder issues or persists anything, a waiter exists only behind a held
   // lock, and a waiter changes nothing until the release.
   val inv_lock_serialization: bool = and {
     NETWORKS.forall(n => and {
@@ -463,6 +464,8 @@ module client_slot_cursor {
     lastAction.op == "holder_advance" implies and {
       prevLockHeld.get(actedNet),
       lockHeld.get(actedNet),
+      // The waiter keeps the arguments it arrived with.
+      pending.get(actedNet) == prevPending.get(actedNet),
       lastRanAllocation,
     },
     lastAction.op == "allocate_blocked" implies and {
