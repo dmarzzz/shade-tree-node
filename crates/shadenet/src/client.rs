@@ -3026,8 +3026,8 @@ mod tests {
         Book(crate::isolation::CircuitIsolation),
     }
 
-    /// A node that accepts every envelope: a session initialization gets the policy echo, a
-    /// ticket spend opens a tunnel. `dial` is how long an onion rendezvous takes.
+    /// A node that echoes the session policy and accepts each ticket once. Tests can
+    /// simulate a lost ack after the spend. `dial` is how long an onion rendezvous takes.
     struct BookNode {
         dial: Duration,
         books: Arc<AtomicUsize>,
@@ -3039,6 +3039,8 @@ mod tests {
         tunnel_groups: Arc<AtomicUsize>,
         /// Every dial: its group and the book digest its envelope carried.
         dials: Arc<StdMutex<Vec<(Group, String)>>>,
+        /// Includes tickets spent before an ack was lost.
+        spent: Arc<StdMutex<std::collections::HashSet<(String, u64)>>>,
         /// Every byte a tunnel carried to the node after its envelope.
         forwarded: Arc<StdMutex<Vec<u8>>>,
     }
@@ -3053,14 +3055,24 @@ mod tests {
                 group,
                 tunnel_groups: Arc::clone(&self.tunnel_groups),
                 dials: Arc::clone(&self.dials),
+                spent: Arc::clone(&self.spent),
                 forwarded: Arc::clone(&self.forwarded),
             })
         }
     }
 
     impl transport::Dialer for BookNode {
-        fn dial<'a>(&'a self, _gateway: &'a Gateway) -> transport::DialFuture<'a> {
+        fn dial<'a>(&'a self, gateway: &'a Gateway) -> transport::DialFuture<'a> {
             Box::pin(async move {
+                if matches!(gateway, Gateway::Onion { port: 0, .. }) {
+                    return Err("unreachable test port".into());
+                }
+                if matches!(gateway, Gateway::Onion { port: 1, .. }) {
+                    // Dial succeeded but the peer closed before the first write.
+                    let (client, node) = tokio::io::duplex(1);
+                    drop(node);
+                    return Ok(Box::pin(client) as BoxStream);
+                }
                 if !self.dial.is_zero() {
                     tokio::time::sleep(self.dial).await;
                 }
@@ -3068,6 +3080,7 @@ mod tests {
                 let (books, spends) = (Arc::clone(&self.books), Arc::clone(&self.spends));
                 let refuse = Arc::clone(&self.refuse);
                 let (group, dials) = (self.group, Arc::clone(&self.dials));
+                let spent = Arc::clone(&self.spent);
                 let forwarded = Arc::clone(&self.forwarded);
                 tokio::spawn(async move {
                     let mut line = Vec::new();
@@ -3112,6 +3125,21 @@ mod tests {
                         None => {
                             assert!(envelope.get("ticket").is_some(), "one proof, one book");
                             spends.fetch_add(1, Ordering::SeqCst);
+                            let index = envelope["ticket"]["i"].as_u64().unwrap();
+                            let fresh = spent.lock().unwrap().insert((book.to_string(), index));
+                            if !fresh {
+                                let _ = node
+                                    .write_all(b"{\"ok\":false,\"err\":\"ticket-spent\"}\n")
+                                    .await;
+                                return;
+                            }
+                            if envelope["target"] == "disconnect.test:443" {
+                                return;
+                            }
+                            if envelope["target"] == "malformed.test:443" {
+                                let _ = node.write_all(b"not-json\n").await;
+                                return;
+                            }
                             if envelope["target"] == "timeout.test:443" {
                                 let _ = node.read_to_end(&mut Vec::new()).await;
                                 return;
@@ -3243,6 +3271,7 @@ mod tests {
                 group: Group::Base,
                 tunnel_groups: Arc::new(AtomicUsize::new(0)),
                 dials: Arc::clone(&dials),
+                spent: Arc::default(),
                 forwarded: Arc::clone(&forwarded),
             };
             let mut client = Client::with_transport(
@@ -3712,6 +3741,113 @@ mod tests {
         settle().await;
         assert!(rig.proofs().is_empty(), "no proof for a client that left");
         assert_eq!(slot::peek(&rig.cursor, EPOCH + 1).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn ticket_dial_failure_refunds_the_unsent_ticket() {
+        let (_, clock) = hand_clock();
+        let rig = Rig::new("ticket-dial-failure", None, Duration::ZERO, clock);
+        drop(rig.client.connect(TARGET).await.unwrap());
+        let before = rig.client.session_books();
+        let unreachable = [Gateway::Onion {
+            onion: NODE.into(),
+            port: 0,
+        }];
+        let result = rig.client.session_spend(TARGET, &unreachable).await;
+        assert!(
+            matches!(result, Err(Error::Transport(message)) if message.contains("unreachable test port"))
+        );
+        assert_eq!(rig.spends.load(Ordering::SeqCst), 1);
+        assert_eq!(rig.client.session_books(), before);
+        // Index zero opened the first tunnel. The failed dial must put index one back.
+        let next = rig.client.sessions.take(&[NODE.into()]).unwrap();
+        assert_eq!(next.index, 1);
+        assert_eq!(rig.proofs(), vec![EPOCH]);
+    }
+
+    async fn check_ambiguous_ticket(
+        name: &str,
+        target: &str,
+        port: u16,
+        reason: &str,
+        spends: usize,
+    ) {
+        let (_, clock) = hand_clock();
+        let rig = Rig::new(name, None, Duration::ZERO, clock);
+        drop(rig.client.connect(TARGET).await.unwrap());
+        let before = rig.client.session_books()[0].1;
+        let gateways = [Gateway::Onion {
+            onion: NODE.into(),
+            port,
+        }];
+        let result = rig.client.session_spend(target, &gateways).await;
+        assert!(
+            matches!(result, Err(Error::Transport(message)) if message.contains(reason)),
+            "expected {reason}"
+        );
+        assert_eq!(rig.spends.load(Ordering::SeqCst), spends);
+        assert_eq!(rig.client.session_books()[0].1, before - 1, "{reason}");
+    }
+
+    #[tokio::test]
+    async fn ticket_write_failure_does_not_refund() {
+        check_ambiguous_ticket("ticket-write", TARGET, 1, "write envelope", 1).await;
+    }
+
+    #[tokio::test]
+    async fn ticket_disconnect_before_ack_does_not_refund() {
+        check_ambiguous_ticket(
+            "ticket-close",
+            "disconnect.test:443",
+            80,
+            "closed the connection before an ack",
+            2,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn ticket_malformed_ack_does_not_refund() {
+        check_ambiguous_ticket(
+            "ticket-malformed",
+            "malformed.test:443",
+            80,
+            "bad ack json",
+            2,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn two_lost_ticket_acks_do_not_waste_a_proof_slot() {
+        let (_, clock) = hand_clock();
+        let rig = Rig::with_limit("lost-pair", None, Duration::ZERO, clock, 2);
+        let first = rig.client.connect(TARGET).await.unwrap().session;
+        let gateways = [Gateway::Onion {
+            onion: NODE.into(),
+            port: 80,
+        }];
+        // Both tickets are in flight before either error reaches the pool. Refunding
+        // them would make both the normal spend and the recheck under the book
+        // initialization lock hit ticket-spent, triggering a second proof.
+        let (a, b) = tokio::join!(
+            rig.client.session_spend("disconnect.test:443", &gateways),
+            rig.client.session_spend("malformed.test:443", &gateways),
+        );
+        assert!(
+            matches!(a, Err(Error::Transport(message)) if message.contains("closed the connection"))
+        );
+        assert!(matches!(b, Err(Error::Transport(message)) if message.contains("bad ack json")));
+        for _ in 0..3 {
+            let tunnel = rig.client.connect(TARGET).await.unwrap();
+            assert_eq!(
+                rig.proofs(),
+                vec![EPOCH],
+                "replaced a book with usable tickets"
+            );
+            assert_eq!(tunnel.session, first);
+        }
+        assert_eq!(rig.spends.load(Ordering::SeqCst), 6);
     }
 
     #[tokio::test(start_paused = true)]

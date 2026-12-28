@@ -761,8 +761,8 @@ impl Client {
     }
 }
 
-/// Only failure to dial proves the ticket never reached its node. A framing
-/// error, disconnect or timeout after that point is not evidence of a refund.
+/// Only failure to dial proves the ticket never reached its node. A write or
+/// framing error, disconnect or timeout does not prove the ticket is unspent.
 pub(crate) enum TicketFailure {
     Dial(Vec<Attempt>),
     Exchange(Error),

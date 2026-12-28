@@ -4,6 +4,17 @@ ShadeNet was formerly Shade Tree Grove; entries below keep the names they shippe
 
 ## Unreleased
 
+### The Rust client no longer retries tickets after an ambiguous failure
+
+If a node spent a session ticket but its acknowledgement was lost, the Rust client could
+send that ticket again. Two such retries could make it replace a book that still had usable
+tickets, wasting another proof slot. The client now keeps the rest of the book and sets the
+uncertain ticket aside. A failed dial or a definite refusal that leaves the ticket unused
+still returns it to the book.
+
+If the uncertain ticket was the last one and no proof slots remain, the client now returns
+the transport error immediately instead of attempting another node.
+
 ### A log window refused with its cap in the error's data is paged smaller
 
 A member-set read asks for `eth_getLogs` in 10,000-block windows and halves the window when the

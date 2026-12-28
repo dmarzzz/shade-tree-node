@@ -177,8 +177,8 @@ impl SessionPool {
         None
     }
 
-    /// A definite pre-connect refusal that the node refunded (`upstream:*`, `bad-target*`):
-    /// the ticket may be tried again.
+    /// A failed dial sent nothing, or the node confirmed a definite pre-connect
+    /// refusal that left the ticket unused. Only then may it be tried again.
     pub fn refund(&self, ticket: &Ticket) {
         let mut books = self.books.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(book) = books.get_mut(&ticket.onion) {
