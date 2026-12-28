@@ -1098,8 +1098,11 @@ export class ShadeTreeClient {
     // constructor) rather than a static top-level import that would evaluate selection.mjs before
     // the constructor could set its directory/signer env.
     if (receipt.present) {
-      const { reportReceipt } = await this._sel();
-      reportReceipt(usedOnion, { valid: receipt.valid === true });
+      const score = (s) => s.reportReceipt(usedOnion, { valid: receipt.valid === true });
+      // A pinned node has not loaded selection.mjs yet. Do not wait for that import here: until
+      // connect() returns, the acknowledged tunnel has no reader and no error handler.
+      if (sel) score(sel);
+      else this._sel().then(score).catch(() => {});
     }
 
     const tunnel = tunnelStream(sock, rest);
