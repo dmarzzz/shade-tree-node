@@ -1183,7 +1183,7 @@ export function readEnvelope(socket, { timeoutMs = HARDENING.envelopeTimeoutMs }
       if (nl === -1) return;
       // Pause while this listener is still attached: without one the socket would keep flowing and
       // drop what the client sends before the relay is attached. establishTunnel's pipe() resumes
-      // it (after `rest`, and only once the relay has drained); every refusal destroys it.
+      // it after writing `rest` to the relay; every refusal destroys it.
       socket.pause?.();
       const line = buf.subarray(0, nl).toString("utf8");
       const rest = buf.subarray(nl + 1); // any early bytes after the envelope

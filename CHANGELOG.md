@@ -21,6 +21,15 @@ throttles a single page of the scan, because the call moves to Tenderly.
   blocks, measured 2026-12-20), which neither matcher recognised.
 - `testdata/log-range-errors.json` carries both texts for the Rust and JS matchers.
 
+### The JS node keeps early bytes, and two resets no longer end the JS proxy
+
+- The JS node dropped bytes a client sent after its envelope and before the relay was attached.
+  It now holds them and relays them in order, under the same rate limits and byte budget.
+- A local application that reset its connection while the JS proxy was still setting up its
+  tunnel ended the whole proxy process. It now cancels only that tunnel.
+- With a pinned node that sends receipts, a reset just after the node accepted a ticket could
+  also end the proxy process. The client no longer waits for receipt scoring at that point.
+
 ### The member lifecycle on a fork of mainnet, in CI (#478 MN1, the last exit criterion)
 
 No contract source and no deployed bytecode changes. Nothing is sent to mainnet by anything here.
