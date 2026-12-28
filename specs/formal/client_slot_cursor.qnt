@@ -36,7 +36,7 @@
 //   quint run --step=stepRollover --seed=0x482a --max-steps=30 --invariant=inv_all --out-itf=specs/formal/traces/client_cursor_rollover.itf.json specs/formal/client_slot_cursor.qnt
 //   quint run --step=stepRollbackExhaust --seed=0x482b --max-steps=30 --invariant=inv_all --out-itf=specs/formal/traces/client_cursor_rollback_exhaust.itf.json specs/formal/client_slot_cursor.qnt
 //   quint run --step=stepCrossNetwork --seed=0x482c --max-steps=40 --invariant=inv_all --out-itf=specs/formal/traces/client_cursor_cross_network.itf.json specs/formal/client_slot_cursor.qnt
-//   quint run --step=stepLockContention --seed=0x482d --max-steps=45 --invariant=inv_all --out-itf=specs/formal/traces/client_cursor_lock_contention.itf.json specs/formal/client_slot_cursor.qnt
+//   quint run --step=stepLockContention --seed=0x4860 --max-steps=45 --invariant=inv_all --out-itf=specs/formal/traces/client_cursor_lock_contention.itf.json specs/formal/client_slot_cursor.qnt
 //
 // The traces are replayed against the real Rust implementation by
 // crates/shadenet/tests/formal_cursor_replay.rs, which needs no Quint at

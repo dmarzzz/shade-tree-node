@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -130,30 +131,42 @@ fn expected_outcome(outcome: &Value) -> String {
 }
 
 /// Which safety property the mutant allocator drops. The mutant bypasses `slot::allocate`
-/// entirely and never takes the cursor lock; the two flags add the other faults on top.
+/// entirely and never takes the cursor lock; the flags add the other faults on top, except that
+/// `stale_read` does wait for a held lock and is wrong only in when it reads the cursor.
 #[derive(Clone, Copy)]
 struct Fault {
     /// At the limit, hand out the last slot again instead of refusing with `Exhausted`.
     reuse_slot: bool,
     /// Let an older epoch restart the cursor at slot 0 instead of refusing with `EpochRollback`.
     allow_rollback: bool,
+    /// Wait for the lock, but decide from the cursor as it was read before the wait.
+    stale_read: bool,
 }
 
 const FAULT_REUSE_SLOT: Fault = Fault {
     reuse_slot: true,
     allow_rollback: false,
+    stale_read: false,
 };
 const FAULT_ALLOW_ROLLBACK: Fault = Fault {
     reuse_slot: false,
     allow_rollback: true,
+    stale_read: false,
 };
 const FAULT_IGNORE_LOCK: Fault = Fault {
     reuse_slot: false,
     allow_rollback: false,
+    stale_read: false,
+};
+const FAULT_STALE_READ: Fault = Fault {
+    reuse_slot: false,
+    allow_rollback: false,
+    stale_read: true,
 };
 const FAULT_ALL: Fault = Fault {
     reuse_slot: true,
     allow_rollback: true,
+    stale_read: false,
 };
 
 /// The injected fault: an allocator that keeps the on-disk format of `slot.rs` but mutates the
@@ -171,6 +184,14 @@ fn mutant_allocate(fault: Fault, path: &Path, epoch: u64, limit: u64) -> AllocRe
                 state["nextSlot"].as_u64().expect("nextSlot"),
             )
         });
+    if fault.stale_read {
+        let mut lock = path.as_os_str().to_os_string();
+        lock.push(".lock");
+        let started = Instant::now();
+        while Path::new(&lock).exists() && started.elapsed() < RELEASE_DEADLINE {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
     if let Some((saved_epoch, _)) = saved {
         if saved_epoch > epoch && !fault.allow_rollback {
             return Err(slot::Error::EpochRollback {
@@ -201,6 +222,8 @@ struct Network {
     path: PathBuf,
     lock: PathBuf,
     waiter: Option<JoinHandle<AllocResult>>,
+    /// Whether the holder moved the cursor after `waiter` blocked.
+    advanced_past_waiter: bool,
     /// Every `(epoch, slot)` the allocator under test actually returned.
     issued: BTreeSet<(u64, u64)>,
 }
@@ -229,6 +252,7 @@ impl Harness {
                     path,
                     lock,
                     waiter: None,
+                    advanced_past_waiter: false,
                     issued: BTreeSet::new(),
                 };
                 (net, network)
@@ -276,12 +300,19 @@ impl Harness {
         Ok("held".into())
     }
 
-    /// Start an allocation while the lock is held and report whether it waits.
+    /// Start an allocation while the lock is held and report whether it waits. The observation
+    /// window opens only once the worker thread is running, so a slow thread start is not
+    /// mistaken for waiting; `release_lock` checks again that it never finished under the lock.
     fn allocate_blocked(&mut self, net: &str, epoch: u64, limit: u64) -> String {
         let mutant = self.mutant;
         let network = self.network(net);
         let path = network.path.clone();
-        let handle = thread::spawn(move || Self::run(mutant, &path, epoch, limit));
+        let (running, is_running) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let _ = running.send(());
+            Self::run(mutant, &path, epoch, limit)
+        });
+        is_running.recv().expect("the allocation thread starts");
         let started = Instant::now();
         while !handle.is_finished() && started.elapsed() < BLOCKED_OBSERVATION {
             thread::sleep(Duration::from_millis(1));
@@ -293,6 +324,7 @@ impl Harness {
             return describe(&result);
         }
         network.waiter = Some(handle);
+        network.advanced_past_waiter = false;
         "blocked".into()
     }
 
@@ -339,6 +371,7 @@ impl Harness {
             let tmp = network.path.with_extension("holder.tmp");
             fs::write(&tmp, body).map_err(|e| format!("write holder tmp: {e}"))?;
             fs::rename(&tmp, &network.path).map_err(|e| format!("rename holder tmp: {e}"))?;
+            network.advanced_past_waiter = network.waiter.is_some();
         }
         network.note(epoch, &result);
         Ok(describe(&result))
@@ -347,6 +380,11 @@ impl Harness {
     /// The holder releases the lock; a waiting allocation then completes.
     fn release_lock(&mut self, net: &str, epoch: i64) -> Result<String, String> {
         let network = self.network(net);
+        if network.waiter.as_ref().is_some_and(JoinHandle::is_finished) {
+            return Err(format!(
+                "the waiter on {net} finished while the lock was still held"
+            ));
+        }
         fs::remove_file(network.lock.join("owner"))
             .and_then(|()| fs::remove_dir(&network.lock))
             .map_err(|e| format!("cannot release the lock of {net}: {e}"))?;
@@ -370,6 +408,11 @@ impl Harness {
 }
 
 impl Network {
+    /// Whether an allocation is waiting on a cursor the holder moved after it blocked.
+    fn overtaken(&self) -> bool {
+        self.waiter.is_some() && self.advanced_past_waiter
+    }
+
     /// Record a slot the allocator under test returned.
     fn note(&mut self, epoch: u64, result: &AllocResult) {
         if let Ok(slot) = result {
@@ -424,6 +467,7 @@ fn replay_itf_trace(name: &str, mutant: Option<Fault>) -> Result<Coverage, Strin
             u64::try_from(value).map_err(|_| format!("{name} step {step} ({op}): bad {what}"))
         };
 
+        let overtaken = op == "release_lock" && harness.network(net).overtaken();
         let harness_error = |error: String| format!("{name} step {step} ({op}): {error}");
         let actual = match op {
             "init" => None,
@@ -464,6 +508,11 @@ fn replay_itf_trace(name: &str, mutant: Option<Fault>) -> Result<Coverage, Strin
             let kind = actual.split(':').next().unwrap_or_default();
             *coverage.entry(format!("{op}:{kind}")).or_default() += 1;
             *coverage.entry(format!("{op}:{kind}:{net}")).or_default() += 1;
+            if overtaken {
+                *coverage
+                    .entry(format!("{op}:{kind}:after_holder_advance"))
+                    .or_default() += 1;
+            }
             if actual == "ok:0" {
                 let before = &states[step - 1];
                 let cursor = itf_net(&before["cursors"], net);
@@ -583,20 +632,25 @@ fn replay_client_cursor_lock_contention_trace() {
     replay_and_require(
         LOCK_CONTENTION,
         &[
+            "allocate:ok",
             "hold_lock:held",
             "allocate_blocked:blocked",
             "holder_advance:ok",
+            "release_lock:released",
+            "release_lock:ok",
             "release_lock:exhausted",
             "release_lock:rollback",
-            "release_lock:released",
+            // The waiter must act on the cursor the holder left, not on one read before the wait.
+            "release_lock:ok:after_holder_advance",
+            "release_lock:exhausted:after_holder_advance",
         ],
     );
 }
 
 /// The same replay must reject every mutant allocator, at the first step where its fault is
 /// observable and with the exact outcome it produces there: a reissued slot instead of
-/// exhaustion, a restart at slot 0 instead of a rollback refusal, and an allocation that completes
-/// while another holder owns the lock.
+/// exhaustion, a restart at slot 0 instead of a rollback refusal, an allocation that completes
+/// while another holder owns the lock, and a waiter that reissues the slot the holder just took.
 #[test]
 fn mutant_kill_gate_rejects_injected_safety_faults() {
     let cases = [
@@ -628,7 +682,12 @@ fn mutant_kill_gate_rejects_injected_safety_faults() {
         (
             LOCK_CONTENTION,
             FAULT_IGNORE_LOCK,
-            "step 6 (allocate_blocked): outcome mismatch: actual=ok:0, expected=blocked",
+            "step 14 (allocate_blocked): outcome mismatch: actual=ok:0, expected=blocked",
+        ),
+        (
+            LOCK_CONTENTION,
+            FAULT_STALE_READ,
+            "step 39 (release_lock): outcome mismatch: actual=ok:1, expected=ok:2",
         ),
         // The combined mutant that `SHADENET_REPLAY_MUTANT=1` runs, on every trace.
         (
@@ -649,7 +708,7 @@ fn mutant_kill_gate_rejects_injected_safety_faults() {
         (
             LOCK_CONTENTION,
             FAULT_ALL,
-            "step 6 (allocate_blocked): outcome mismatch: actual=ok:0, expected=blocked",
+            "step 13 (allocate): outcome mismatch: actual=ok:1, expected=exhausted:2:1",
         ),
     ];
     for (name, fault, expected_suffix) in cases {
@@ -660,9 +719,11 @@ fn mutant_kill_gate_rejects_injected_safety_faults() {
             "mutant kill-gate on {name} failed with unexpected mismatch (wanted suffix {expected_suffix:?}): {err}"
         );
     }
-    // The lock-ignoring mutant is otherwise a faithful allocator: without lock contention it is
-    // indistinguishable from the real one, so only the lock trace can kill it.
+    // The two lock mutants are otherwise faithful allocators: without lock contention they are
+    // indistinguishable from the real one, so only the lock trace can kill them.
     for name in [ROLLOVER, ROLLBACK_EXHAUST, CROSS_NETWORK] {
-        replay_itf_trace(name, Some(FAULT_IGNORE_LOCK)).unwrap_or_else(|e| panic!("{e}"));
+        for fault in [FAULT_IGNORE_LOCK, FAULT_STALE_READ] {
+            replay_itf_trace(name, Some(fault)).unwrap_or_else(|e| panic!("{e}"));
+        }
     }
 }
