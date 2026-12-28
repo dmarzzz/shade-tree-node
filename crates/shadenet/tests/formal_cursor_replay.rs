@@ -244,7 +244,10 @@ fn mutant_allocate(fault: Fault, path: &Path, epoch: u64, limit: u64) -> AllocRe
     }
     fs::create_dir_all(path.parent().expect("cursor parent")).expect("create cursor directory");
     let body = json!({ "version": 1, "epoch": epoch, "nextSlot": next + 1 });
-    fs::write(path, format!("{body:#}\n")).expect("write mutant cursor");
+    // Replace the file, as `slot.rs` does. Writing into a trapped cursor would block for good.
+    let temp = path.with_extension("mutant.tmp");
+    fs::write(&temp, format!("{body:#}\n")).expect("write mutant cursor");
+    fs::rename(&temp, path).expect("replace mutant cursor");
     Ok(next)
 }
 
