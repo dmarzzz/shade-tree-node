@@ -74,7 +74,7 @@ module client_slot_cursor {
   type Outcome = { kind: str, a: int, b: int }
 
   // op is one of "init", "allocate", "peek", "hold_lock", "allocate_blocked",
-  // "release_lock". epoch and limit are -1 when the op does not carry them.
+  // "holder_advance", "release_lock". epoch and limit are -1 when the op does not carry them.
   type Action = { op: str, net: str, epoch: int, limit: int }
 
   // An allocation call that is waiting for the cursor lock.

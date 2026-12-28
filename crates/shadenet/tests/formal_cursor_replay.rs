@@ -18,16 +18,17 @@
 //! `mutant_kill_gate_rejects_injected_safety_faults` runs the same check in process, one fault at
 //! a time, on every ordinary `cargo test`.
 //!
-//! Unix only: a blocked allocation is detected through a named pipe (see `allocate_blocked`).
+//! Unix only, because a waiting allocation is watched through a named pipe (see `Network::trap`).
+//! Elsewhere this whole file is skipped, the uncontended traces included.
 #![cfg(unix)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -40,10 +41,9 @@ const NETWORKS: [&str; 2] = ["netA", "netB"];
 const COMMITMENT: &str = "42";
 /// Epochs probed with `slot::peek` after every step: the model's domain 1..=8 plus one on each side.
 const PROBE_EPOCHS: std::ops::RangeInclusive<u64> = 0..=9;
-/// How long an allocation that has reached the held lock is watched for returning anyway.
+/// How long a started allocation is watched before the replay moves on. This only reports a faulty
+/// allocator early: one that is slower than this is still caught when the lock is released.
 const BLOCKED_OBSERVATION: Duration = Duration::from_millis(300);
-/// Upper bound on an allocation either reaching the held lock or returning.
-const ARRIVAL_DEADLINE: Duration = Duration::from_secs(8);
 /// Upper bound on a waiter finishing once the lock is released (it polls every 5ms).
 const RELEASE_DEADLINE: Duration = Duration::from_secs(8);
 
@@ -162,32 +162,45 @@ struct Fault {
     allow_rollback: bool,
     /// Wait for the lock, but decide from the cursor as it was read before the wait.
     stale_read: bool,
+    /// Wait for the lock to go away, then read the cursor without having taken the lock.
+    late_read: bool,
 }
 
 const FAULT_REUSE_SLOT: Fault = Fault {
     reuse_slot: true,
     allow_rollback: false,
     stale_read: false,
+    late_read: false,
 };
 const FAULT_ALLOW_ROLLBACK: Fault = Fault {
     reuse_slot: false,
     allow_rollback: true,
     stale_read: false,
+    late_read: false,
 };
 const FAULT_IGNORE_LOCK: Fault = Fault {
     reuse_slot: false,
     allow_rollback: false,
     stale_read: false,
+    late_read: false,
 };
 const FAULT_STALE_READ: Fault = Fault {
     reuse_slot: false,
     allow_rollback: false,
     stale_read: true,
+    late_read: false,
+};
+const FAULT_LATE_READ: Fault = Fault {
+    reuse_slot: false,
+    allow_rollback: false,
+    stale_read: false,
+    late_read: true,
 };
 const FAULT_ALL: Fault = Fault {
     reuse_slot: true,
     allow_rollback: true,
     stale_read: false,
+    late_read: false,
 };
 
 /// The injected fault: an allocator that keeps the on-disk format of `slot.rs` but mutates the
@@ -195,6 +208,9 @@ const FAULT_ALL: Fault = Fault {
 fn mutant_allocate(fault: Fault, path: &Path, epoch: u64, limit: u64) -> AllocResult {
     if !(1..=slot::MAX_LIMIT).contains(&limit) {
         return Err(slot::Error::InvalidLimit(limit));
+    }
+    if fault.late_read {
+        wait_while_locked(path);
     }
     let saved = fs::read_to_string(path)
         .ok()
@@ -206,14 +222,7 @@ fn mutant_allocate(fault: Fault, path: &Path, epoch: u64, limit: u64) -> AllocRe
             )
         });
     if fault.stale_read {
-        let mut lock = path.as_os_str().to_os_string();
-        lock.push(".lock");
-        let started = Instant::now();
-        while Path::new(&lock).exists() && started.elapsed() < RELEASE_DEADLINE {
-            // Look at the owner record on every poll, as the real allocator does.
-            let _ = fs::read_to_string(Path::new(&lock).join("owner"));
-            thread::sleep(Duration::from_millis(1));
-        }
+        wait_while_locked(path);
     }
     if let Some((saved_epoch, _)) = saved {
         if saved_epoch > epoch && !fault.allow_rollback {
@@ -239,12 +248,49 @@ fn mutant_allocate(fault: Fault, path: &Path, epoch: u64, limit: u64) -> AllocRe
     Ok(next)
 }
 
+fn wait_while_locked(path: &Path) {
+    let mut lock = path.as_os_str().to_os_string();
+    lock.push(".lock");
+    let started = Instant::now();
+    while Path::new(&lock).exists() && started.elapsed() < RELEASE_DEADLINE {
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Create a named pipe only this user can open, whatever the umask.
+fn make_fifo(path: &Path) -> io::Result<()> {
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: `name` is a valid NUL-terminated string for the duration of the call.
+    if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+/// The writing end of the pipe at `path` if somebody is reading it, without ever blocking.
+fn waiting_reader(path: &Path) -> io::Result<Option<fs::File>> {
+    let opened = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path);
+    match opened {
+        Ok(file) => Ok(file.metadata()?.file_type().is_fifo().then_some(file)),
+        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// One modelled network: a real cursor file, the lock another holder may own, and the allocation
 /// that may be waiting on it.
 struct Network {
     path: PathBuf,
     lock: PathBuf,
     waiter: Option<JoinHandle<AllocResult>>,
+    /// Where the cursor file is kept while `path` is a trap.
+    parked: PathBuf,
+    /// Whether `path` is currently a named pipe instead of the cursor file.
+    trapped: bool,
     /// Every `(epoch, slot)` the allocator under test actually returned.
     issued: BTreeSet<(u64, u64)>,
 }
@@ -270,6 +316,8 @@ impl Harness {
                 let path = dir.join(format!("{COMMITMENT}.json"));
                 let lock = dir.join(format!("{COMMITMENT}.json.lock"));
                 let network = Network {
+                    parked: path.with_extension("parked"),
+                    trapped: false,
                     path,
                     lock,
                     waiter: None,
@@ -320,86 +368,35 @@ impl Harness {
         Ok("held".into())
     }
 
-    /// Start an allocation while the lock is held and report whether it waits.
-    ///
-    /// Elapsed time cannot show that the allocator reached the lock: a descheduled thread looks
-    /// the same, and would then read the cursor only after the holder moved it. The allocator
-    /// looks at the lock's owner record while it waits, so the record is a named pipe here:
-    /// opening it for writing completes only once the allocator has opened it for reading, which
-    /// is after anything it does before the lock. The ordinary record is back in place before
-    /// the allocator gets its answer, so later polls read a plain file.
+    /// Start an allocation while the lock is held and report whether it waits. The cursor is
+    /// trapped first, so a read before the lock is owned is caught whenever it happens.
     fn allocate_blocked(&mut self, net: &str, epoch: u64, limit: u64) -> Result<String, String> {
         let mutant = self.mutant;
         let network = self.network(net);
-        let owner = network.lock.join("owner");
-        let record = network.path.with_extension("owner.tmp");
-        let pid = std::process::id().to_string();
-        let restore = || {
-            fs::write(&record, &pid)
-                .and_then(|()| fs::rename(&record, &owner))
-                .map_err(|e| format!("cannot restore the lock owner of {net}: {e}"))
-        };
-
-        let pipe = network.path.with_extension("owner.pipe");
-        let made = Command::new("mkfifo")
-            .arg(&pipe)
-            .status()
-            .map_err(|e| format!("cannot run mkfifo: {e}"))?;
-        if !made.success() {
-            return Err(format!("mkfifo failed: {made}"));
-        }
-        fs::rename(&pipe, &owner).map_err(|e| format!("cannot place the owner pipe: {e}"))?;
-        let (arrived, arrival) = mpsc::channel();
-        let pipe_path = owner.clone();
-        let watcher = thread::spawn(move || {
-            let _ = arrived.send(fs::OpenOptions::new().write(true).open(pipe_path));
-        });
-
+        network
+            .trap()
+            .map_err(|e| format!("cannot trap the cursor of {net}: {e}"))?;
         let path = network.path.clone();
-        let handle = thread::spawn(move || Self::run(mutant, &path, epoch, limit));
+        let handle = network.waiter.insert(thread::spawn(move || {
+            Self::run(mutant, &path, epoch, limit)
+        }));
         let started = Instant::now();
-        let writer = loop {
-            match arrival.recv_timeout(Duration::from_millis(1)) {
-                Ok(writer) => break Some(writer.map_err(|e| format!("owner pipe: {e}"))?),
-                Err(_) if handle.is_finished() || started.elapsed() >= ARRIVAL_DEADLINE => {
-                    break None;
-                }
-                Err(_) => {}
+        while started.elapsed() < BLOCKED_OBSERVATION {
+            if waiting_reader(&network.path)
+                .map_err(|e| format!("cannot watch the cursor of {net}: {e}"))?
+                .is_some()
+            {
+                return Ok("unlocked_read".into());
             }
-        };
-        let Some(mut writer) = writer else {
-            // Nobody read the record. Open it ourselves so the watcher can finish.
-            drop(fs::File::open(&owner));
-            let _ = watcher.join();
-            restore()?;
-            if !handle.is_finished() {
-                network.waiter = Some(handle);
-                return Err(format!(
-                    "the allocation on {net} never reached the held lock"
-                ));
+            if handle.is_finished() {
+                // It did not wait for the lock: report what it did instead.
+                let handle = network.waiter.take().expect("the waiter just started");
+                let result = handle.join().expect("allocation thread");
+                network.note(epoch, &result);
+                return Ok(describe(&result));
             }
-            // It did not wait for the lock: report what it did instead.
-            let result = handle.join().expect("allocation thread");
-            network.note(epoch, &result);
-            return Ok(describe(&result));
-        };
-        let _ = watcher.join();
-        restore()?;
-        writer
-            .write_all(pid.as_bytes())
-            .map_err(|e| format!("cannot answer the waiter on {net}: {e}"))?;
-        drop(writer);
-
-        let arrived_at = Instant::now();
-        while !handle.is_finished() && arrived_at.elapsed() < BLOCKED_OBSERVATION {
             thread::sleep(Duration::from_millis(1));
         }
-        if handle.is_finished() {
-            let result = handle.join().expect("allocation thread");
-            network.note(epoch, &result);
-            return Ok(describe(&result));
-        }
-        network.waiter = Some(handle);
         Ok("blocked".into())
     }
 
@@ -410,12 +407,12 @@ impl Harness {
         if !network.lock.exists() {
             return Err(format!("holder_advance on {net} without a held lock"));
         }
+        let cursor = network.cursor().to_path_buf();
         if limit == 0 || limit > slot::MAX_LIMIT {
             return Ok(describe(&Err(slot::Error::InvalidLimit(limit))));
         }
-        let existing: Option<(u64, u64)> = if network.path.exists() {
-            let raw =
-                fs::read_to_string(&network.path).map_err(|e| format!("read cursor {net}: {e}"))?;
+        let existing: Option<(u64, u64)> = if cursor.exists() {
+            let raw = fs::read_to_string(&cursor).map_err(|e| format!("read cursor {net}: {e}"))?;
             let v: Value =
                 serde_json::from_str(&raw).map_err(|e| format!("parse cursor {net}: {e}"))?;
             let saved_epoch = v["epoch"].as_u64().ok_or("missing epoch in cursor")?;
@@ -445,28 +442,63 @@ impl Harness {
             );
             let tmp = network.path.with_extension("holder.tmp");
             fs::write(&tmp, body).map_err(|e| format!("write holder tmp: {e}"))?;
-            fs::rename(&tmp, &network.path).map_err(|e| format!("rename holder tmp: {e}"))?;
+            fs::rename(&tmp, &cursor).map_err(|e| format!("rename holder tmp: {e}"))?;
         }
         network.note(epoch, &result);
         Ok(describe(&result))
     }
 
-    /// The holder releases the lock; a waiting allocation then completes.
+    /// The holder releases the lock; a waiting allocation then completes. It must read the cursor
+    /// exactly where the lock protects it: after our lock is gone, a lock directory can only be
+    /// the waiter's own, and the waiter cannot get past the trapped read until it is answered.
     fn release_lock(&mut self, net: &str, epoch: i64) -> Result<String, String> {
         let network = self.network(net);
-        if network.waiter.as_ref().is_some_and(JoinHandle::is_finished) {
-            return Err(format!(
-                "the waiter on {net} finished while the lock was still held"
-            ));
+        let failed = |what: &str, e: io::Error| format!("cannot {what} of {net}: {e}");
+        let unlocked = || format!("the waiter on {net} read the cursor without holding the lock");
+        if let Some(waiter) = &network.waiter {
+            if waiter.is_finished() {
+                return Err(format!(
+                    "the waiter on {net} finished while the lock was still held"
+                ));
+            }
+            if !network.parked.exists() {
+                return Err(format!(
+                    "{net} has no cursor to read at the release; use a trace where it has one"
+                ));
+            }
+            if waiting_reader(&network.path)
+                .map_err(|e| failed("watch the cursor", e))?
+                .is_some()
+            {
+                return Err(unlocked());
+            }
         }
         fs::remove_file(network.lock.join("owner"))
             .and_then(|()| fs::remove_dir(&network.lock))
-            .map_err(|e| format!("cannot release the lock of {net}: {e}"))?;
-        let Some(waiter) = network.waiter.take() else {
+            .map_err(|e| failed("release the lock", e))?;
+        if network.waiter.is_none() {
             return Ok("released".into());
-        };
+        }
         let started = Instant::now();
-        while !waiter.is_finished() {
+        while !network.waiter.as_ref().is_some_and(JoinHandle::is_finished) {
+            if network.trapped {
+                let reader =
+                    waiting_reader(&network.path).map_err(|e| failed("watch the cursor", e))?;
+                if let Some(mut reader) = reader {
+                    if !network.lock.exists() {
+                        return Err(unlocked());
+                    }
+                    // Put the file back before answering: the waiter may replace it right after.
+                    let state =
+                        fs::read(&network.parked).map_err(|e| failed("read the cursor", e))?;
+                    fs::rename(&network.parked, &network.path)
+                        .map_err(|e| failed("restore the cursor", e))?;
+                    network.trapped = false;
+                    reader
+                        .write_all(&state)
+                        .map_err(|e| failed("answer the reader", e))?;
+                }
+            }
             if started.elapsed() >= RELEASE_DEADLINE {
                 return Err(format!(
                     "the waiter on {net} did not finish after the release"
@@ -474,6 +506,12 @@ impl Harness {
             }
             thread::sleep(Duration::from_millis(1));
         }
+        if network.trapped {
+            return Err(format!(
+                "the waiter on {net} decided without reading the cursor under the lock"
+            ));
+        }
+        let waiter = network.waiter.take().expect("checked above");
         let result = waiter.join().expect("allocation thread");
         let epoch = u64::try_from(epoch).map_err(|_| "a waiter needs an epoch".to_string())?;
         network.note(epoch, &result);
@@ -482,6 +520,28 @@ impl Harness {
 }
 
 impl Network {
+    /// Move the cursor file aside and put a named pipe in its place. Whoever opens the pipe to
+    /// read stops there until the replay answers, so the replay sees every read of the cursor
+    /// and can check, while the reader stands still, whether it owns the lock.
+    fn trap(&mut self) -> io::Result<()> {
+        let fifo = self.path.with_extension("trap");
+        make_fifo(&fifo)?;
+        if self.path.exists() {
+            fs::rename(&self.path, &self.parked)?;
+        }
+        self.trapped = true;
+        fs::rename(&fifo, &self.path)
+    }
+
+    /// The file that holds this network's cursor right now.
+    fn cursor(&self) -> &Path {
+        if self.trapped {
+            &self.parked
+        } else {
+            &self.path
+        }
+    }
+
     /// Record a slot the allocator under test returned.
     fn note(&mut self, epoch: u64, result: &AllocResult) {
         if let Ok(slot) = result {
@@ -492,11 +552,25 @@ impl Network {
 
 impl Drop for Harness {
     fn drop(&mut self) {
-        // Free every lock first so a waiter left over from a failed replay returns promptly.
+        // Let a waiter left over from a failed replay run to its end: free the lock, and move the
+        // trap off the cursor path so that it is only ever read, then end that read. A thread
+        // that still does not return is left behind; the test has failed by then.
         for network in self.networks.values_mut() {
             let _ = fs::remove_file(network.lock.join("owner"));
             let _ = fs::remove_dir(&network.lock);
-            if let Some(waiter) = network.waiter.take() {
+            let Some(waiter) = network.waiter.take() else {
+                continue;
+            };
+            let drained = network.path.with_extension("drained");
+            if network.trapped {
+                let _ = fs::rename(&network.path, &drained);
+            }
+            let started = Instant::now();
+            while !waiter.is_finished() && started.elapsed() < RELEASE_DEADLINE {
+                drop(waiting_reader(&drained));
+                thread::sleep(Duration::from_millis(1));
+            }
+            if waiter.is_finished() {
                 let _ = waiter.join();
             }
         }
@@ -546,7 +620,7 @@ fn replay_itf_trace(name: &str, mutant: Option<Fault>) -> Result<Coverage, Strin
                 Some(describe(&harness.allocate(net, epoch, limit)))
             }
             "peek" => {
-                let path = harness.network(net).path.clone();
+                let path = harness.network(net).cursor().to_path_buf();
                 let used = slot::peek(&path, as_u64(epoch, "epoch")?)
                     .map_err(|e| harness_error(format!("peek failed: {e}")))?;
                 Some(format!("peek:{used}"))
@@ -606,14 +680,14 @@ fn replay_itf_trace(name: &str, mutant: Option<Fault>) -> Result<Coverage, Strin
             let present = itf_net(&state["cursors"], net)["present"]
                 .as_bool()
                 .expect("present");
-            if network.path.exists() != present {
+            if network.cursor().exists() != present {
                 return Err(format!(
                     "{name} step {step} ({op}): cursor file of {net} mismatch: actual exists={}, expected exists={present}",
-                    network.path.exists()
+                    network.cursor().exists()
                 ));
             }
             for probe in PROBE_EPOCHS {
-                let actual = slot::peek(&network.path, probe)
+                let actual = slot::peek(network.cursor(), probe)
                     .map_err(|e| format!("{name} step {step} ({op}): peek({net}) failed: {e}"))?;
                 let expected = model_peek(state, net, probe);
                 if actual != expected {
@@ -758,16 +832,6 @@ fn mutant_kill_gate_rejects_injected_safety_faults() {
             FAULT_ALLOW_ROLLBACK,
             "step 30 (allocate): outcome mismatch: actual=ok:0, expected=rollback:3:2",
         ),
-        (
-            LOCK_CONTENTION,
-            FAULT_IGNORE_LOCK,
-            "step 4 (allocate_blocked): outcome mismatch: actual=ok:0, expected=blocked",
-        ),
-        (
-            LOCK_CONTENTION,
-            FAULT_STALE_READ,
-            "step 8 (release_lock): outcome mismatch: actual=ok:0, expected=ok:1",
-        ),
         // The combined mutant that `SHADENET_REPLAY_MUTANT=1` runs, on every trace.
         (
             ROLLOVER,
@@ -784,11 +848,6 @@ fn mutant_kill_gate_rejects_injected_safety_faults() {
             FAULT_ALL,
             "step 5 (allocate): outcome mismatch: actual=ok:0, expected=exhausted:1:1",
         ),
-        (
-            LOCK_CONTENTION,
-            FAULT_ALL,
-            "step 4 (allocate_blocked): outcome mismatch: actual=ok:0, expected=blocked",
-        ),
     ];
     for (name, fault, expected_suffix) in cases {
         let err = replay_itf_trace(name, Some(fault))
@@ -798,10 +857,29 @@ fn mutant_kill_gate_rejects_injected_safety_faults() {
             "mutant kill-gate on {name} failed with unexpected mismatch (wanted suffix {expected_suffix:?}): {err}"
         );
     }
-    // The two lock mutants are otherwise faithful allocators: without lock contention they are
+    // Reads without the lock are caught as soon as they happen: while the lock is held, or, for a
+    // thread that was slow to start or that waited first, right after the release.
+    let at_once =
+        "step 4 (allocate_blocked): outcome mismatch: actual=unlocked_read, expected=blocked";
+    let at_release =
+        "step 8 (release_lock): the waiter on netA read the cursor without holding the lock";
+    for (fault, accepted) in [
+        (FAULT_IGNORE_LOCK, &[at_once, at_release][..]),
+        (FAULT_STALE_READ, &[at_once, at_release][..]),
+        (FAULT_ALL, &[at_once, at_release][..]),
+        (FAULT_LATE_READ, &[at_release][..]),
+    ] {
+        let err = replay_itf_trace(LOCK_CONTENTION, Some(fault))
+            .expect_err("an allocator that reads without the lock must not survive the replay");
+        assert!(
+            accepted.iter().any(|suffix| err.ends_with(suffix)),
+            "lock mutant failed for an unexpected reason (wanted one of {accepted:?}): {err}"
+        );
+    }
+    // The lock mutants are otherwise faithful allocators: without lock contention they are
     // indistinguishable from the real one, so only the lock trace can kill them.
     for name in [ROLLOVER, ROLLBACK_EXHAUST, CROSS_NETWORK] {
-        for fault in [FAULT_IGNORE_LOCK, FAULT_STALE_READ] {
+        for fault in [FAULT_IGNORE_LOCK, FAULT_STALE_READ, FAULT_LATE_READ] {
             replay_itf_trace(name, Some(fault)).unwrap_or_else(|e| panic!("{e}"));
         }
     }
